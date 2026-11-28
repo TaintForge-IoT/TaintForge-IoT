@@ -30,6 +30,7 @@ static TfConcolic *g_concolic;
 #include "qemu_flags_contract.h"
 #include "qemu_loaded_image.h"
 #include "qemu_plugin_compat.h"
+#include "arm_oep.h"
 #include "elf_image.h"
 #include "phase1_io.h"
 #include "process_event.h"
@@ -8240,6 +8241,9 @@ static void vcpu_syscall_ret(qemu_plugin_id_t id, unsigned int vcpu_idx, int64_t
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc,
                                            char **argv) {
+    const char arm_oep_prefix[] = "tf-arm-oep=";
+    if (argc == 1 && g_str_has_prefix(argv[0], arm_oep_prefix))
+        return tf_arm_oep_install(id, info, argv[0] + sizeof(arm_oep_prefix) - 1);
     const char replay_prefix[] = "tf-replay-exits=";
     if (argc == 1 && g_str_has_prefix(argv[0], replay_prefix))
         return replay_install(id, info, argv[0] + sizeof(replay_prefix) - 1);
