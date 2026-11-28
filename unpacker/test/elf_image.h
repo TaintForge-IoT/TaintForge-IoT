@@ -49,6 +49,12 @@ TfElfStatus tf_elf_image_resolve(TfElfRead file_read, void *file_context, uint64
  * The caller must independently validate the live mappings of all LOAD pages. */
 bool tf_elf_i386_payload(const uint8_t *page, uint64_t base, uint64_t entry, TfElfImage *out);
 
+/* ARM/Thumb entry and instruction width come from execution. The ELF header
+ * supplies the load layout only. File ranges of auxiliary segments must also
+ * be captured, and file offsets must have a unique source. */
+bool tf_elf_arm_payload(const uint8_t *page, uint64_t base, uint32_t entry,
+                        unsigned insn_size, TfElfImage *out);
+
 const char *tf_elf_status_name(TfElfStatus status);
 
 #endif

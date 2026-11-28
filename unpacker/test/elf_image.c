@@ -128,14 +128,17 @@ TfElfStatus tf_elf_image_resolve(TfElfRead file_read, void *file_context, uint64
     return TF_ELF_OK;
 }
 
-bool tf_elf_i386_payload(const uint8_t *page, uint64_t base, uint64_t entry, TfElfImage *out) {
+static bool static_elf32(const uint8_t *page, uint64_t base, uint64_t entry, unsigned insn_size,
+                         unsigned machine, TfElfImage *out) {
     const uint64_t page_size = TF_ELF_I386_PAGE_SIZE, limit = UINT64_C(1) << 32;
     const uint64_t ehsize = sizeof(Elf32_Ehdr), phsize = sizeof(Elf32_Phdr);
+    const uint64_t pc = machine == EM_ARM ? entry & ~UINT64_C(1) : entry;
     if (base < 0x10000 || base >= limit || base % page_size ||
         memcmp(page, ELFMAG, SELFMAG) || page[EI_CLASS] != ELFCLASS32 ||
         page[EI_DATA] != ELFDATA2LSB || page[EI_VERSION] != EV_CURRENT ||
-        number(page + 16, 2, false) != ET_EXEC || number(page + 18, 2, false) != EM_386 ||
-        number(page + 20, 4, false) != EV_CURRENT || number(page + 24, 4, false) != entry ||
+        number(page + 16, 2, false) != ET_EXEC || number(page + 18, 2, false) != machine ||
+        number(page + 20, 4, false) != EV_CURRENT ||
+        (machine == EM_386 && number(page + 24, 4, false) != entry) ||
         number(page + 40, 2, false) != ehsize || number(page + 42, 2, false) != phsize)
         return false;
 
@@ -167,7 +170,7 @@ bool tf_elf_i386_payload(const uint8_t *page, uint64_t base, uint64_t entry, TfE
             return false;
 
         header_mapped |= addr == base && offset == 0 && phoff + count * phsize <= filesz;
-        entry_mapped |= (flags & PF_X) && contains(addr, filesz, entry, 1);
+        entry_mapped |= (flags & PF_X) && contains(addr, filesz, pc, insn_size);
         image.loads[image.load_count++] = (TfElfLoad){addr, memsz, offset, filesz, flags};
         image.file_bytes += filesz;
         if (addr < image.lo)
@@ -177,6 +180,44 @@ bool tf_elf_i386_payload(const uint8_t *page, uint64_t base, uint64_t entry, TfE
     }
     if (!header_mapped || !entry_mapped)
         return false;
+    *out = image;
+    return true;
+}
+
+bool tf_elf_i386_payload(const uint8_t *page, uint64_t base, uint64_t entry, TfElfImage *out) {
+    return static_elf32(page, base, entry, 1, EM_386, out);
+}
+
+bool tf_elf_arm_payload(const uint8_t *page, uint64_t base, uint32_t entry,
+                        unsigned insn_size, TfElfImage *out) {
+    TfElfImage image;
+    const bool thumb = (entry & 1) != 0;
+    if ((insn_size != 4 && !(thumb && insn_size == 2)) || (!thumb && (entry & 3)) ||
+        !static_elf32(page, base, entry, insn_size, EM_ARM, &image))
+        return false;
+    for (size_t i = 0; i < image.load_count; i++) {
+        const TfElfLoad *a = &image.loads[i];
+        if (!a->file_size) continue;
+        for (size_t j = 0; j < i; j++) {
+            const TfElfLoad *b = &image.loads[j];
+            if (b->file_size && a->file_offset < b->file_offset + b->file_size &&
+                b->file_offset < a->file_offset + a->file_size)
+                return false;
+        }
+    }
+    const unsigned phoff = number(page + 28, 4, false), count = number(page + 44, 2, false);
+    for (unsigned i = 0; i < count; i++) {
+        const uint8_t *ph = page + phoff + i * sizeof(Elf32_Phdr);
+        const unsigned type = number(ph, 4, false);
+        const uint64_t offset = number(ph + 4, 4, false), size = number(ph + 16, 4, false);
+        if (!size || type == PT_LOAD || type == PT_NULL) continue;
+        bool covered = false;
+        for (size_t j = 0; j < image.load_count; j++) {
+            const TfElfLoad *load = &image.loads[j];
+            covered |= contains(load->file_offset, load->file_size, offset, size);
+        }
+        if (!covered) return false;
+    }
     *out = image;
     return true;
 }

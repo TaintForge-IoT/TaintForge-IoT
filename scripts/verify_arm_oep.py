@@ -1,55 +1,26 @@
-"""Run the ARM32 detector on a packed ELF, then check its saved report against a static reference."""
+"""Run the ARM32 detector, optionally replay its rebuilt ELF, then verify against a static reference."""
 from __future__ import annotations
 
 import argparse
+from contextlib import nullcontext
+import filecmp
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
 
-from taintforge_env.elf_runtime import ElfImage
+from unpacker.arm_image import check_image, check_reference
 
 
-def check_reference(report: dict, reference: Path) -> dict:
-    image = ElfImage(reference)
-    target = image.target
-    if (target.arch, target.elf_class, target.endianness, target.file_type_id, target.static) != (
-        "arm", 32, "little", 2, True
-    ):
-        raise ValueError("the reference must be a static little-endian ARM32 ET_EXEC")
-    if report.get("status") != "selected":
-        raise ValueError(f"detector status: {report.get('status')}")
-    entry = target.entry_point
-    pc = int(report["runtime_pc"], 16)
-    thumb = bool(int(report["cpsr"], 16) & 32)
-    if (int(report["selected_oep"], 16) != entry or (pc | int(thumb)) != entry or
-            pc & 1 or report["isa"] != ("thumb" if thumb else "arm")):
-        raise ValueError("selected entry or instruction-set state differs from the reference")
-    evidence = report["entry_bytes"]
-    size = len(evidence)
-    if size not in ((2, 4) if thumb else (4,)):
-        raise ValueError("invalid instruction width")
-    loads = [s for s in image.segments if s.kind == 1 and s.flags & 1 and
-             s.address <= pc and pc + size <= s.address + s.file_size]
-    if len(loads) != 1:
-        raise ValueError("entry is outside a unique executable file range")
-    offset = loads[0].offset + pc - loads[0].address
-    actual = bytes(b["value"] for b in evidence)
-    if image.data[offset:offset + size] != actual:
-        raise ValueError("written instruction bytes differ from the reference")
-    if thumb and size != (4 if int.from_bytes(actual[:2], "little") >> 11 >= 29 else 2):
-        raise ValueError("Thumb instruction width differs from the reference")
-    lo, hi = (int(x, 16) for x in report["writer_range"])
-    if not all(lo <= int(b["writer_pc"], 16) < hi and
-               0 < b["write_seq"] < report["writer_unmap_seq"] <= report["unmap_seq"] < report["exec_seq"]
-               for b in evidence):
-        raise ValueError("missing ordered store, stage retirement and execution evidence")
-    return {"reference_sha256": target.sha256, "reference_entry": hex(entry),
-            "instruction_hex": actual.hex(), "exact": True}
+def run_guest(command: list[str], cwd: Path, stdout: Path, stderr: Path, stdin_file: Path | None):
+    with (stdin_file.open("rb") if stdin_file is not None else nullcontext()) as source, \
+            stdout.open("wb") as out, stderr.open("wb") as err:
+        return subprocess.run(command, cwd=cwd, stdin=source, stdout=out, stderr=err, timeout=90)
 
 
 def verify(qemu: Path, plugin: Path, packed: Path, reference: Path, output: Path,
-           guest_args: list[str]) -> dict:
+           guest_args: list[str], rebuild: bool = False, stdin_file: Path | None = None) -> dict:
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     guest = output / "guest"
@@ -62,16 +33,36 @@ def verify(qemu: Path, plugin: Path, packed: Path, reference: Path, output: Path
     report = output / "detected.json"
     # QEMU's key/value options escape literal commas as double commas.
     option = str(plugin).replace(",", ",,") + ",tf-arm-oep=" + str(report).replace(",", ",,")
-    with (output / "stdout").open("wb") as stdout, (output / "stderr").open("wb") as stderr:
-        result = subprocess.run([str(qemu), "-plugin", option, str(sample), *guest_args],
-                                cwd=guest, stdout=stdout, stderr=stderr, timeout=90)
+    command = [str(qemu)]
+    replay = output / "standalone"
+    image = replay / "rebuilt.elf"
+    if rebuild:
+        replay.mkdir()
+        option += ",tf-arm-image=" + str(image).replace(",", ",,")
+        command.extend(["-0", sample.name])
+        if stdin_file is None:
+            stdin_file = Path(os.devnull)
+    result = run_guest([*command, "-plugin", option, str(sample), *guest_args],
+                       guest, output / "stdout", output / "stderr", stdin_file)
     if result.returncode < 0 or not report.is_file():
         raise ValueError(f"QEMU exited {result.returncode} without a completed run; inspect {output / 'stderr'}")
-    # The detector process has exited and the report is closed before the first oracle read.
     detection = json.loads(report.read_text())
+    if rebuild:
+        if detection.get("image_status") != "rebuilt":
+            raise ValueError(f"image capture failed: {detection.get('image_status')}")
+        launched = run_guest([*command, "./rebuilt.elf", *guest_args], replay,
+                             output / "replay.stdout", output / "replay.stderr", stdin_file)
+        if (launched.returncode != result.returncode or
+                any(not filecmp.cmp(output / name, output / ("replay." + name), shallow=False)
+                    for name in ("stdout", "stderr"))):
+            raise ValueError("standalone replay differs from packed output or exit code")
+    # All guest processes have exited before the first reference read.
     checked = check_reference(detection, reference)
     receipt = {**checked, "selected_oep": detection["selected_oep"], "isa": detection["isa"],
                "guest_exit_code": result.returncode}
+    if rebuild:
+        receipt.update(check_image(image, reference, detection), replay_exit_code=launched.returncode,
+                       replay_stdout_stderr_match=True)
     (output / "verified.json").write_text(json.dumps(receipt, indent=2) + "\n")
     return receipt
 
@@ -80,11 +71,14 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("qemu", "plugin", "packed", "reference", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--rebuild", action="store_true", help="capture and independently execute the ELF")
+    parser.add_argument("--stdin-file", type=Path, help="read the same guest input afresh for each execution")
     parser.add_argument("guest_args", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     try:
         argv = args.guest_args[1:] if args.guest_args[:1] == ["--"] else args.guest_args
-        checked = verify(args.qemu, args.plugin, args.packed, args.reference, args.output, argv)
+        checked = verify(args.qemu, args.plugin, args.packed, args.reference, args.output, argv,
+                         args.rebuild, args.stdin_file)
     except (ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         parser.exit(1, f"ARM OEP verification failed: {exc}\n")
     print(json.dumps(checked))

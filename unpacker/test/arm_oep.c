@@ -1,8 +1,11 @@
-/* ARM linux-user pilot: follow the handoff out of a released unpacking stage.
- * No ELF headers or expected entry addresses are inputs to this observer. */
+/* ARM linux-user: follow the handoff out of a released unpacking stage.
+ * Only the optional image capture, after candidate selection, uses ELF headers. */
 #include "arm_oep.h"
+#include "elf_image.h"
 #include "qemu_plugin_compat.h"
 
+#include <elf.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -10,6 +13,7 @@
 #include <unistd.h>
 
 enum { PAGE = 4096, MAX_SHADOW_PAGES = 4096 };
+enum { MAX_IMAGE_BYTES = 64 * 1024 * 1024 };
 enum { ARM_EXIT = 1, ARM_FORK = 2, ARM_WRITE = 4, ARM_OPEN = 5, ARM_CLOSE = 6,
        ARM_EXECVE = 11, ARM_BRK = 45, ARM_READLINK = 85, ARM_MUNMAP = 91,
        ARM_FTRUNCATE = 93, ARM_CLONE = 120, ARM_MPROTECT = 125, ARM_MSYNC = 144,
@@ -58,6 +62,11 @@ static pid_t owner;
 static Candidate selected;
 static bool ambiguous;
 static unsigned handoffs;
+static char *image_path;
+static uint64_t image_budget = MAX_IMAGE_BYTES;
+static const char *image_status;
+static uint8_t *image_bytes;
+static size_t image_size, image_loads, image_bss;
 
 static void free_page(gpointer page) {
     g_free(page);
@@ -145,6 +154,105 @@ static bool written_by(const Store *s, const Stage *stage) {
            s->writer >= stage->base && s->writer < stage->end;
 }
 
+/* Called before executing the first candidate instruction. Keep a private
+ * copy until the successor and uniqueness checks in finish() are settled. */
+static const char *capture_image(const Candidate *candidate) {
+    TfElfImage layout, match;
+    uint8_t header_page[PAGE];
+    bool found = false;
+    uint32_t entry = candidate->pc | ((candidate->cpsr & 32) != 0);
+    for (guint i = 0; i < maps->len; i++) {
+        Mapping *m = &g_array_index(maps, Mapping, i);
+        if (!qemu_plugin_read_memory_vaddr(m->base, buffer, PAGE) || buffer->len != PAGE ||
+            !tf_elf_arm_payload(buffer->data, m->base, entry, candidate->size, &match))
+            continue;
+        if (found) return "ambiguous_header";
+        layout = match;
+        memcpy(header_page, buffer->data, PAGE);
+        found = true;
+    }
+    if (!found) return "no_mapped_header";
+
+    size_t length = 0, memory = 0;
+    for (size_t i = 0; i < layout.load_count; i++) {
+        const TfElfLoad *load = &layout.loads[i];
+        uint64_t end = load->file_offset + load->file_size;
+        if (load->memory_size > image_budget - memory ||
+            (load->file_size && end > image_budget)) return "image_budget";
+        memory += load->memory_size;
+        if (load->file_size && end > length) length = end;
+    }
+    uint8_t *bytes = g_try_malloc0(length);
+    if (!bytes) return "allocation_failed";
+    const char *error = NULL;
+    size_t entry_offset = 0;
+    static const uint8_t zeros[PAGE];
+    for (size_t i = 0; i < layout.load_count && !error; i++) {
+        const TfElfLoad *load = &layout.loads[i];
+        if (candidate->pc >= load->address && candidate->pc < load->address + load->file_size)
+            entry_offset = load->file_offset + candidate->pc - load->address;
+        for (size_t pos = 0; pos < load->memory_size;) {
+            uint64_t addr = load->address + pos;
+            Mapping *m = mapping_at(addr);
+            size_t take = m ? MIN(m->end - addr, MIN(PAGE, load->memory_size - pos)) : 0;
+            if (!take || !qemu_plugin_read_memory_vaddr(addr, buffer, take) || buffer->len != take) {
+                error = "unreadable_load";
+                break;
+            }
+            size_t file = pos < load->file_size ? MIN(take, load->file_size - pos) : 0;
+            if (file) memcpy(bytes + load->file_offset + pos, buffer->data, file);
+            if (memcmp(buffer->data + file, zeros, take - file)) {
+                error = "nonzero_bss";
+                break;
+            }
+            pos += take;
+        }
+        if (!error && !load->file_offset && load->file_size &&
+            memcmp(bytes, header_page, MIN(PAGE, load->file_size)))
+            error = "header_page_changed";
+    }
+    if (!error) {
+        uint32_t encoded = GUINT32_TO_LE(entry);
+        memcpy(bytes + offsetof(Elf32_Ehdr, e_entry), &encoded, sizeof(encoded));
+        /* Section tables outside the load image have no guest bytes. */
+        memset(bytes + offsetof(Elf32_Ehdr, e_shoff), 0, sizeof(Elf32_Off));
+        memset(bytes + offsetof(Elf32_Ehdr, e_shentsize), 0, 3 * sizeof(Elf32_Half));
+        for (unsigned i = 0; i < candidate->size; i++)
+            if (bytes[entry_offset + i] != candidate->bytes[i].value) error = "entry_bytes_changed";
+    }
+    if (error) {
+        g_free(bytes);
+        return error;
+    }
+    image_bytes = bytes;
+    image_size = length;
+    image_bss = memory - layout.file_bytes;
+    image_loads = layout.load_count;
+    return "captured";
+}
+
+static const char *publish_image(void) {
+    char *temp = g_strconcat(image_path, ".XXXXXX", NULL);
+    int fd = g_mkstemp_full(temp, O_WRONLY | O_CLOEXEC, 0700);
+    const char *status = "output_error";
+    if (fd >= 0) {
+        size_t written = 0;
+        while (written < image_size) {
+            ssize_t n = write(fd, image_bytes + written, image_size - written);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            written += (size_t)n;
+        }
+        if (close(fd) == 0 && written == image_size) {
+            if (link(temp, image_path) == 0) status = "rebuilt";
+            else if (errno == EEXIST) status = "output_exists";
+        }
+        if (unlink(temp)) perror("ARM image temporary file");
+    }
+    g_free(temp);
+    return status;
+}
+
 static void consider(uint32_t pc, unsigned size) {
     Mapping *m = mapping_at(pc);
     if (!m || !m->pages || (uint64_t)pc + size > m->end) return;
@@ -170,7 +278,10 @@ static void consider(uint32_t pc, unsigned size) {
              (uint32_t)buffer->data[2] << 16 | (uint32_t)buffer->data[3] << 24;
     if (selected.size && (selected.pc != pc || selected.mapping_born != m->born ||
                           ((selected.cpsr ^ c.cpsr) & 32))) ambiguous = true;
-    if (!selected.size) selected = c;
+    if (!selected.size) {
+        selected = c;
+        if (image_path) image_status = capture_image(&c);
+    }
 }
 
 static void exec_insn(unsigned cpu, void *data) {
@@ -366,6 +477,16 @@ static void finish(qemu_plugin_id_t id, void *data) {
         }
         fputc(']', report);
     }
+    if (image_path) {
+        if (strcmp(status, "selected")) image_status = "no_selected_oep";
+        else if (image_bytes) image_status = publish_image();
+        fprintf(report, ",\"image_status\":\"%s\"", image_status);
+        if (strcmp(image_status, "rebuilt") == 0)
+            fprintf(report, ",\"image_size\":%zu,\"load_count\":%zu,\"bss_bytes\":%zu",
+                    image_size, image_loads, image_bss);
+        g_free(image_bytes);
+        g_free(image_path);
+    }
     fputs("}\n", report);
     if (fclose(report)) perror("ARM OEP report");
     forget_maps(0, UINT64_C(1) << 32);
@@ -374,12 +495,29 @@ static void finish(qemu_plugin_id_t id, void *data) {
     g_byte_array_unref(buffer);
 }
 
-int tf_arm_oep_install(qemu_plugin_id_t id, const qemu_info_t *info, const char *output) {
+int tf_arm_oep_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, char **argv) {
+    const char *output = NULL, *image = NULL;
+    bool budget_set = false;
+    for (int i = 0; i < argc; i++) {
+        if (!output && g_str_has_prefix(argv[i], "tf-arm-oep="))
+            output = argv[i] + strlen("tf-arm-oep=");
+        else if (!image && g_str_has_prefix(argv[i], "tf-arm-image="))
+            image = argv[i] + strlen("tf-arm-image=");
+        else if (!budget_set && g_str_has_prefix(argv[i], "tf-max-capture-bytes=")) {
+            guint64 value;
+            if (!g_ascii_string_to_unsigned(argv[i] + strlen("tf-max-capture-bytes="),
+                                            10, 1, MAX_IMAGE_BYTES, &value, NULL)) return -1;
+            image_budget = value;
+            budget_set = true;
+        }
+        else return -1;
+    }
     if (!info || !info->target_name || info->system_emulation || strcmp(info->target_name, "arm") ||
-        !output || !*output) return -1;
+        !output || !*output || (image && !*image)) return -1;
     owner = getpid();
     report = fopen(output, "wxe");
     if (!report) { perror("ARM OEP report"); return -1; }
+    if (image) image_path = g_canonicalize_filename(image, NULL);
     maps = g_array_new(false, false, sizeof(Mapping));
     fds = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)g_hash_table_unref);
     buffer = g_byte_array_new();

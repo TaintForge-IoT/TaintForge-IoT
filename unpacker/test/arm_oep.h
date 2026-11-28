@@ -3,6 +3,6 @@
 
 #include <qemu-plugin.h>
 
-int tf_arm_oep_install(qemu_plugin_id_t id, const qemu_info_t *info, const char *output);
+int tf_arm_oep_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, char **argv);
 
 #endif

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Capture a new static i386 sample and check its reconstructed observed image.
+"""Capture a static i386 or ARM32 sample and validate the reconstructed image.
 
 This path uses the production candidate detector without historical milestones
 or an original ELF. It does not inherit the separate reference SMT theorem.
@@ -27,6 +27,9 @@ PROJECT = ROOT.parent
 if str(PROJECT) not in sys.path:
     sys.path.insert(0, str(PROJECT))
 
+from taintforge_env.elf_runtime import ElfImage
+from taintforge_env.elf_target import ElfTargetError
+from unpacker import arm_image
 from taintforge_env.phase1_runtime import Phase1Run, Phase1Runtime, Phase1RuntimeError
 
 try:
@@ -38,6 +41,7 @@ except ImportError:
 
 
 STATUS = 'PASS_WITH_OBSERVED_IMAGE_AND_SELECTED_CASE_EQUIVALENCE'
+ARM_STATUS = 'PASS_WITH_ARM32_IMAGE_AND_SELECTED_CASE_EQUIVALENCE'
 FORK_STATUS = 'PASS_WITH_PROCESS_SCOPED_IMAGE_AND_SELECTED_CASE_EQUIVALENCE'
 MAX_INPUT_ELF = 16 * 1024**2
 CAPTURE_EXTRAS = ('tf-capture=entry', 'tf-max-capture-bytes=67108864',
@@ -49,6 +53,9 @@ SCOPE = dict(oep_proven=False, oep_proof='NOT_ESTABLISHED', process_snapshot=Fal
     capture_scope='tracked_program_pages',
     capture_consistency='best_effort_no_backend_safepoint',
     reconstruction_scope='Fresh static ELF with new metadata and observed RAM pages.')
+ARM_SCOPE = dict(SCOPE, capture_scope='mapped_pt_loads',
+    capture_consistency='single_vcpu_before_entry_instruction',
+    reconstruction_scope='Static ARM32 ELF built from mapped program headers and observed load bytes.')
 
 
 def require(condition, reason, detail):
@@ -299,9 +306,9 @@ def validate_candidate_image(run, events, *, trace_archive=False):
     return report, regions
 
 
-def _failure(error):
+def _failure(error, scope=SCOPE):
     summary = dict(schema_version=1, status='FAIL', reason=getattr(error, 'reason', type(error).__name__),
-                   errors=[str(error)], **SCOPE)
+                   errors=[str(error)], **scope)
     if hasattr(error, 'mapping_diagnosis'):
         summary['mapping_diagnosis'] = error.mapping_diagnosis
     return summary
@@ -327,6 +334,7 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
     """Fresh capture/rebuild and selected-case differential runs; no OEP proof."""
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
+    scope = SCOPE
     try:
         require(type(timeout) in (int, float) and math.isfinite(timeout) and 0 < timeout <= 300,
                 'INVALID_BUDGET', 'Timeout must be positive and at most 300 seconds')
@@ -334,7 +342,19 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                 'INVALID_BUDGET', 'Capture byte budget must be between one byte and 64 MiB')
         cases = validate_cases(cases)
         packed = regular(packed, MAX_INPUT_ELF, 'Packed ELF')
-        ct_elf.read_elf(packed)
+        with packed.open('rb') as stream:
+            header = stream.read(20)
+        arm = header[:6] == b'\x7fELF\x01\x01' and header[18:20] == b'\x28\x00'
+        argv0 = packed.name if arm else 'target.elf'
+        if arm:
+            scope = ARM_SCOPE
+            image = ElfImage(packed)
+            require(image.target.file_type_id == 2 and not any(s.kind in (2, 3) for s in image.segments),
+                    'UNSUPPORTED_PROFILE', 'Require a static little-endian ARM32 ET_EXEC')
+            require(not follow_fork and not diagnose_mappings, 'UNSUPPORTED_PROFILE',
+                    'Fork tracing and mapping diagnosis require the i386 profile')
+        else:
+            ct_elf.read_elf(packed)
         qemu = regular(qemu, 512 * 1024**2, 'QEMU executable')
         require(os.access(qemu, os.X_OK), 'INVALID_RUNTIME', 'Selected QEMU is not executable')
         runtime = Phase1Runtime.load(Path(plugin))
@@ -357,6 +377,9 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
         sources.mkdir()
         source_files = (ROOT / 'unpack.py', ROOT / 'unpack_process.py',
                         ROOT / 'mvp/ct_elf.py', PROJECT / 'taintforge_env/phase1_runtime.py')
+        if arm:
+            source_files += (ROOT / 'arm_image.py', PROJECT / 'taintforge_env/elf_runtime.py',
+                             PROJECT / 'taintforge_env/elf_target.py')
         if diagnose_mappings:
             source_files += (ROOT / 'unpack_mapping.py',)
         source_hashes = {}
@@ -366,58 +389,82 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(path.read_bytes())
             source_hashes[name] = file_digest(target)
-        token = uuid.uuid4().hex
-        run = Phase1Run(runtime, 'unpack-' + token, 'attempt-1', 'analysis-' + token,
-                        output / 'capture')
-        extras = (CAPTURE_EXTRAS if capture_bytes == 64 * 1024**2 else
-                  tuple('tf-max-capture-bytes=' + str(capture_bytes)
-                        if value.startswith('tf-max-capture-bytes=') else value
-                        for value in CAPTURE_EXTRAS))
-        if follow_fork:
-            extras += ('tf-follow-fork=on',)
-        option = run.plugin_argument(ir=False, extra=extras)
-        command = [str(qemu), '-plugin', option, '-0', 'target.elf', str(copied), *cases[0]['argv']]
-        print('capture: new packed-ELF run; automatic candidate selection', flush=True)
-        captured_process = run_process(command, cases[0], output / 'capture-process',
-            timeout=timeout, file_limit=64 * 1024**2, rss_limit_mib=rss_limit_mib,
-            environment=environment, wait_for_group=follow_fork)
-        save(output / 'capture-process.json', captured_process)
-        require(compare_results([captured_process]), 'CAPTURE_PROCESS_FAILED',
-                'Capture run signaled, timed out or exceeded a resource budget')
-        family = None
-        if follow_fork:
-            run, report, regions, verification, family, process_runs = select_fork_capture(
-                run, captured_process, output / 'process-capture.json')
-        else:
-            process_runs = [run]
-            report, regions, verification = validate_capture(run)
-        save(output / 'capture-verification.json', verification)
         rebuilt = output / 'rebuilt.elf'
-        reconstruction = ct_elf.rebuild(run.paths['report'], run.paths['dump'], rebuilt)
-        save(output / 'rebuild.json', reconstruction)
+        if arm:
+            report, reconstruction, event_path, first_replay = arm_image.capture(
+                copied, output, qemu, runtime.plugin, argv0, cases[0], capture_bytes,
+                timeout=timeout, rss_limit_mib=rss_limit_mib, environment=environment)
+            family = None
+            evidence_paths = [event_path]
+            entry_fields = dict(architecture='arm', isa=report['isa'], entry=int(report['selected_oep'], 16),
+                                runtime_pc=int(report['runtime_pc'], 16), capture_trace_seq=report['exec_seq'],
+                                observed_capture_bytes=reconstruction['observed_bytes'])
+        else:
+            token = uuid.uuid4().hex
+            run = Phase1Run(runtime, 'unpack-' + token, 'attempt-1', 'analysis-' + token,
+                            output / 'capture')
+            extras = (CAPTURE_EXTRAS if capture_bytes == 64 * 1024**2 else
+                      tuple('tf-max-capture-bytes=' + str(capture_bytes)
+                            if value.startswith('tf-max-capture-bytes=') else value
+                            for value in CAPTURE_EXTRAS))
+            if follow_fork:
+                extras += ('tf-follow-fork=on',)
+            option = run.plugin_argument(ir=False, extra=extras)
+            command = [str(qemu), '-plugin', option, '-0', 'target.elf', str(copied), *cases[0]['argv']]
+            print('capture: new packed-ELF run; automatic candidate selection', flush=True)
+            captured_process = run_process(command, cases[0], output / 'capture-process',
+                timeout=timeout, file_limit=64 * 1024**2, rss_limit_mib=rss_limit_mib,
+                environment=environment, wait_for_group=follow_fork)
+            save(output / 'capture-process.json', captured_process)
+            require(compare_results([captured_process]), 'CAPTURE_PROCESS_FAILED',
+                    'Capture run signaled, timed out or exceeded a resource budget')
+            family = None
+            if follow_fork:
+                run, report, regions, verification, family, process_runs = select_fork_capture(
+                    run, captured_process, output / 'process-capture.json')
+            else:
+                process_runs = [run]
+                report, regions, verification = validate_capture(run)
+            save(output / 'capture-verification.json', verification)
+            reconstruction = ct_elf.rebuild(run.paths['report'], run.paths['dump'], rebuilt)
+            save(output / 'rebuild.json', reconstruction)
+            evidence_paths = [path for process in process_runs for path in process.paths.values() if path.is_file()]
+            entry_fields = dict(entry=ct_elf.integer(report['oep'], 'oep'),
+                                selected_candidate_id=report['capture_candidate_id'],
+                                capture_trace_seq=report['capture_trace_seq'],
+                                observed_capture_bytes=run.paths['dump'].stat().st_size)
         artifacts = {'packed': copied, 'rebuilt': rebuilt}
         artifact_hashes = {'packed': packed_sha256, 'rebuilt': reconstruction['elf_sha256']}
         require(file_digest(rebuilt) == artifact_hashes['rebuilt'],
                 'IDENTITY_CHANGED', 'Rebuilt ELF differs from its reconstruction receipt')
-        capture_hashes = {path: file_digest(path) for process in process_runs
-                          for path in process.paths.values() if path.is_file()}
+        capture_hashes = {path: file_digest(path) for path in evidence_paths}
         oracle_receipt = None
         # No original ELF is examined until after reconstruction from observed RAM.
         if oracle is not None:
             original = regular(oracle, MAX_INPUT_ELF, 'Original comparison oracle')
-            reference = ct_elf.read_elf(original, allow_tls=True)
-            oracle_receipt = ct_elf.code_oracle(regions, ct_elf.integer(report['oep'], 'oep'), reference)
-            original_tls, rebuilt_tls = reference.get('tls'), reconstruction.get('tls')
-            if original_tls is not None:
-                start = original_tls['offset']
-                initializer = reference['data'][start:start + original_tls['filesz']]
-                oracle_receipt['tls_template_exact'] = (rebuilt_tls is not None and
-                    all(original_tls[k] == rebuilt_tls[k] for k in
-                        ('address', 'filesz', 'memsz', 'flags', 'align')) and
-                    hashlib.sha256(initializer).hexdigest() == rebuilt_tls['initializer_sha256'])
-            elif rebuilt_tls is not None:
-                oracle_receipt['tls_template_exact'] = False
-            oracle_receipt.update(original_sha256=reference['sha256'],
+            if arm:
+                try:
+                    entry = arm_image.check_reference(report, original)
+                    checked = arm_image.check_image(rebuilt, original, report)
+                except (ElfTargetError, ValueError) as exc:
+                    raise UnpackError('REFERENCE_IMAGE_MISMATCH', str(exc)) from exc
+                original_sha = entry['reference_sha256']
+                oracle_receipt = dict(**entry, **checked, entry_exact=True, complete_exact_match=True)
+            else:
+                reference = ct_elf.read_elf(original, allow_tls=True)
+                oracle_receipt = ct_elf.code_oracle(regions, ct_elf.integer(report['oep'], 'oep'), reference)
+                original_tls, rebuilt_tls = reference.get('tls'), reconstruction.get('tls')
+                if original_tls is not None:
+                    start = original_tls['offset']
+                    initializer = reference['data'][start:start + original_tls['filesz']]
+                    oracle_receipt['tls_template_exact'] = (rebuilt_tls is not None and
+                        all(original_tls[k] == rebuilt_tls[k] for k in
+                            ('address', 'filesz', 'memsz', 'flags', 'align')) and
+                        hashlib.sha256(initializer).hexdigest() == rebuilt_tls['initializer_sha256'])
+                elif rebuilt_tls is not None:
+                    oracle_receipt['tls_template_exact'] = False
+                original_sha = reference['sha256']
+            oracle_receipt.update(original_sha256=original_sha,
                 original_read_after_reconstruction=True, original_used_as_reconstruction_input=False,
                 original_prepack_history_authenticated=False)
             save(output / 'oracle.json', oracle_receipt)
@@ -425,10 +472,13 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                     and oracle_receipt.get('tls_template_exact', True),
                     'REFERENCE_IMAGE_MISMATCH', 'Observed entry, executable bytes or TLS differ from the optional original')
             oracle_copy = inputs / 'original.elf'
-            oracle_copy.write_bytes(reference['data'])
+            if arm:
+                shutil.copyfile(original, oracle_copy)
+            else:
+                oracle_copy.write_bytes(reference['data'])
             oracle_copy.chmod(0o700)
             artifacts['original'] = oracle_copy
-            artifact_hashes['original'] = reference['sha256']
+            artifact_hashes['original'] = original_sha
             require(file_digest(oracle_copy) == artifact_hashes['original'],
                     'IDENTITY_CHANGED', 'Copied original differs from its oracle identity')
         comparisons = []
@@ -440,16 +490,18 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             for name, path in artifacts.items():
                 executions = []
                 row['executions'][name] = executions
-                execute = run_process
+                execute = arm_image.run_guest if arm else run_process
                 if follow_fork:
                     role = family['selected_role'] if name == 'packed' else 'parent'
                     execute = partial(run_fork_replay, plugin=runtime.plugin, payload_role=role)
                 for repeat in range(2):
-                    command = [str(qemu), '-0', 'target.elf', str(path), *case['argv']]
+                    command = [str(qemu), '-0', argv0, str(path), *case['argv']]
                     directory = output / 'runs' / f'case-{index:03d}' / name / str(repeat)
-                    limits = dict(timeout=timeout, file_limit=1024**2, rss_limit_mib=rss_limit_mib,
-                                  environment=environment)
-                    result = execute(command, case, directory, **limits)
+                    limits = dict(timeout=timeout, rss_limit_mib=rss_limit_mib, environment=environment)
+                    if arm and name == 'rebuilt' and index == 0 and repeat == 0:
+                        result = first_replay
+                    else:
+                        result = execute(command, case, directory, **limits)
                     executions.append(result)
                     results.append(result)
                     save(output / 'comparisons.json', comparisons)
@@ -492,10 +544,10 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                 and file_digest(runtime.plugin) == runtime.plugin_sha256
                 and file_digest(runtime.manifest) == runtime.manifest_sha256,
                 'IDENTITY_CHANGED', 'Selected host runtime changed during execution')
-        summary = dict(schema_version=1, status=FORK_STATUS if follow_fork else STATUS, errors=[], **SCOPE,
+        status = ARM_STATUS if arm else (FORK_STATUS if follow_fork else STATUS)
+        summary = dict(schema_version=1, status=status, errors=[], **scope,
             packed_sha256=packed_sha256, rebuilt_sha256=artifact_hashes['rebuilt'],
-            entry=ct_elf.integer(report['oep'], 'oep'), selected_candidate_id=report['capture_candidate_id'],
-            capture_trace_seq=report['capture_trace_seq'], capture_case_id=cases[0]['id'],
+            **entry_fields, capture_case_id=cases[0]['id'],
             source_files_sha256=source_hashes, cases=len(cases), repetitions_per_artifact=2,
             guest_executions=len(cases) * len(artifacts) * 2,
             capture_guest_executions=1, compared_artifacts=list(artifacts),
@@ -505,19 +557,23 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             original_required=False, original_used_as_reconstruction_input=False,
             optional_original_compared=oracle is not None,
             original_sha256=oracle_receipt['original_sha256'] if oracle_receipt else None,
-            observed_capture_bytes=run.paths['dump'].stat().st_size,
             reconstructed_elf_bytes=rebuilt.stat().st_size,
             original_program_headers_recovered=False, original_section_table_recovered=False,
             fresh_process_per_execution=True,
             scope='Observed selected candidate image and equivalence on the supplied finite case set under the selected trusted QEMU/plugin. No formal OEP theorem is established.')
+        if arm:
+            summary.update(observed_program_headers_preserved=True,
+                           original_program_headers_recovered=True if oracle is not None else None,
+                           elf_flags=reconstruction['elf_flags'], bss_bytes=reconstruction['bss_bytes'],
+                           output_limit_bytes=arm_image.OUTPUT_LIMIT)
         if family is not None:
             summary['process_capture'] = family
             summary['comparison_fields'].append('process_exits')
         save(output / 'summary.json', summary)
         return summary
-    except (UnpackError, ct_elf.CaptureError, Phase1RuntimeError, OSError, ValueError,
+    except (UnpackError, ct_elf.CaptureError, ElfTargetError, Phase1RuntimeError, OSError, ValueError,
             KeyError, TypeError, subprocess.SubprocessError) as error:
-        save(output / 'summary.json', _failure(error))
+        save(output / 'summary.json', _failure(error, scope))
         raise
 
 
@@ -543,6 +599,7 @@ def main(argv=None):
         print('FAIL: OUTPUT_EXISTS: Refusing to overwrite ' + str(output))
         return 1
     print('Results:', output, flush=True)
+    entered_unpack = False
     try:
         cases = read_cases(args.cases)
         plugin = args.plugin
@@ -550,16 +607,25 @@ def main(argv=None):
             output.parent.mkdir(parents=True, exist_ok=True)
             build_base = Path(tempfile.mkdtemp(prefix='unpack-build.', dir=output.parent))
             plugin = build_plugin(args.qemu_include or os.environ.get('TF_QEMU_INCLUDE'), build_base / 'plugin')
+        entered_unpack = True
         report = unpack_sample(args.packed, output, qemu=args.qemu, plugin=plugin,
             diagnose_mappings=args.diagnose_mappings,
             cases=cases, oracle=args.oracle, timeout=args.timeout,
             rss_limit_mib=args.rss_limit_mib, capture_bytes=args.capture_bytes, follow_fork=args.follow_fork)
         print(report['status'])
         return 0
-    except (UnpackError, ct_elf.CaptureError, Phase1RuntimeError, OSError, ValueError,
+    except (UnpackError, ct_elf.CaptureError, ElfTargetError, Phase1RuntimeError, OSError, ValueError,
             KeyError, TypeError, subprocess.SubprocessError) as error:
-        output.mkdir(parents=True, exist_ok=True)
-        save(output / 'summary.json', _failure(error))
+        if not entered_unpack:
+            try:
+                output.mkdir(parents=True, exist_ok=False)
+            except FileExistsError:
+                print('FAIL: OUTPUT_EXISTS: Refusing to overwrite ' + str(output))
+                return 1
+            save(output / 'summary.json', _failure(error))
+        elif isinstance(error, FileExistsError) and error.filename == str(output):
+            print('FAIL: OUTPUT_EXISTS: Refusing to overwrite ' + str(output))
+            return 1
         print('FAIL:', getattr(error, 'reason', type(error).__name__) + ':', error)
         return 1
 
