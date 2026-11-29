@@ -31,6 +31,7 @@ static TfConcolic *g_concolic;
 #include "qemu_loaded_image.h"
 #include "qemu_plugin_compat.h"
 #include "arm_oep.h"
+#include "arm_branch.h"
 #include "elf_image.h"
 #include "phase1_io.h"
 #include "process_event.h"
@@ -8241,6 +8242,8 @@ static void vcpu_syscall_ret(qemu_plugin_id_t id, unsigned int vcpu_idx, int64_t
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc,
                                            char **argv) {
+    if (argc && g_str_has_prefix(argv[0], "tf-arm-branch="))
+        return tf_arm_branch_install(id, info, argc, argv);
     if (argc && (g_str_has_prefix(argv[0], "tf-arm-oep=") ||
                  g_str_has_prefix(argv[0], "tf-arm-image=")))
         return tf_arm_oep_install(id, info, argc, argv);

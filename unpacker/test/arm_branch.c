@@ -1,0 +1,231 @@
+#include "arm_branch.h"
+#include "qemu_plugin_compat.h"
+
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef struct { uint32_t pc, word; bool a32_size; } Instruction;
+enum { MAX_TRANSLATED = 8192, ARM_READ = 3 };
+
+static ArmBranchTrace trace;
+static Instruction *translated;
+static GMutex translation_lock;
+static guint translated_count;
+static gint translation_full, extra_vcpu, stopped;
+static struct qemu_plugin_register *handles[16]; /* r0..r14, then CPSR */
+static uint32_t available, requested_pc, requested_bytes;
+static GByteArray *scratch;
+static FILE *report;
+static pid_t owner;
+static const char *failure;
+static bool pending, active, complete;
+
+static void fail(const char *reason) {
+    failure = reason;
+    g_atomic_int_set(&stopped, 1);
+}
+
+static int reg_index(const char *name) {
+    static const char *const names[] = {"r0","r1","r2","r3","r4","r5","r6","r7","r8",
+                                        "r9","r10","r11","r12","sp","lr","cpsr"};
+    for (unsigned i = 0; i < G_N_ELEMENTS(names); i++)
+        if (!g_ascii_strcasecmp(names[i], name)) return (int)i;
+    static const char *const aliases[] = {"sb","sl","fp","ip","r13","r14"};
+    for (unsigned i = 0; i < G_N_ELEMENTS(aliases); i++)
+        if (!g_ascii_strcasecmp(aliases[i], name)) return (int)i + 9;
+    return -1;
+}
+
+static void init_cpu(qemu_plugin_id_t id, unsigned cpu) {
+    (void)id;
+    if (cpu) { g_atomic_int_set(&extra_vcpu, 1); return; }
+    GArray *regs = qemu_plugin_get_registers();
+    for (guint i = 0; regs && i < regs->len; i++) {
+        qemu_plugin_reg_descriptor reg = g_array_index(regs, qemu_plugin_reg_descriptor, i);
+        int n = reg.name ? reg_index(reg.name) : -1;
+        if (n >= 0) {
+            handles[n] = reg.handle;
+            available |= 1U << n;
+        }
+    }
+    if (regs) g_array_free(regs, true);
+}
+
+static bool read_reg(unsigned i, uint32_t *out) {
+    if (!(available & (1U << i)) || !tf_qemu_read_register_exact(handles[i], scratch, 4))
+        return false;
+    uint32_t le;
+    memcpy(&le, scratch->data, sizeof(le));
+    *out = GUINT32_FROM_LE(le);
+    return true;
+}
+
+static void execute(unsigned cpu, void *data) {
+    if (cpu || !active || g_atomic_int_get(&stopped)) return;
+    const Instruction *op = data;
+    uint32_t cpsr;
+    if (!read_reg(15, &cpsr)) { fail("missing_cpsr"); return; }
+    if (!op->a32_size || (cpsr & ((1u << 24) | (1u << 9) | (1u << 5))) || (op->pc & 3)) {
+        fail("requires_little_endian_a32"); return;
+    }
+    if ((uint64_t)op->pc < (uint64_t)trace.address + trace.length &&
+        (uint64_t)trace.address < (uint64_t)op->pc + 4) {
+        fail("stdin_overlaps_code"); return;
+    }
+    if (trace.count && trace.steps[trace.count - 1].pc == requested_pc) {
+        trace.successor = op->pc;
+        complete = true;
+        g_atomic_int_set(&stopped, 1);
+        return;
+    }
+    if (trace.count == ARM_BRANCH_STEPS) { fail("trace_limit"); return; }
+    if (!trace.count) {
+        for (unsigned i = 0; i < G_N_ELEMENTS(trace.initial); i++)
+            if (!read_reg(i, &trace.initial[i])) { fail("missing_boundary_register"); return; }
+    }
+    trace.steps[trace.count++] = (ArmBranchStep){.pc = op->pc, .insn = op->word};
+}
+
+static void memory(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t address, void *data) {
+    if (cpu || !active || g_atomic_int_get(&stopped)) return;
+    const Instruction *op = data;
+    if (!trace.count || trace.steps[trace.count - 1].pc != op->pc) {
+        fail("memory_event_order"); return;
+    }
+    ArmBranchStep *s = &trace.steps[trace.count - 1];
+    qemu_plugin_mem_value value = qemu_plugin_mem_get_value(info);
+    if (s->byte_load || qemu_plugin_mem_is_store(info) || address > UINT32_MAX ||
+        qemu_plugin_mem_size_shift(info) != 0 || value.type != QEMU_PLUGIN_MEM_VALUE_U8) {
+        fail("unsupported_memory_access"); return;
+    }
+    s->byte_load = true;
+    s->address = address;
+    s->byte = value.data.u8;
+}
+
+static void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
+    (void)id;
+    if (g_atomic_int_get(&stopped)) return;
+    size_t count = qemu_plugin_tb_n_insns(tb);
+    g_mutex_lock(&translation_lock);
+    if (count > MAX_TRANSLATED - translated_count) {
+        g_atomic_int_set(&translation_full, 1);
+        g_mutex_unlock(&translation_lock);
+        return;
+    }
+    Instruction *ops = translated + translated_count;
+    translated_count += count;
+    g_mutex_unlock(&translation_lock);
+    for (size_t i = 0; i < count; i++) {
+        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
+        uint32_t word = 0;
+        bool full = qemu_plugin_insn_size(insn) == 4 &&
+                    qemu_plugin_insn_data(insn, &word, sizeof(word)) == sizeof(word);
+        ops[i] = (Instruction){qemu_plugin_insn_vaddr(insn), GUINT32_FROM_LE(word), full};
+        qemu_plugin_register_vcpu_insn_exec_cb(insn, execute, QEMU_PLUGIN_CB_R_REGS, &ops[i]);
+        qemu_plugin_register_vcpu_mem_cb(insn, memory, QEMU_PLUGIN_CB_NO_REGS,
+                                         QEMU_PLUGIN_MEM_RW, &ops[i]);
+    }
+}
+
+static void syscall_in(qemu_plugin_id_t id, unsigned cpu, int64_t nr, uint64_t fd, uint64_t buf,
+                       uint64_t size, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h) {
+    (void)id; (void)d; (void)e; (void)f; (void)g; (void)h;
+    if (cpu || g_atomic_int_get(&stopped)) return;
+    if (nr != ARM_READ || fd || active || pending || buf > UINT32_MAX || size > UINT32_MAX) {
+        fail("requires_one_stdin_read"); return;
+    }
+    pending = true;
+    trace.address = buf;
+    requested_bytes = size;
+}
+
+static void syscall_out(qemu_plugin_id_t id, unsigned cpu, int64_t nr, int64_t result) {
+    (void)id;
+    if (cpu || g_atomic_int_get(&stopped)) return;
+    if (!pending || nr != ARM_READ || result <= 0 || result > ARM_BRANCH_BYTES ||
+        (uint64_t)result > requested_bytes || (uint64_t)trace.address + result > (UINT64_C(1) << 32)) {
+        fail("stdin_read_outside_profile"); return;
+    }
+    if (!qemu_plugin_read_memory_vaddr(trace.address, scratch, result) ||
+        scratch->len != (guint)result) { fail("stdin_bytes_unavailable"); return; }
+    trace.length = result;
+    memcpy(trace.bytes, scratch->data, trace.length);
+    pending = false;
+    active = true;
+}
+
+static void hex_bytes(const uint8_t *bytes, uint32_t n) {
+    for (uint32_t i = 0; i < n; i++) fprintf(report, "%02x", bytes[i]);
+}
+
+static void finish(qemu_plugin_id_t id, void *data) {
+    (void)id; (void)data;
+    if (getpid() != owner) return;
+    if (g_atomic_int_get(&extra_vcpu)) failure = "multiple_vcpus";
+    if (g_atomic_int_get(&translation_full)) failure = "translation_limit";
+    ArmBranchResult r = {.status = "unsupported", .reason = failure ? failure : "target_not_reached"};
+    if (complete && !failure) r = tf_arm_branch_solve(&trace);
+    fprintf(report, "{\"schema\":1,\"profile\":\"a32-stdin\",\"status\":\"%s\",\"reason\":\"%s\","
+            "\"requested_pc\":%u,\"last_pc\":%u,\"steps\":%u,\"stdin_address\":%u,\"stdin_hex\":\"",
+            r.status, r.reason, requested_pc, trace.count ? trace.steps[trace.count - 1].pc : 0,
+            trace.count, trace.address);
+    hex_bytes(trace.bytes, trace.length);
+    fputs("\",\"loads\":[", report);
+    bool any = false;
+    for (unsigned i = 0; i < trace.count; i++) {
+        const ArmBranchStep *s = &trace.steps[i];
+        if (s->byte_load) {
+            fprintf(report, "%s{\"pc\":%u,\"address\":%u,\"value\":%u}",
+                    any ? "," : "", s->pc, s->address, s->byte);
+            any = true;
+        }
+    }
+    fputs("],\"taint_offsets\":[", report);
+    any = false;
+    for (unsigned i = 0; i < trace.length; i++) {
+        if (!(r.offsets & (UINT64_C(1) << i))) continue;
+        fprintf(report, "%s%u", any ? "," : "", i);
+        any = true;
+    }
+    fputc(']', report);
+    if (r.pc)
+        fprintf(report, ",\"branch_pc\":%u,\"compare_pc\":%u,\"target\":%u,\"fallthrough\":%u,"
+                "\"observed_next\":%u,\"taken\":%s,\"prefix_branches\":%u",
+                r.pc, r.compare_pc, r.destination, r.pc + 4, trace.successor,
+                r.taken ? "true" : "false", r.prefix_branches);
+    if (!strcmp(r.status, "boundary_witness")) {
+        fputs(",\"candidate_hex\":\"", report);
+        hex_bytes(r.candidate, trace.length);
+        fputc('"', report);
+    }
+    fputs("}\n", report);
+    if (fclose(report)) perror("ARM branch report");
+    g_byte_array_unref(scratch);
+    g_free(translated);
+}
+
+int tf_arm_branch_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, char **argv) {
+    const char *prefix = "tf-arm-branch=";
+    if (!info || info->system_emulation || g_strcmp0(info->target_name, "arm") || argc != 2 ||
+        !g_str_has_prefix(argv[0], prefix) || !argv[0][strlen(prefix)] ||
+        !g_str_has_prefix(argv[1], "pc=")) return -1;
+    const char *number = argv[1] + 3;
+    char *end;
+    errno = 0;
+    guint64 pc = g_ascii_strtoull(number, &end, 0);
+    if (!g_ascii_isdigit(*number) || *end || errno || !pc || pc > UINT32_MAX || (pc & 3))
+        return -1;
+    requested_pc = pc;
+    report = fopen(argv[0] + strlen(prefix), "wx");
+    if (!report) { perror("ARM branch report"); return -1; }
+    owner = getpid();
+    scratch = g_byte_array_new();
+    translated = g_new(Instruction, MAX_TRANSLATED);
+    TfQemuPluginCallbacks callbacks = {.vcpu_init = init_cpu, .translate = translate,
+        .syscall = syscall_in, .syscall_ret = syscall_out, .finish = finish};
+    tf_qemu_register_callbacks(id, &callbacks);
+    return 0;
+}
