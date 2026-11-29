@@ -61,13 +61,26 @@ static Value condition(Model *m, arm_cc cc) {
     }
 }
 
-static const char *branch(Model *m, const cs_arm *a, uint32_t next, bool last) {
-    if (a->op_count != 1 || a->operands[0].type != ARM_OP_IMM) return "branch_form";
-    uint32_t pc = m->origin.pc, target = a->operands[0].imm;
-    if (a->cc == ARM_CC_AL) return (!last && next == target) ? NULL : "unconditional_branch";
+static const char *branch(Model *m, const cs_insn *insn, uint32_t next, bool last) {
+    const cs_arm *a = &insn->detail->arm;
+    bool tests_register = insn->id == ARM_INS_CBZ || insn->id == ARM_INS_CBNZ;
+    unsigned dest = tests_register ? 1 : 0;
+    if (a->op_count != dest + 1 || a->operands[dest].type != ARM_OP_IMM) return "branch_form";
+    uint32_t pc = insn->address, fallthrough = pc + insn->size, target = a->operands[dest].imm;
+    if (!tests_register && a->cc == ARM_CC_AL)
+        return (!last && next == target) ? NULL : "unconditional_branch";
     bool taken = next == target;
-    if (target == pc + 4 || (!taken && next != pc + 4)) return "branch_successor";
-    Value cond = condition(m, a->cc);
+    if (target == fallthrough || (!taken && next != fallthrough)) return "branch_successor";
+    Value cond;
+    if (tests_register) {
+        Value value = operand(m, a->operands);
+        if (!m->trace->thumb || a->operands[0].type != ARM_OP_REG || !value.id)
+            return "compare_branch_operand";
+        cond = emit(m, IR_OP_EQ, 1, 0, value, constant(m, 0));
+        if (insn->id == ARM_INS_CBNZ) cond = emit(m, IR_OP_NOT, 1, 0, cond, (Value){0});
+    } else {
+        cond = condition(m, a->cc);
+    }
     if (!cond.id) return "unsupported_flags_or_condition";
     if (!last) {
         /* All preceding branches retain the outcomes observed by QEMU. */
@@ -76,13 +89,14 @@ static const char *branch(Model *m, const cs_arm *a, uint32_t next, bool last) {
         return guard(m, cond) ? NULL : "guard_build";
     }
     m->result.pc = pc;
-    m->result.compare_pc = m->compare_pc;
+    m->result.compare_pc = tests_register ? pc : m->compare_pc;
     m->result.offsets = cond.offsets;
     m->result.taken = taken;
     m->result.destination = target;
+    m->result.fallthrough = fallthrough;
     IrTerminator term = {.kind = IR_TERM_CJUMP, .condition = cond.id, .origin = m->origin,
         .successors = {{.kind = IR_TARGET_ADDRESS, .address = target},
-                       {.kind = IR_TARGET_ADDRESS, .address = pc + 4}},
+                       {.kind = IR_TARGET_ADDRESS, .address = fallthrough}},
         .has_observation = true, .observed_taken = taken, .observed_target = next};
     return ir_block_terminate(m->ir, m->block, term) ? NULL : "branch_build";
 }
@@ -120,16 +134,20 @@ static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
     const cs_arm *a = &insn->detail->arm;
     const cs_arm_op *op = a->operands;
     if (s->byte_load && insn->id != ARM_INS_LDRB) return "unexpected_load";
-    if (insn->id == ARM_INS_B) return branch(m, a, next, last);
+    if (insn->id == ARM_INS_B || insn->id == ARM_INS_CBZ || insn->id == ARM_INS_CBNZ)
+        return branch(m, insn, next, last);
     if (last) return "selected_pc_is_not_conditional_branch";
     if (a->writeback || a->cc != ARM_CC_AL || (a->update_flags && insn->id != ARM_INS_CMP))
         return "unsupported_side_effect";
     if (insn->id == ARM_INS_BX && a->op_count == 1) {
         Value address = operand(m, op);
         if (!address.id || address.offsets) return "indirect_target_unknown";
-        return guard(m, emit(m, IR_OP_EQ, 1, 0, address, constant(m, next))) ? NULL : "return_guard";
+        /* The runtime checks the successor's CPSR.T before admitting it.
+         * BX consumes bit zero for the ISA; callbacks report the aligned PC. */
+        uint32_t tagged_next = next | (uint32_t)m->trace->thumb;
+        return guard(m, emit(m, IR_OP_EQ, 1, 0, address, constant(m, tagged_next))) ? NULL : "return_guard";
     }
-    if (next != s->pc + 4) return "nonsequential_instruction";
+    if (next != s->pc + s->size) return "nonsequential_instruction";
     if (insn->id == ARM_INS_CMP && a->op_count == 2) {
         m->left = operand(m, op);
         m->right = operand(m, op + 1);
@@ -148,8 +166,10 @@ static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
         m->regs[rd] = emit(m, IR_OP_OR, 32, 0, low, constant(m, (uint32_t)op[1].imm << 16));
         return NULL;
     }
-    if ((insn->id == ARM_INS_ADD || insn->id == ARM_INS_SUB) && a->op_count == 3) {
-        Value left = operand(m, op + 1), right = operand(m, op + 2);
+    if ((insn->id == ARM_INS_ADD || insn->id == ARM_INS_SUB) &&
+        (a->op_count == 3 || (m->trace->thumb && a->op_count == 2))) {
+        Value left = a->op_count == 2 ? m->regs[rd] : operand(m, op + 1);
+        Value right = operand(m, op + a->op_count - 1);
         if (!left.id || !right.id) return "arithmetic_operands";
         m->regs[rd] = emit(m, insn->id == ARM_INS_ADD ? IR_OP_ADD : IR_OP_SUB, 32, 0, left, right);
         return NULL;
@@ -200,7 +220,8 @@ ArmBranchResult tf_arm_branch_solve(const ArmBranchTrace *t) {
     if (!t->count || t->count > ARM_BRANCH_STEPS || !t->length || t->length > ARM_BRANCH_BYTES)
         return m.result;
     csh handle;
-    if (cs_open(CS_ARCH_ARM, CS_MODE_ARM, &handle) != CS_ERR_OK) return m.result;
+    if (cs_open(CS_ARCH_ARM, t->thumb ? CS_MODE_THUMB : CS_MODE_ARM, &handle) != CS_ERR_OK)
+        return m.result;
     cs_insn *insn = NULL;
     m.ir = ir_module_create(NULL);
     if (!m.ir || cs_option(handle, CS_OPT_DETAIL, CS_OPT_ON) != CS_ERR_OK ||
@@ -212,9 +233,10 @@ ArmBranchResult tf_arm_branch_solve(const ArmBranchTrace *t) {
         const ArmBranchStep *s = &t->steps[i];
         uint32_t le = GUINT32_TO_LE(s->insn);
         const uint8_t *bytes = (const uint8_t *)&le;
-        size_t size = sizeof(le);
+        size_t size = s->size;
         uint64_t address = s->pc;
-        if (!cs_disasm_iter(handle, &bytes, &size, &address, insn) || size || !insn->detail) {
+        if ((size != 4 && !(t->thumb && size == 2)) ||
+            !cs_disasm_iter(handle, &bytes, &size, &address, insn) || size || !insn->detail) {
             m.result.reason = "decode_failed"; goto done;
         }
         m.origin = (IrOrigin){.seq_id = i + 1, .pc = s->pc, .descriptor_id = s->insn,

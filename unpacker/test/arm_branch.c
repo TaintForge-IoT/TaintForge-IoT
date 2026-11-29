@@ -6,7 +6,7 @@
 #include <string.h>
 #include <unistd.h>
 
-typedef struct { uint32_t pc, word; bool a32_size; } Instruction;
+typedef struct { uint32_t pc, word; uint8_t size; } Instruction;
 enum { MAX_TRANSLATED = 8192, ARM_READ = 3 };
 
 static ArmBranchTrace trace;
@@ -67,11 +67,14 @@ static void execute(unsigned cpu, void *data) {
     const Instruction *op = data;
     uint32_t cpsr;
     if (!read_reg(15, &cpsr)) { fail("missing_cpsr"); return; }
-    if (!op->a32_size || (cpsr & ((1u << 24) | (1u << 9) | (1u << 5))) || (op->pc & 3)) {
-        fail("requires_little_endian_a32"); return;
+    bool thumb = (cpsr & (1u << 5)) != 0;
+    if ((cpsr & ((1u << 24) | (1u << 9))) || thumb != trace.thumb ||
+        (op->size != 4 && !(thumb && op->size == 2)) || (op->pc & (thumb ? 1u : 3u))) {
+        fail(trace.thumb ? "requires_little_endian_thumb" : "requires_little_endian_a32");
+        return;
     }
     if ((uint64_t)op->pc < (uint64_t)trace.address + trace.length &&
-        (uint64_t)trace.address < (uint64_t)op->pc + 4) {
+        (uint64_t)trace.address < (uint64_t)op->pc + op->size) {
         fail("stdin_overlaps_code"); return;
     }
     if (trace.count && trace.steps[trace.count - 1].pc == requested_pc) {
@@ -80,12 +83,18 @@ static void execute(unsigned cpu, void *data) {
         g_atomic_int_set(&stopped, 1);
         return;
     }
+    /* Reject IT itself, and a read boundary entered with a live ITSTATE.
+     * A skipped, predicated write cannot be treated as an unconditional one. */
+    if (thumb && ((cpsr & ((3u << 25) | (63u << 10))) ||
+                  (op->size == 2 && (op->word & 0xff00) == 0xbf00 && (op->word & 15)))) {
+        fail("thumb_it_block"); return;
+    }
     if (trace.count == ARM_BRANCH_STEPS) { fail("trace_limit"); return; }
     if (!trace.count) {
         for (unsigned i = 0; i < G_N_ELEMENTS(trace.initial); i++)
             if (!read_reg(i, &trace.initial[i])) { fail("missing_boundary_register"); return; }
     }
-    trace.steps[trace.count++] = (ArmBranchStep){.pc = op->pc, .insn = op->word};
+    trace.steps[trace.count++] = (ArmBranchStep){.pc = op->pc, .insn = op->word, .size = op->size};
 }
 
 static void memory(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t address, void *data) {
@@ -121,9 +130,10 @@ static void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
     for (size_t i = 0; i < count; i++) {
         struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
         uint32_t word = 0;
-        bool full = qemu_plugin_insn_size(insn) == 4 &&
-                    qemu_plugin_insn_data(insn, &word, sizeof(word)) == sizeof(word);
-        ops[i] = (Instruction){qemu_plugin_insn_vaddr(insn), GUINT32_FROM_LE(word), full};
+        size_t size = qemu_plugin_insn_size(insn);
+        if ((size != 2 && size != 4) || qemu_plugin_insn_data(insn, &word, size) != size)
+            size = 0;
+        ops[i] = (Instruction){qemu_plugin_insn_vaddr(insn), GUINT32_FROM_LE(word), size};
         qemu_plugin_register_vcpu_insn_exec_cb(insn, execute, QEMU_PLUGIN_CB_R_REGS, &ops[i]);
         qemu_plugin_register_vcpu_mem_cb(insn, memory, QEMU_PLUGIN_CB_NO_REGS,
                                          QEMU_PLUGIN_MEM_RW, &ops[i]);
@@ -168,9 +178,12 @@ static void finish(qemu_plugin_id_t id, void *data) {
     if (g_atomic_int_get(&translation_full)) failure = "translation_limit";
     ArmBranchResult r = {.status = "unsupported", .reason = failure ? failure : "target_not_reached"};
     if (complete && !failure) r = tf_arm_branch_solve(&trace);
-    fprintf(report, "{\"schema\":1,\"profile\":\"a32-stdin\",\"status\":\"%s\",\"reason\":\"%s\","
-            "\"requested_pc\":%u,\"last_pc\":%u,\"steps\":%u,\"stdin_address\":%u,\"stdin_hex\":\"",
-            r.status, r.reason, requested_pc, trace.count ? trace.steps[trace.count - 1].pc : 0,
+    fprintf(report, "{\"schema\":1,\"profile\":\"%s-stdin\",\"status\":\"%s\",\"reason\":\"%s\","
+            "\"requested_pc\":%u,\"first_pc\":%u,\"last_pc\":%u,\"steps\":%u,"
+            "\"stdin_address\":%u,\"stdin_hex\":\"",
+            trace.thumb ? "thumb" : "a32", r.status, r.reason, requested_pc,
+            trace.count ? trace.steps[0].pc : 0,
+            trace.count ? trace.steps[trace.count - 1].pc : 0,
             trace.count, trace.address);
     hex_bytes(trace.bytes, trace.length);
     fputs("\",\"loads\":[", report);
@@ -191,11 +204,20 @@ static void finish(qemu_plugin_id_t id, void *data) {
         any = true;
     }
     fputc(']', report);
-    if (r.pc)
+    if (r.pc) {
+        const ArmBranchStep *branch = &trace.steps[trace.count - 1];
+        uint32_t raw = GUINT32_TO_LE(branch->insn);
+        unsigned narrow = 0;
+        for (unsigned i = 0; i < trace.count; i++) narrow += trace.steps[i].size == 2;
         fprintf(report, ",\"branch_pc\":%u,\"compare_pc\":%u,\"target\":%u,\"fallthrough\":%u,"
-                "\"observed_next\":%u,\"taken\":%s,\"prefix_branches\":%u",
-                r.pc, r.compare_pc, r.destination, r.pc + 4, trace.successor,
-                r.taken ? "true" : "false", r.prefix_branches);
+                "\"observed_next\":%u,\"taken\":%s,\"prefix_branches\":%u,"
+                "\"steps_16\":%u,\"steps_32\":%u,\"branch_size\":%u,\"branch_hex\":\"",
+                r.pc, r.compare_pc, r.destination, r.fallthrough, trace.successor,
+                r.taken ? "true" : "false", r.prefix_branches, narrow, trace.count - narrow,
+                (unsigned)branch->size);
+        hex_bytes((const uint8_t *)&raw, branch->size);
+        fputc('"', report);
+    }
     if (!strcmp(r.status, "boundary_witness")) {
         fputs(",\"candidate_hex\":\"", report);
         hex_bytes(r.candidate, trace.length);
@@ -209,14 +231,20 @@ static void finish(qemu_plugin_id_t id, void *data) {
 
 int tf_arm_branch_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, char **argv) {
     const char *prefix = "tf-arm-branch=";
-    if (!info || info->system_emulation || g_strcmp0(info->target_name, "arm") || argc != 2 ||
+    if (!info || info->system_emulation || g_strcmp0(info->target_name, "arm") ||
+        (argc != 2 && argc != 3) ||
         !g_str_has_prefix(argv[0], prefix) || !argv[0][strlen(prefix)] ||
         !g_str_has_prefix(argv[1], "pc=")) return -1;
+    if (argc == 3) {
+        if (!strcmp(argv[2], "isa=thumb")) trace.thumb = true;
+        else if (strcmp(argv[2], "isa=a32")) return -1;
+    }
     const char *number = argv[1] + 3;
     char *end;
     errno = 0;
     guint64 pc = g_ascii_strtoull(number, &end, 0);
-    if (!g_ascii_isdigit(*number) || *end || errno || !pc || pc > UINT32_MAX || (pc & 3))
+    if (!g_ascii_isdigit(*number) || *end || errno || !pc || pc > UINT32_MAX ||
+        (pc & (trace.thumb ? 1u : 3u)))
         return -1;
     requested_pc = pc;
     report = fopen(argv[0] + strlen(prefix), "wx");
