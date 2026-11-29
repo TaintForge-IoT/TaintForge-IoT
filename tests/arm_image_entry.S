@@ -4,9 +4,33 @@
 .arch armv5te
 .arm
 .equ IMAGE_BASE, 0x200000
+/* Raw Linux thread creation. The worker uses only registers on a separate stack. */
+.macro thread_args invalid=0
+    mov r0, #0x100                    /* CLONE_VM */
+    orr r0, r0, #0x10000             /* CLONE_THREAD */
+.if !\invalid
+    orr r0, r0, #0xe00               /* FS, FILES, SIGHAND */
+    orr r0, r0, #0x40000             /* SYSVSEM */
+.endif
+    sub r1, sp, #256
+    mov r2, #0
+    mov r3, #0
+    mov r4, #0
+    mov r7, #120
+.endm
 .text
 .global _start
 _start:
+.if SCENARIO == 11
+    thread_args
+    svc #0
+    cmp r0, #0
+    blt fail
+    bne early_parent
+    mov r7, #1
+    svc #0
+early_parent:
+.endif
     mov r0, #IMAGE_BASE
     mov r3, #0x32
     bl map_page
@@ -32,6 +56,9 @@ _start:
     mov r1, #4096
     mov r7, #91
     svc #0
+.if SCENARIO == 14
+    thread_args                      /* first payload instruction is clone itself */
+.endif
     bx r8
 
 map_page:
@@ -77,8 +104,47 @@ header:
 .endif
     .word 7, 4096
 payload:
+.if SCENARIO == 14
+    svc #0
+.else
     str sp, [pc, #(marker-payload-8)]
     str sp, [pc, #(file_end-payload-12)]
+.endif
+.if SCENARIO == 12
+    thread_args 1                    /* EINVAL: QEMU did not create a thread */
+    svc #0
+    cmn r0, #22
+    bne thread_failed
+.endif
+.if (SCENARIO == 10) || (SCENARIO == 13) || (SCENARIO == 15)
+    thread_args
+    svc #0
+.endif
+.if (SCENARIO == 10) || (SCENARIO == 13) || (SCENARIO == 14) || (SCENARIO == 15)
+    cmp r0, #0
+    blt thread_failed
+    bgt main_thread_exit
+.if SCENARIO == 13
+    mov r7, #11                      /* an unsupported exec attempt in the worker */
+    mov r1, #0
+    mov r2, #0
+    svc #0
+.elseif SCENARIO == 15
+    mov r7, #432
+    add r7, r7, #3                   /* clone3 returns ENOSYS under QEMU 11.0.1 */
+    mov r1, #0
+    svc #0
+    cmn r0, #38
+    bne thread_failed
+.endif
+    mov r0, #42
+    mov r7, #248                     /* worker may exit before clone returns */
+    svc #0
+main_thread_exit:
+    mov r0, #42
+    mov r7, #1
+    svc #0
+.endif
 .if SCENARIO == 4
     /* Unsupported exec attempt after a successful candidate capture. */
     mov r0, #0
@@ -93,6 +159,12 @@ payload:
     movne r0, #42
     mov r7, #1
     svc #0
+.if SCENARIO >= 10
+thread_failed:
+    mov r0, #77
+    mov r7, #248
+    svc #0
+.endif
 marker:
     .word 0x5a
 file_end:

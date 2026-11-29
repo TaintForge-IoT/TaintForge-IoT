@@ -95,6 +95,33 @@ class ArmOepStoreTests(unittest.TestCase):
                 else:
                     self.assertEqual((report["status"], report["selected_oep"]), ("no_candidate", None))
 
+    def test_thread_boundary(self):
+        scenarios = ((10, "late clone", True, True), (11, "early clone", False, False),
+                     (12, "rejected clone", True, False), (13, "worker exec", False, False),
+                     (14, "clone at entry", False, False), (15, "worker ENOSYS", True, True))
+        for scenario, name, valid, threaded in scenarios:
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                run = Path(tmp)
+                self.assemble("arm_image_entry.S", scenario, run)
+                options = self.plugin + ",tf-arm-oep=report.json,tf-arm-image=rebuilt.elf"
+                guest = subprocess.run([self.qemu, "-plugin", options, "./guest"],
+                                       cwd=run, capture_output=True, timeout=10)
+                self.assertEqual(guest.returncode, 42, guest.stderr)
+                report = json.loads((run/"report.json").read_text())
+                self.assertEqual(report["status"], "selected" if valid else "unsupported_profile")
+                self.assertEqual(report["image_status"], "rebuilt" if valid else "no_selected_oep")
+                self.assertEqual((run/"rebuilt.elf").exists(), valid)
+                if threaded:
+                    self.assertEqual(report["handoff_scope"], "before_first_thread_clone")
+                    self.assertGreater(report["first_thread_clone_seq"], report["exec_seq"])
+                else:
+                    self.assertNotIn("first_thread_clone_seq", report)
+                if valid:
+                    # The payload overwrites this word immediately after the snapshot.
+                    self.assertEqual((run/"rebuilt.elf").read_bytes()[-4:], b"\x5a\0\0\0")
+                    replay = subprocess.run([self.qemu, "./rebuilt.elf"], cwd=run, timeout=10)
+                    self.assertEqual(replay.returncode, 42)
+
     def test_entry_image(self):
         cases = ("rebuilt", "nonzero_bss", "unreadable_load", "image_budget", "no_selected_oep")
         for scenario, expected in enumerate(cases):

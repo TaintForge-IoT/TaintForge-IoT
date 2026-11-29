@@ -8,6 +8,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <inttypes.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -19,6 +20,7 @@ enum { ARM_EXIT = 1, ARM_FORK = 2, ARM_WRITE = 4, ARM_OPEN = 5, ARM_CLOSE = 6,
        ARM_FTRUNCATE = 93, ARM_CLONE = 120, ARM_MPROTECT = 125, ARM_MSYNC = 144,
        ARM_VFORK = 190, ARM_MMAP2 = 192, ARM_EXIT_GROUP = 248, ARM_MEMFD_CREATE = 385,
        ARM_EXECVEAT = 387, ARM_CLONE3 = 435, ARM_CACHEFLUSH = 0xf0002 };
+enum { ARM_ENOSYS = 38 };
 enum { SHARED_MAP = 1, PRIVATE_MAP = 2, ANONYMOUS_MAP = 0x20 };
 
 typedef struct {
@@ -53,7 +55,12 @@ static FILE *report;
 static GByteArray *buffer;
 static struct qemu_plugin_register *cpsr;
 static bool found_cpsr;
-static gint unsupported;
+/* Only vCPU 0 mutates the candidate and its private image. Arm the boundary
+ * before clone enters QEMU: a new vCPU can execute before the caller returns. */
+enum { TRACKING, THREAD_PENDING, THREADED, UNSUPPORTED };
+static gint phase;
+/* A clone3 call with no return yet cannot be treated as an ENOSYS probe. */
+static gint pending_clone3;
 static size_t shadow_pages;
 static uint64_t seq, next_pc, unmap_seq;
 static uint32_t prev_pc, args[6];
@@ -106,14 +113,14 @@ static void forget_maps(uint64_t start, uint64_t end) {
 static Store *byte_at(Mapping *m, uint64_t addr, bool create) {
     uint64_t offset = m->offset + addr - m->base;
     if (offset / PAGE > G_MAXSIZE) {
-        g_atomic_int_set(&unsupported, 1);
+        g_atomic_int_set(&phase, UNSUPPORTED);
         return NULL;
     }
     gpointer key = GSIZE_TO_POINTER((gsize)(offset / PAGE));
     Store *page = g_hash_table_lookup(m->pages, key);
     if (!page && create) {
         if (shadow_pages == MAX_SHADOW_PAGES) {
-            g_atomic_int_set(&unsupported, 1);
+            g_atomic_int_set(&phase, UNSUPPORTED);
             return NULL;
         }
         page = g_new0(Store, PAGE);
@@ -124,7 +131,7 @@ static Store *byte_at(Mapping *m, uint64_t addr, bool create) {
 }
 
 static void store(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, void *data) {
-    if (cpu || g_atomic_int_get(&unsupported)) return;
+    if (cpu || g_atomic_int_get(&phase) != TRACKING) return;
     unsigned size = 1u << qemu_plugin_mem_size_shift(info);
     Mapping *m = mapping_at(addr);
     if ((!m || !m->pages) && (addr % PAGE) + size <= PAGE) return;
@@ -136,7 +143,7 @@ static void store(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, void 
     case QEMU_PLUGIN_MEM_VALUE_U32: lo = value.data.u32; break;
     case QEMU_PLUGIN_MEM_VALUE_U64: lo = value.data.u64; break;
     case QEMU_PLUGIN_MEM_VALUE_U128: lo = value.data.u128.low; hi = value.data.u128.high; break;
-    default: g_atomic_int_set(&unsupported, 1); return;
+    default: g_atomic_int_set(&phase, UNSUPPORTED); return;
     }
     bool big = qemu_plugin_mem_is_big_endian(info);
     for (unsigned i = 0; i < size; i++) {
@@ -271,7 +278,7 @@ static void consider(uint32_t pc, unsigned size) {
     for (unsigned i = 0; i < size; i++)
         if (buffer->data[i] != c.bytes[i].value) return;
     if (!found_cpsr || !tf_qemu_read_register_exact(cpsr, buffer, 4)) {
-        g_atomic_int_set(&unsupported, 1);
+        g_atomic_int_set(&phase, UNSUPPORTED);
         return;
     }
     c.cpsr = (uint32_t)buffer->data[0] | (uint32_t)buffer->data[1] << 8 |
@@ -285,7 +292,7 @@ static void consider(uint32_t pc, unsigned size) {
 }
 
 static void exec_insn(unsigned cpu, void *data) {
-    if (cpu || g_atomic_int_get(&unsupported)) return;
+    if (cpu || g_atomic_int_get(&phase) != TRACKING) return;
     uint32_t tag = GPOINTER_TO_UINT(data), pc = tag & ~1u;
     unsigned size = (tag & 1) ? 4 : 2;
     if (++seq == 1) {
@@ -307,12 +314,14 @@ static void exec_insn(unsigned cpu, void *data) {
 
 static void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
     (void)id;
+    int state = g_atomic_int_get(&phase);
+    if (state == THREADED || state == UNSUPPORTED) return;
     for (size_t i = 0; i < qemu_plugin_tb_n_insns(tb); i++) {
         struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
         unsigned size = qemu_plugin_insn_size(insn);
         uint32_t pc = qemu_plugin_insn_vaddr(insn);
         if ((size != 2 && size != 4) || (pc & 1)) {
-            g_atomic_int_set(&unsupported, 1);
+            g_atomic_int_compare_and_exchange(&phase, TRACKING, UNSUPPORTED);
             return;
         }
         qemu_plugin_register_vcpu_insn_exec_cb(insn, exec_insn, QEMU_PLUGIN_CB_R_REGS,
@@ -325,9 +334,10 @@ static void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
 static void init_cpu(qemu_plugin_id_t id, unsigned cpu) {
     (void)id;
     if (cpu) {
-        g_atomic_int_set(&unsupported, 1);
+        g_atomic_int_compare_and_exchange(&phase, TRACKING, UNSUPPORTED);
         return;
     }
+    if (g_atomic_int_get(&phase) != TRACKING) return;
     GArray *regs = qemu_plugin_get_registers();
     for (guint i = 0; regs && i < regs->len; i++) {
         qemu_plugin_reg_descriptor r = g_array_index(regs, qemu_plugin_reg_descriptor, i);
@@ -340,16 +350,40 @@ static void init_cpu(qemu_plugin_id_t id, unsigned cpu) {
     if (regs) g_array_free(regs, true);
 }
 
+static bool thread_clone(int64_t nr, uint64_t flags) {
+    return nr == ARM_CLONE && (flags & (CLONE_VM | CLONE_THREAD | CLONE_VFORK)) ==
+                              (CLONE_VM | CLONE_THREAD);
+}
+
 static void syscall_in(qemu_plugin_id_t id, unsigned cpu, int64_t n, uint64_t a, uint64_t b,
                        uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h) {
     (void)id; (void)g; (void)h;
-    if (cpu || g_atomic_int_get(&unsupported)) return;
-    unmap_seq = 0;
-    if (n == ARM_FORK || n == ARM_VFORK || n == ARM_CLONE || n == ARM_CLONE3 ||
-        n == ARM_EXECVE || n == ARM_EXECVEAT) {
-        g_atomic_int_set(&unsupported, 1);
+    int state = g_atomic_int_get(&phase);
+    if (n == ARM_CLONE3) {
+        /* glibc probes clone3 before falling back to clone on ENOSYS. */
+        g_atomic_int_inc(&pending_clone3);
+        if (!cpu && state == TRACKING) unmap_seq = 0;
         return;
     }
+    if (state == UNSUPPORTED) return;
+    if (cpu && state == THREAD_PENDING) {
+        /* A worker may reach exit_group before the parent's syscall return. */
+        g_atomic_int_compare_and_exchange(&phase, THREAD_PENDING, THREADED);
+    }
+    if (!cpu && state == TRACKING) unmap_seq = 0;
+    if (thread_clone(n, a)) {
+        if (state != TRACKING) return;
+        if (!cpu && selected.saw_successor && !ambiguous && (!image_path || image_bytes)) {
+            g_atomic_int_compare_and_exchange(&phase, TRACKING, THREAD_PENDING);
+            return;
+        }
+    }
+    if (n == ARM_FORK || n == ARM_VFORK || n == ARM_CLONE || n == ARM_CLONE3 ||
+        n == ARM_EXECVE || n == ARM_EXECVEAT) {
+        g_atomic_int_set(&phase, UNSUPPORTED);
+        return;
+    }
+    if (cpu || state != TRACKING) return;
     args[0] = a; args[1] = b; args[2] = c;
     args[3] = d; args[4] = e; args[5] = f;
 }
@@ -370,7 +404,23 @@ static void forget_shared_writes(void) {
 
 static void syscall_out(qemu_plugin_id_t id, unsigned cpu, int64_t n, int64_t result) {
     (void)id;
-    if (cpu || g_atomic_int_get(&unsupported)) return;
+    if (n == ARM_CLONE3) {
+        if ((int32_t)result != -ARM_ENOSYS)
+            g_atomic_int_set(&phase, UNSUPPORTED);
+        g_atomic_int_add(&pending_clone3, -1);
+        return;
+    }
+    if (cpu) return;
+    int state = g_atomic_int_get(&phase);
+    if (n == ARM_CLONE && state == THREAD_PENDING) {
+        /* If QEMU rejected the call, keep looking for competing handoffs. */
+        int next = UNSUPPORTED;
+        if (result > 0 && (uint32_t)result < (uint32_t)-4095) next = THREADED;
+        else if ((uint32_t)result >= (uint32_t)-4095) next = TRACKING;
+        g_atomic_int_compare_and_exchange(&phase, THREAD_PENDING, next);
+        return;
+    }
+    if (state != TRACKING) return;
     uint32_t ret = result;
     if (ret >= (uint32_t)-4095) return;
     uint64_t start = args[0], end = page_end(start, args[1]);
@@ -404,7 +454,7 @@ static void syscall_out(qemu_plugin_id_t id, unsigned cpu, int64_t n, int64_t re
                 m.pages = g_hash_table_ref(hist);
             } else if (args[2] & 2) {
                 /* Writes via an untracked shared alias would escape the history. */
-                g_atomic_int_set(&unsupported, 1);
+                g_atomic_int_set(&phase, UNSUPPORTED);
             }
         }
         g_array_append_val(maps, m);
@@ -453,7 +503,9 @@ static void syscall_out(qemu_plugin_id_t id, unsigned cpu, int64_t n, int64_t re
 static void finish(qemu_plugin_id_t id, void *data) {
     (void)id; (void)data;
     if (getpid() != owner) return;
-    const char *status = g_atomic_int_get(&unsupported) ? "unsupported_profile" :
+    int state = g_atomic_int_get(&phase);
+    bool incomplete = state == UNSUPPORTED || state == THREAD_PENDING || g_atomic_int_get(&pending_clone3);
+    const char *status = incomplete ? "unsupported_profile" :
                          ambiguous ? "ambiguous" : selected.saw_successor ? "selected" : "no_candidate";
     fprintf(report, "{\"schema_version\":1,\"status\":\"%s\",\"handoffs_checked\":%u,"
                     "\"selected_oep\":", status, handoffs);
@@ -476,6 +528,9 @@ static void finish(qemu_plugin_id_t id, void *data) {
                     i ? "," : "", s->value, s->writer, s->seq);
         }
         fputc(']', report);
+        if (state == THREADED)
+            fprintf(report, ",\"handoff_scope\":\"before_first_thread_clone\","
+                            "\"first_thread_clone_seq\":%" PRIu64, seq);
     }
     if (image_path) {
         if (strcmp(status, "selected")) image_status = "no_selected_oep";
