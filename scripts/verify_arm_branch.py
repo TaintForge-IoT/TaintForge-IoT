@@ -33,7 +33,7 @@ def guest(qemu, elf, data, options=()):
     return subprocess.run([qemu, *options, elf], input=data, capture_output=True, timeout=15)
 
 
-def analyze(args, elf, data, pc, root):
+def analyze(args, elf, data, pc, root, qemu_options=()):
     root.mkdir()
     (root / "seed.bin").write_bytes(data)
     report = root / "analysis.json"
@@ -41,7 +41,7 @@ def analyze(args, elf, data, pc, root):
            str(report).replace(",", ",,") + f",pc={pc:#x}")
     if args.isa == "thumb":
         opt += ",isa=thumb"
-    run = guest(args.qemu, elf, data, ["-plugin", opt])
+    run = guest(args.qemu, elf, data, [*qemu_options, "-plugin", opt])
     if not report.is_file():
         raise ValueError(f"missing {report}: {run.stderr!r}")
     return run, json.loads(report.read_bytes())
@@ -102,8 +102,8 @@ def replay_witness(args, elf, pc, seed, root, offsets):
         require(any(load["address"] - r["stdin_address"] == offset and load["value"] == seed[offset]
                     for load in r["loads"]), "no matching guest load from the read")
     candidate = bytes.fromhex(r["candidate_hex"])
-    require(len(seed) == len(candidate) and
-            [i for i, (a, b) in enumerate(zip(seed, candidate)) if a != b] == offsets,
+    changed = [i for i, (a, b) in enumerate(zip(seed, candidate)) if a != b]
+    require(len(seed) == len(candidate) and changed and set(changed) <= set(offsets),
             "candidate changed an unrelated byte")
     (root / "candidate.bin").write_bytes(candidate)
     before, left = independent(args.qemu, elf, seed, root / "baseline-pcs.log", args.isa)
@@ -128,7 +128,7 @@ def replay_witness(args, elf, pc, seed, root, offsets):
             after_pc == (r["fallthrough"] if r["taken"] else r["target"]) and before_pc != after_pc,
             "plain QEMU did not take the opposite edge")
     result = {"seed": seed.hex(), "candidate": candidate.hex(), "offsets": offsets,
-              "isa": args.isa, "branch_hex": r["branch_hex"], "branch_size": r["branch_size"],
+              "changed_offsets": changed, "isa": args.isa, "branch_hex": r["branch_hex"], "branch_size": r["branch_size"],
               "steps_16": narrow, "steps_32": len(code) - narrow,
               "compare_pc": hex(r["compare_pc"]), "branch_pc": hex(pc),
               "before_pc": hex(before_pc), "after_pc": hex(after_pc),
@@ -170,13 +170,11 @@ def controls(args, elf, root):
     if args.isa == "thumb":
         expected += (
             ("arm_entry", b"\4F", "unsupported", "requires_little_endian_thumb", []),
-            ("it-taken", b"\2\1", "unsupported", "thumb_it_block", []),
-            ("it-skipped", b"\2\0", "unsupported", "thumb_it_block", []),
             ("flag_writer", b"\5F", "unsupported", "unsupported_side_effect", []),
         )
     else:
         expected += (("thumb_entry", b"\2F", "unsupported", "requires_little_endian_a32", []),)
-    aliases = {"empty-read": "guarded", "it-taken": "it_end", "it-skipped": "it_end"}
+    aliases = {"empty-read": "guarded"}
     result = {}
     for name, seed, status, reason, offsets in expected:
         pc = symbols[aliases.get(name, name)]
@@ -185,6 +183,15 @@ def controls(args, elf, root):
                 (status, reason, offsets) and "candidate_hex" not in r, f"{name}: {r}")
         result[name] = {"status": status, "reason": reason, "offsets": offsets}
     if args.isa == "thumb":
+        for name, byte, executed in (("it-taken", 1, 1), ("it-skipped", 0, 0)):
+            check = root / name
+            before, after, _, row = replay_witness(args, args.controls, symbols["it_end"],
+                                                   bytes([2, byte]), check, [1])
+            r = json.loads((check / "analysis.json").read_bytes())
+            require(same_output(before, after) and before.returncode == 0 and
+                    (r["it_blocks"], r["it_slots"], r["it_executed"]) == (1, 1, executed)
+                    and r["observed_taint_offsets"] == [1], f"{name}: IT accounting")
+            result[name] = row
         for name, seed, width, codes in (("direct_cbz", b"\6\0", 2, (11, 10)),
                                          ("direct_cbnz", b"\7\1", 2, (11, 10)),
                                          ("wide_branch", b"\x08\x01", 4, (10, 11))):
@@ -215,17 +222,7 @@ def controls(args, elf, root):
     return result
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__)
-    for key in ("qemu", "plugin", "packet", "packed", "controls", "output"):
-        p.add_argument("--" + key, type=Path, required=True)
-    p.add_argument("--pc", required=True, type=lambda v: int(v, 0))
-    p.add_argument("--isa", choices=("a32", "thumb"), default="a32")
-    args = p.parse_args()
-    for key in ("qemu", "plugin", "packet", "packed", "controls", "output"):
-        setattr(args, key, getattr(args, key).resolve())
-    root = args.output
-    root.mkdir(parents=True, exist_ok=False)
+def capture_parser(args, root):
     rebuilt = root / "rebuilt.elf"
     capture = root / "capture.json"
     opt = ",".join(str(item).replace(",", ",,") for item in
@@ -240,8 +237,23 @@ def main():
             bool(entry & 1) == (args.isa == "thumb") and
             all(ElfImage(path).target.entry_point == entry for path in (rebuilt, args.packet)),
             "OEP/ISA disagrees with the original or rebuilt ELF")
+    return rebuilt, image["selected_oep"]
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    for key in ("qemu", "plugin", "packet", "packed", "controls", "output"):
+        p.add_argument("--" + key, type=Path, required=True)
+    p.add_argument("--pc", required=True, type=lambda v: int(v, 0))
+    p.add_argument("--isa", choices=("a32", "thumb"), default="a32")
+    args = p.parse_args()
+    for key in ("qemu", "plugin", "packet", "packed", "controls", "output"):
+        setattr(args, key, getattr(args, key).resolve())
+    root = args.output
+    root.mkdir(parents=True, exist_ok=False)
+    rebuilt, entry = capture_parser(args, root)
     evidence = {"isa": args.isa, "qemu": sha(args.qemu), "plugin": sha(args.plugin), "packet": sha(args.packet),
-                "packed": sha(args.packed), "rebuilt": sha(rebuilt), "oep": image["selected_oep"],
+                "packed": sha(args.packed), "rebuilt": sha(rebuilt), "oep": entry,
                 "forms": {}}
     for name, elf in (("rebuilt", rebuilt), ("original", args.packet)):
         group = root / name

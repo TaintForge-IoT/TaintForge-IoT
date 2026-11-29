@@ -8242,7 +8242,8 @@ static void vcpu_syscall_ret(qemu_plugin_id_t id, unsigned int vcpu_idx, int64_t
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc,
                                            char **argv) {
-    if (argc && g_str_has_prefix(argv[0], "tf-arm-branch="))
+    if (argc && (g_str_has_prefix(argv[0], "tf-arm-branch=") ||
+                 g_str_has_prefix(argv[0], "tf-thumb-observe=")))
         return tf_arm_branch_install(id, info, argc, argv);
     if (argc && (g_str_has_prefix(argv[0], "tf-arm-oep=") ||
                  g_str_has_prefix(argv[0], "tf-arm-image=")))

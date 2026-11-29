@@ -10,6 +10,8 @@ typedef struct { uint32_t pc, word; uint8_t size; } Instruction;
 enum { MAX_TRANSLATED = 8192, ARM_READ = 3 };
 
 static ArmBranchTrace trace;
+static bool observe;
+static ArmRegisterObservation observation;
 static Instruction *translated;
 static GMutex translation_lock;
 static guint translated_count;
@@ -77,24 +79,29 @@ static void execute(unsigned cpu, void *data) {
         (uint64_t)trace.address < (uint64_t)op->pc + op->size) {
         fail("stdin_overlaps_code"); return;
     }
-    if (trace.count && trace.steps[trace.count - 1].pc == requested_pc) {
+    bool at_boundary = observe ? op->pc == requested_pc :
+                                 (trace.count && trace.steps[trace.count - 1].pc == requested_pc);
+    if (at_boundary) {
+        if (observe) {
+            for (unsigned i = 0; i < G_N_ELEMENTS(trace.final); i++)
+                if (!read_reg(i, &trace.final[i])) { fail("missing_boundary_register"); return; }
+        }
         trace.successor = op->pc;
         complete = true;
         g_atomic_int_set(&stopped, 1);
         return;
     }
-    /* Reject IT itself, and a read boundary entered with a live ITSTATE.
-     * A skipped, predicated write cannot be treated as an unconditional one. */
-    if (thumb && ((cpsr & ((3u << 25) | (63u << 10))) ||
-                  (op->size == 2 && (op->word & 0xff00) == 0xbf00 && (op->word & 15)))) {
-        fail("thumb_it_block"); return;
+    /* A predicate from before the read has no producer in this trace. */
+    if (thumb && !trace.count && (cpsr & ((3u << 25) | (63u << 10)))) {
+        fail("thumb_it_before_read"); return;
     }
     if (trace.count == ARM_BRANCH_STEPS) { fail("trace_limit"); return; }
     if (!trace.count) {
         for (unsigned i = 0; i < G_N_ELEMENTS(trace.initial); i++)
             if (!read_reg(i, &trace.initial[i])) { fail("missing_boundary_register"); return; }
     }
-    trace.steps[trace.count++] = (ArmBranchStep){.pc = op->pc, .insn = op->word, .size = op->size};
+    trace.steps[trace.count++] = (ArmBranchStep){
+        .pc = op->pc, .insn = op->word, .size = op->size, .zero_flag = !!(cpsr & (1u << 30))};
 }
 
 static void memory(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t address, void *data) {
@@ -105,13 +112,20 @@ static void memory(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t address, v
     }
     ArmBranchStep *s = &trace.steps[trace.count - 1];
     qemu_plugin_mem_value value = qemu_plugin_mem_get_value(info);
-    if (s->byte_load || qemu_plugin_mem_is_store(info) || address > UINT32_MAX ||
-        qemu_plugin_mem_size_shift(info) != 0 || value.type != QEMU_PLUGIN_MEM_VALUE_U8) {
+    if (s->load_size || qemu_plugin_mem_is_store(info) || address > UINT32_MAX) {
         fail("unsupported_memory_access"); return;
     }
-    s->byte_load = true;
+    if (qemu_plugin_mem_size_shift(info) == 0 && value.type == QEMU_PLUGIN_MEM_VALUE_U8) {
+        s->load_size = 1;
+        s->load_value = value.data.u8;
+    } else if (observe && qemu_plugin_mem_size_shift(info) == 2 &&
+               value.type == QEMU_PLUGIN_MEM_VALUE_U32 && address <= UINT32_MAX - 3) {
+        s->load_size = 4;
+        s->load_value = value.data.u32;
+    } else {
+        fail("unsupported_memory_access"); return;
+    }
     s->address = address;
-    s->byte = value.data.u8;
 }
 
 static void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
@@ -171,17 +185,56 @@ static void hex_bytes(const uint8_t *bytes, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) fprintf(report, "%02x", bytes[i]);
 }
 
+static void write_offsets(uint64_t offsets) {
+    bool any = false;
+    fputc('[', report);
+    for (unsigned i = 0; i < trace.length; i++) {
+        if (!(offsets & (UINT64_C(1) << i))) continue;
+        fprintf(report, "%s%u", any ? "," : "", i);
+        any = true;
+    }
+    fputc(']', report);
+}
+
+static void write_sources(ArmSources s) {
+    fputs("\"data_offsets\":", report);
+    write_offsets(s.data);
+    fputs(",\"predicate_offsets\":", report);
+    write_offsets(s.predicate);
+    fputs(",\"address_offsets\":", report);
+    write_offsets(s.address);
+}
+
+static void write_observation(void) {
+    fputs(",\"registers\":{", report);
+    for (unsigned i = 0; i < G_N_ELEMENTS(trace.final); i++) {
+        fprintf(report, "%s\"r%u\":{\"value\":%u,", i ? "," : "", i, trace.final[i]);
+        write_sources(observation.registers[i]);
+        fputc('}', report);
+    }
+    fputs("},\"it_predicates\":[", report);
+    for (unsigned i = 0; i < observation.count; i++) {
+        const ArmItPredicate *p = &observation.predicates[i];
+        fprintf(report, "%s{\"pc\":%u,\"compare_pc\":%u,\"z\":%s,",
+                i ? "," : "", p->pc, p->compare_pc, p->zero ? "true" : "false");
+        write_sources(p->sources);
+        fputc('}', report);
+    }
+    fputc(']', report);
+}
+
 static void finish(qemu_plugin_id_t id, void *data) {
     (void)id; (void)data;
     if (getpid() != owner) return;
     if (g_atomic_int_get(&extra_vcpu)) failure = "multiple_vcpus";
     if (g_atomic_int_get(&translation_full)) failure = "translation_limit";
     ArmBranchResult r = {.status = "unsupported", .reason = failure ? failure : "target_not_reached"};
-    if (complete && !failure) r = tf_arm_branch_solve(&trace);
-    fprintf(report, "{\"schema\":1,\"profile\":\"%s-stdin\",\"status\":\"%s\",\"reason\":\"%s\","
+    if (complete && !failure)
+        r = observe ? tf_arm_observe_registers(&trace, &observation) : tf_arm_branch_solve(&trace);
+    fprintf(report, "{\"schema\":1,\"profile\":\"%s\",\"status\":\"%s\",\"reason\":\"%s\","
             "\"requested_pc\":%u,\"first_pc\":%u,\"last_pc\":%u,\"steps\":%u,"
             "\"stdin_address\":%u,\"stdin_hex\":\"",
-            trace.thumb ? "thumb" : "a32", r.status, r.reason, requested_pc,
+            observe ? "thumb-registers" : (trace.thumb ? "thumb-stdin" : "a32-stdin"), r.status, r.reason, requested_pc,
             trace.count ? trace.steps[0].pc : 0,
             trace.count ? trace.steps[trace.count - 1].pc : 0,
             trace.count, trace.address);
@@ -190,20 +243,26 @@ static void finish(qemu_plugin_id_t id, void *data) {
     bool any = false;
     for (unsigned i = 0; i < trace.count; i++) {
         const ArmBranchStep *s = &trace.steps[i];
-        if (s->byte_load) {
-            fprintf(report, "%s{\"pc\":%u,\"address\":%u,\"value\":%u}",
-                    any ? "," : "", s->pc, s->address, s->byte);
+        if (s->load_size) {
+            fprintf(report, "%s{\"pc\":%u,\"address\":%u,\"value\":%u",
+                    any ? "," : "", s->pc, s->address, s->load_value);
+            if (observe) fprintf(report, ",\"width\":%u", (unsigned)s->load_size);
+            fputc('}', report);
             any = true;
         }
     }
-    fputs("],\"taint_offsets\":[", report);
-    any = false;
-    for (unsigned i = 0; i < trace.length; i++) {
-        if (!(r.offsets & (UINT64_C(1) << i))) continue;
-        fprintf(report, "%s%u", any ? "," : "", i);
-        any = true;
-    }
     fputc(']', report);
+    if (observe) {
+        if (!strcmp(r.status, "observed_registers")) write_observation();
+    } else {
+        fputs(",\"taint_offsets\":", report);
+        write_offsets(r.offsets);
+    }
+    if (trace.thumb && r.pc) {
+        fprintf(report, ",\"it_blocks\":%u,\"it_slots\":%u,\"it_executed\":%u,"
+                "\"observed_taint_offsets\":", r.it_blocks, r.it_slots, r.it_executed);
+        write_offsets(r.observed_offsets);
+    }
     if (r.pc) {
         const ArmBranchStep *branch = &trace.steps[trace.count - 1];
         uint32_t raw = GUINT32_TO_LE(branch->insn);
@@ -230,9 +289,11 @@ static void finish(qemu_plugin_id_t id, void *data) {
 }
 
 int tf_arm_branch_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, char **argv) {
-    const char *prefix = "tf-arm-branch=";
+    observe = argc > 0 && g_str_has_prefix(argv[0], "tf-thumb-observe=");
+    const char *prefix = observe ? "tf-thumb-observe=" : "tf-arm-branch=";
+    trace.thumb = observe;
     if (!info || info->system_emulation || g_strcmp0(info->target_name, "arm") ||
-        (argc != 2 && argc != 3) ||
+        (argc != 2 && (observe || argc != 3)) ||
         !g_str_has_prefix(argv[0], prefix) || !argv[0][strlen(prefix)] ||
         !g_str_has_prefix(argv[1], "pc=")) return -1;
     if (argc == 3) {
