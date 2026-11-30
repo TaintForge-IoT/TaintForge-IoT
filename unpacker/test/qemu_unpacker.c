@@ -4791,7 +4791,96 @@ static bool seed_main_file_taint(const TfElfImage *image) {
     return true;
 }
 
-//read auxv
+/* Read the startup vector at the supplied guest SP. A packer may replace
+ * both the stack and its auxv before handing control to the program. */
+static const char *read_stack_auxv(uint64_t sp, uint32_t pb, TfElfAux *aux, uint64_t *at_base) {
+    uint64_t argc, word;
+    uint64_t limit = pb == 4 ? UINT32_MAX : UINT64_MAX;
+    if (sp > limit - pb || !guest_read_uint(sp, pb, &argc) || argc > MAX_AUXV_ARGC ||
+        argc >= (limit - sp) / pb)
+        return "invalid argc";
+    uint64_t p = sp + (argc + 1) * pb;
+    if (p > limit - pb || !guest_read_uint(p, pb, &word) || word)
+        return "missing argv terminator";
+    p += pb;
+    for (unsigned i = 0; ; i++) {
+        if (i == 8192 || p > limit - pb || !guest_read_uint(p, pb, &word))
+            return "envp terminator not found";
+        p += pb;
+        if (!word)
+            break;
+    }
+
+    *aux = (TfElfAux){.pointer_bytes = pb, .big_endian = g_plugin_arch->big_endian,
+                      .page_size = page_size};
+    unsigned seen = 0;
+    for (unsigned i = 0; i < 128; i++) {
+        uint64_t tag, value;
+        if (p > limit - 2 * pb || !guest_read_uint(p, pb, &tag) ||
+            !guest_read_uint(p + pb, pb, &value))
+            return "cannot read auxv entry";
+        p += 2 * pb;
+        if (tag == AT_NULL)
+            return (seen & 15U) == 15U ? NULL : "missing auxv addressing keys";
+        unsigned bit;
+        switch (tag) {
+        case AT_PHDR:
+            aux->phdr = value;
+            bit = 1U;
+            break;
+        case AT_PHENT:
+            aux->phent = value;
+            bit = 2U;
+            break;
+        case AT_PHNUM:
+            aux->phnum = value;
+            bit = 4U;
+            break;
+        case AT_ENTRY:
+            aux->entry = value;
+            bit = 8U;
+            break;
+        case AT_PAGESZ:
+            aux->page_size = value ? value : page_size;
+            bit = 16U;
+            break;
+        case AT_BASE:
+            if (at_base)
+                *at_base = value;
+            bit = 32U;
+            break;
+        default:
+            continue;
+        }
+        if (seen & bit)
+            return "duplicate auxv addressing key";
+        seen |= bit;
+    }
+    return "missing AT_NULL";
+}
+
+static void capture_entry_auxv(GString *fields, uint64_t entry) {
+    uint64_t sp;
+    TfElfAux aux;
+    if (!is_i386 || !dse_read_reg(DTA_REG_RSP, &sp) ||
+        read_stack_auxv((uint32_t)sp, 4, &aux, NULL) ||
+        aux.entry != entry || !aux.phdr || aux.phent != 32 || !aux.phnum || aux.phnum > 4096)
+        return;
+    size_t size = aux.phent * aux.phnum;
+    if (aux.phdr + size > (UINT64_C(1) << 32))
+        return;
+    GByteArray *table = g_byte_array_sized_new(size);
+    if (qemu_plugin_read_memory_vaddr(aux.phdr, table, size) && table->len == size) {
+        gchar *encoded = g_base64_encode(table->data, size);
+        g_string_append_printf(fields,
+                               "  \"entry_auxv\":{\"phdr\":%" PRIu64 ",\"phent\":%" PRIu64
+                               ",\"phnum\":%" PRIu64 ",\"entry\":%" PRIu64 ",\"table_b64\":\"%s\"},\n",
+                               aux.phdr, aux.phent, aux.phnum, aux.entry, encoded);
+        g_free(encoded);
+    }
+    g_byte_array_free(table, TRUE);
+}
+
 static bool read_auxv_from_stack(void) {
     if (!main_image_path_init()) {
         fprintf(stderr, "[AUXV] fail: cannot resolve main executable path\n");
@@ -4820,115 +4909,13 @@ static bool read_auxv_from_stack(void) {
         g_initial_sp = sp;
         g_initial_sp_valid = true;
     }
-    uint64_t argc = 0;
-    if (!guest_read_uint(sp, pb, &argc)) {
-        fprintf(stderr, "[AUXV] fail: cannot read argc at sp=0x%lx\n", (unsigned long)sp);
-        return false;
-    }
-    if (sp > UINT64_MAX - pb || argc > MAX_AUXV_ARGC || argc > (UINT64_MAX - sp - pb) / pb) {
-        fprintf(stderr, "[AUXV] fail: invalid argc=%lu\n", (unsigned long)argc);
-        return false;
-    }
-    uint64_t p = sp + pb + argc * pb;
-    if (p > UINT64_MAX - pb) {
-        return false;
-    }
-    p += pb;
-
-    bool env_end_found = false;
-
-    for (int guard = 0; guard < 8192; guard++) {
-        uint64_t env = 0;
-        if (!guest_read_uint(p, pb, &env)) {
-            fprintf(stderr, "[AUXV] fail: envp read at 0x%lx\n", (unsigned long)p);
-            return false;
-        }
-        if (p > UINT64_MAX - pb) {
-            return false;
-        }
-        p += pb;
-        if (env == 0) {
-            env_end_found = true;
-            break;
-        }
-    }
-    if (!env_end_found) {
-        fprintf(stderr, "[AUXV] fail: envp terminator not found\n");
-        return false;
-    }
-    uint64_t at_phdr = 0;
-    uint64_t at_phent = 0;
-    uint64_t at_phnum = 0;
     uint64_t at_base = 0;
-    uint64_t at_entry = 0;
-    uint64_t at_pagesz = 0;
-    bool aux_end_found = false;
-    unsigned aux_seen = 0;
-    uint64_t scan = p;
-    for (int guard = 0; guard < 128; guard++) {
-        uint64_t type = 0;
-        uint64_t val = 0;
-        if (scan > UINT64_MAX - pb || !guest_read_uint(scan, pb, &type)) {
-            fprintf(stderr, "[AUXV] fail: auxv type read at 0x%lx\n", (unsigned long)scan);
-            return false;
-        }
-        if (!guest_read_uint(scan + pb, pb, &val)) {
-            fprintf(stderr, "[AUXV] fail: auxv value read at 0x%lx\n", (unsigned long)(scan + pb));
-            return false;
-        }
-        if (scan > UINT64_MAX - 2U * pb) {
-            return false;
-        }
-        scan += 2U * pb;
-        if (type == AT_NULL) {
-            aux_end_found = true;
-            break;
-        }
-        unsigned bit = type == AT_PHDR     ? 1U
-                       : type == AT_PHENT  ? 2U
-                       : type == AT_PHNUM  ? 4U
-                       : type == AT_ENTRY  ? 8U
-                       : type == AT_PAGESZ ? 16U
-                       : type == AT_BASE   ? 32U
-                                           : 0U;
-        if (aux_seen & bit) {
-            fprintf(stderr, "[AUXV] fail: duplicate addressing key=%" PRIu64 "\n", type);
-            return false;
-        }
-        aux_seen |= bit;
-        switch (type) {
-        case AT_PHDR:
-            at_phdr = val;
-            break;
-        case AT_PHENT:
-            at_phent = val;
-            break;
-        case AT_PHNUM:
-            at_phnum = val;
-            break;
-        case AT_BASE:
-            at_base = val;
-            break;
-        case AT_ENTRY:
-            at_entry = val;
-            break;
-        case AT_PAGESZ:
-            at_pagesz = val;
-            break;
-        }
-    }
-    if (!aux_end_found || (aux_seen & 15U) != 15U) {
-        fprintf(stderr, "[AUXV] fail: missing AT_NULL or addressing keys\n");
+    TfElfAux aux;
+    const char *error = read_stack_auxv(sp, pb, &aux, &at_base);
+    if (error) {
+        fprintf(stderr, "[AUXV] fail: %s\n", error);
         return false;
     }
-    uint64_t effective_page_size = at_pagesz ? at_pagesz : page_size;
-    TfElfAux aux = {.phdr = at_phdr,
-                    .phent = at_phent,
-                    .phnum = at_phnum,
-                    .entry = at_entry,
-                    .page_size = effective_page_size,
-                    .pointer_bytes = pb,
-                    .big_endian = g_plugin_arch->big_endian};
     TfElfImage image;
     if (!resolve_main_image(&aux, &image))
         return false;
@@ -4943,16 +4930,16 @@ static bool read_auxv_from_stack(void) {
     fprintf(stderr,
             "[ELF-IMAGE] verified entry=0x%" PRIx64 " phdr=0x%" PRIx64 " bias=0x%" PRIx64
             " loads=%zu\n",
-            image.entry, at_phdr, bias, image.load_count);
-    if (at_pagesz && at_pagesz != page_size) {
+            image.entry, aux.phdr, bias, image.load_count);
+    if (aux.page_size != page_size) {
         fprintf(stderr, "[AUXV] AT_PAGESZ=0x%lx differs from default page_size=0x%lx\n",
-                (unsigned long)at_pagesz, (unsigned long)page_size);
+                (unsigned long)aux.page_size, (unsigned long)page_size);
     }
-    page_size = (size_t)effective_page_size;
+    page_size = (size_t)aux.page_size;
     if (is_i386 && page_size == TF_ELF_I386_PAGE_SIZE)
         g_initial_i386_image = image;
     g_ld_base = at_base;
-    g_stub_entry = at_entry;
+    g_stub_entry = aux.entry;
     fprintf(stderr, "[WINDOW] auxv: main [0x%lx,0x%lx) ld_base=0x%lx entry=0x%lx bias=0x%lx\n",
             (unsigned long)g_main_lo, (unsigned long)g_main_hi, (unsigned long)g_ld_base,
             (unsigned long)g_stub_entry, (unsigned long)bias);
@@ -5327,6 +5314,8 @@ static void capture_image(ProgramCapture *capture, uint64_t max_bytes, const oep
         capture_zero_mapping(capture, keys, candidate, max_bytes - capture->bytes);
     g_list_free(keys);
     g_string_append(capture->regions, "],\n");
+    if (candidate && ok && !partial && capture->pc == candidate->addr)
+        capture_entry_auxv(capture->regions, candidate->addr);
     g_string_append(capture->gaps, "]");
     if (!ok || !capture->bytes) {
         tf_atomic_abort(&output);

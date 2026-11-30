@@ -1,6 +1,8 @@
 """Rebuild a bounded static ELF32 image from a checked phase-1 capture."""
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -14,7 +16,7 @@ MAX_REGIONS = 4096
 ELF_HEADER = struct.Struct('<16sHHIIIIIHHHHHH')
 PROGRAM_HEADER = struct.Struct('<IIIIIIII')
 PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_PHDR, PT_TLS = 1, 2, 3, 6, 7
-PT_GNU_STACK = 0x6474E551
+PT_GNU_EH_FRAME, PT_GNU_STACK, PT_GNU_RELRO = 0x6474E550, 0x6474E551, 0x6474E552
 
 
 class CaptureError(ValueError):
@@ -358,7 +360,8 @@ def read_elf(path, *, allow_tls=False):
     if not ELF_HEADER.size <= path.stat().st_size <= MAX_BYTES:
         raise CaptureError('UNSUPPORTED_PROFILE', 'ELF size is outside the supported budget')
     data = path.read_bytes()
-    entry, _, headers = _program_headers(data, MAX_REGIONS + (4 if allow_tls else 3))
+    # LOADs may include an observed zero-fill allocation and a separate header page.
+    entry, _, headers = _program_headers(data, MAX_REGIONS + (7 if allow_tls else 6))
     tls = [p for p in headers if p[0] == PT_TLS]
     if any(p[0] in (PT_DYNAMIC, PT_INTERP) for p in headers) or (tls and not allow_tls):
         raise CaptureError('UNSUPPORTED_PROFILE', 'Require a static ELF and an enabled profile for TLS')
@@ -491,6 +494,107 @@ def _captured_tls(report, regions, entry):
     return _tls_segment(tls, loads, MAX_BYTES)
 
 
+def _segment_offset(loads, address, filesz, memsz):
+    """Map the file prefix and the complete memory extent into readable LOADs."""
+    end = address + memsz
+    if filesz > memsz or end > 2**32:
+        raise CaptureError('INVALID_GNU_PHDR', 'Invalid program segment extent')
+    cursor = address
+    offset = None
+    for p in sorted(loads, key=lambda load: load['address']):
+        start = p['address']
+        lo, hi = max(start, address), min(start + p['memsz'], end)
+        if lo >= hi:
+            continue
+        if lo != cursor or not p['flags'] & 4:
+            raise CaptureError('INVALID_GNU_PHDR', 'GNU segment needs continuous, unambiguous readable memory')
+        if lo < address + filesz:
+            pos = p['offset'] + lo - start
+            if offset is None:
+                offset = pos
+            if pos != offset + lo - address or min(hi, address + filesz) > start + p['filesz']:
+                raise CaptureError('INVALID_GNU_PHDR', 'GNU segment file bytes are not contiguous in PT_LOAD')
+        cursor = hi
+    if cursor != end:
+        raise CaptureError('INVALID_GNU_PHDR', 'GNU segment lies outside the captured PT_LOAD memory')
+    return offset
+
+
+def _relocated_gnu_header(header, loads):
+    kind, _, address, paddr, filesz, memsz, flags, align = header
+    if flags & ~7 or align & (align - 1):
+        raise CaptureError('INVALID_GNU_PHDR', 'Invalid GNU segment flags or alignment')
+    offset = _segment_offset(loads, address, filesz, memsz)
+    if offset is None:
+        # A pure zero-fill range has no file prefix to relocate.
+        offset = address % max(1, align)
+    elif (offset - address) % max(1, align):
+        raise CaptureError('INVALID_GNU_PHDR', 'GNU segment offset cannot preserve its alignment')
+    return kind, offset, address, paddr, filesz, memsz, flags, align
+
+
+def _captured_gnu_headers(report, regions, entry):
+    # The mapped image can retain an old ELF header after the packer changes
+    # AT_PHDR. Only the table observed on this candidate's stack is authoritative.
+    stack = (0, 16)
+    aux = report.get('entry_auxv')
+    if aux is None:
+        return [], stack
+    if (report.get('capture_method') != 'candidate_entry_before_instruction' or report.get('capture_pc') != entry
+            or report.get('main_image_verified') is not True or not isinstance(aux, dict)
+            or any(type(aux.get(k)) is not int for k in ('phdr', 'phent', 'phnum', 'entry'))
+            or aux['entry'] != entry or aux['phent'] != PROGRAM_HEADER.size
+            or not 1 <= aux['phnum'] <= MAX_REGIONS):
+        raise CaptureError('INVALID_CAPTURE', 'Invalid program-header observation at payload entry')
+    address, size = aux['phdr'], aux['phnum'] * PROGRAM_HEADER.size
+    if address <= 0 or address + size > 2**32:
+        raise CaptureError('INVALID_CAPTURE', 'Invalid AT_PHDR range')
+    encoded = aux.get('table_b64')
+    if not isinstance(encoded, str) or len(encoded) != 4 * ((size + 2) // 3):
+        raise CaptureError('INVALID_CAPTURE', 'Missing or truncated active program-header table')
+    try:
+        table = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise CaptureError('INVALID_CAPTURE', 'Invalid program-header encoding') from error
+    if len(table) != size:
+        raise CaptureError('INVALID_CAPTURE', 'Active program-header length disagrees with AT_PHNUM')
+    # The table may live outside the dumped LOAD pages. Where both reads cover
+    # it, they must describe the same handoff.
+    for region in regions:
+        start = region['address']
+        lo, hi = max(start, address), min(start + region['size'], address + size)
+        if lo < hi and table[lo-address:hi-address] != region['data'][lo-start:hi-start]:
+            raise CaptureError('INVALID_CAPTURE', 'Active program headers differ from the image snapshot')
+    headers = list(PROGRAM_HEADER.iter_unpack(table))
+    if any(p[0] in (PT_INTERP, PT_DYNAMIC) for p in headers):
+        return [], stack
+    loads = _load_segments(headers, MAX_BYTES)
+    table_offset = _segment_offset(loads, address, size, size)
+    if not any(p['flags'] & 1 and p['address'] <= entry < p['address'] + p['filesz'] for p in loads):
+        raise CaptureError('INVALID_GNU_PHDR', 'Active program headers are not bound to the captured image')
+    ranges, seen = [], set()
+    for p in headers:
+        kind, offset, va, _, filesz, memsz, flags, align = p
+        if kind not in (PT_PHDR, PT_GNU_EH_FRAME, PT_GNU_RELRO, PT_GNU_STACK):
+            continue
+        if kind in seen:
+            raise CaptureError('INVALID_GNU_PHDR', 'Ambiguous duplicate program header')
+        seen.add(kind)
+        if kind == PT_PHDR:
+            if (offset, va, filesz, memsz) != (table_offset, address, size, size):
+                raise CaptureError('INVALID_GNU_PHDR', 'PT_PHDR disagrees with the observed auxv')
+        elif kind == PT_GNU_STACK:
+            if filesz or flags & ~7 or align & (align - 1):
+                raise CaptureError('INVALID_GNU_PHDR', 'Invalid GNU stack descriptor')
+            stack = memsz, align
+        else:
+            relocated = _relocated_gnu_header(p, loads)
+            if filesz and relocated[1] != offset:
+                raise CaptureError('INVALID_GNU_PHDR', 'GNU segment file offset disagrees with PT_LOAD')
+            ranges.append(p)
+    return ranges, stack
+
+
 def _validate_zero_fill(report, regions, selected):
     zero = report['observed_zero_fill']
     fields = ('address', 'length', 'mapping_epoch', 'access_pc', 'access_address', 'access_seq')
@@ -519,6 +623,7 @@ def rebuild(report_path, dump_path, output):
     report, regions = load_capture(report_path, dump_path)
     entry = integer(report['oep'], 'oep')
     tls = _captured_tls(report, regions, entry)
+    gnu_ranges, (stack_size, stack_align) = _captured_gnu_headers(report, regions, entry)
     zero = report.get('observed_zero_fill')
     groups = []
     for region in regions:
@@ -530,7 +635,7 @@ def rebuild(report_path, dump_path, output):
     if zero:
         groups.append(dict(address=zero['address'], size=0, memsz=zero['length'], prot=3, parts=[]))
         groups.sort(key=lambda group: group['address'])
-    phnum = len(groups) + 3 + (tls is not None)
+    phnum = len(groups) + 3 + (tls is not None) + len(gnu_ranges)
     header_size = (ELF_HEADER.size + phnum * PROGRAM_HEADER.size + PAGE - 1) // PAGE * PAGE
     header_address = groups[0]['address'] - header_size
     if header_address < 0x10000:
@@ -565,7 +670,13 @@ def rebuild(report_path, dump_path, output):
             tls['offset'] = address % max(1, align)
         phdrs.append(PROGRAM_HEADER.pack(PT_TLS, tls['offset'], address, address,
                                          filesz, tls['memsz'], tls['flags'], align))
-    phdrs.append(PROGRAM_HEADER.pack(PT_GNU_STACK, 0, 0, 0, 0, 0, 6, 16))
+    # Preserve the observed stack request within this writer's existing RW stack profile.
+    phdrs.append(PROGRAM_HEADER.pack(PT_GNU_STACK, 0, 0, 0, 0, stack_size, 6, stack_align))
+    if gnu_ranges:
+        payload_loads = [dict(address=p['address'], offset=p['offset'], filesz=p['size'],
+                              memsz=p.get('memsz', p['size']), flags=p['flags']) for p in loads]
+        for p in gnu_ranges:
+            phdrs.append(PROGRAM_HEADER.pack(*_relocated_gnu_header(p, payload_loads)))
     if output.exists():
         raise CaptureError('OUTPUT_EXISTS', f'Refusing to overwrite {output}')
     output.parent.mkdir(parents=True, exist_ok=True)
