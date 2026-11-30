@@ -191,6 +191,7 @@ class NetworkRuntimeOwner:
         self.client_path = self.directory / "client.json"
         self.status_path = self.logs_root / "network_runtime_status.json"
         self.lock = threading.RLock()
+        self.service_output_error = None
         self.reason = None
         self.closed = False
         self.peers, self.leases, self.files, self.listeners = {}, {}, set(), {}
@@ -278,13 +279,53 @@ class NetworkRuntimeOwner:
         finally:
             self.owner_diagnostics.step("thread_exited")
 
+    def service_output_failed(self, stream, path, stage, error):
+        with self.lock:
+            if self.service_output_error is not None:
+                return
+            details = getattr(error, "details", None) or {}
+            record = {"stream": stream, "log": Path(path).name[:96], "stage": stage,
+                      "exception_type": type(error).__name__[:64]}
+            trace = error.__traceback__
+            if trace is not None:
+                while trace.tb_next is not None:
+                    trace = trace.tb_next
+                record["origin"] = f"{Path(trace.tb_frame.f_code.co_filename).name[:64]}:{trace.tb_lineno}"
+            number = getattr(error, "errno", None) or details.get("errno")
+            if type(number) is int:
+                record["errno"] = number
+            for key in ("check", "operation"):
+                if isinstance(details.get(key), str):
+                    record[key] = details[key][:64]
+            for key in ("wait_seconds", "timeout_seconds"):
+                seconds = details.get(key)
+                if type(seconds) in (int, float) and math.isfinite(seconds):
+                    record[key] = round(seconds, 6)
+            if isinstance(error, NetworkRuntimeError):
+                reason = str(error)
+                if reason.startswith("network_") and reason.isidentifier():
+                    record["runtime_reason"] = reason[:96]
+            self.service_output_error = record
+        self.fail("network_service_output_failed")
+
     def fail(self, reason):
-        ledger_transaction(self.descriptor, "fail", reason=str(reason), owner=True)
+        output_failed = self.service_output_error is not None
+        try:
+            ledger_transaction(self.descriptor, "fail",
+                               reason="network_service_output_failed" if output_failed else str(reason), owner=True)
+        except (NetworkRuntimeError, OSError, ValueError):
+            if not output_failed:
+                raise
+            # The same lock or I/O error can prevent recording the failure in the ledger.
+            # The owner can still report it and stop the attempt through snapshot().
 
     def snapshot(self):
         if self.closed and not self.directory.exists():
             return dict(self.final_value)
-        return ledger_transaction(self.descriptor, "status", owner=True)
+        value = ledger_transaction(self.descriptor, "status", owner=True)
+        if self.service_output_error is not None and value["termination_reason"] is None:
+            value.update(termination_reason="network_service_output_failed", evidence_complete=False)
+        return value
 
     def _amount(self, raw):
         value = raw.get("size")
@@ -451,6 +492,8 @@ class NetworkRuntimeOwner:
         try:
             diagnostic = {**self.owner_close_diagnostic,
                           "after_join": self.owner_diagnostics.summary(self.thread)}
+            if self.service_output_error is not None:
+                diagnostic["service_output_error"] = self.service_output_error
             _private_json(self.directory.parent / OWNER_DIAGNOSTIC_FILE,
                           bounded_record(diagnostic), durable=False)
             value["owner_diagnostic"] = {"status": "saved", "file": OWNER_DIAGNOSTIC_FILE}

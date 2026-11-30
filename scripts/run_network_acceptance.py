@@ -13,6 +13,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
 
 from taintforge_env.network_acceptance import CHECKS, run_acceptance
+from taintforge_env.network_disk import DEFAULT_FLOOR_MIB
 
 
 def main():
@@ -22,6 +23,8 @@ def main():
     parser.add_argument("--qemu", type=Path)
     parser.add_argument("--plugin", type=Path)
     parser.add_argument("--observer", type=Path)
+    parser.add_argument("--min-free-mib", type=int, default=DEFAULT_FLOOR_MIB, help="Free-space floor during NET-9")
+    parser.add_argument("--round-estimate-mib", type=int, help="Initial NET-9 round estimate (default uses prior suites)")
     parser.add_argument("--list-checks", action="store_true")
     args = parser.parse_args()
     if args.list_checks:
@@ -38,7 +41,8 @@ def main():
     previous = signal.signal(signal.SIGTERM, interrupted)
     try:
         report = run_acceptance(PROJECT, args.out, profile=args.profile,
-                                qemu=args.qemu, plugin=args.plugin, observer=args.observer)
+                                qemu=args.qemu, plugin=args.plugin, observer=args.observer,
+                                min_free_mib=args.min_free_mib, round_estimate_mib=args.round_estimate_mib)
     except (OSError, ValueError) as exc:
         print(f"NET-9: {exc}", file=sys.stderr)
         return 1

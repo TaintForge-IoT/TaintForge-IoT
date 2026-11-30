@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import copy
 from contextlib import redirect_stdout
+import errno
 import hashlib
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -409,7 +411,13 @@ class StabilityRunnerTests(unittest.TestCase):
         self.root = Path(temporary.name)
 
     def run_fixture(self, *, rounds=3, failed=False, interrupted=False, source_changed=False):
-        def case(root, suite, name, binaries):
+        def case(root, suite, name, binaries, *, storage):
+            root.mkdir()
+            original = root / "run"
+            original.mkdir()
+            (original / "log").write_bytes(b"fixture")
+            with storage.observe_copy(original, root / ".artifacts.tmp"):
+                shutil.copytree(original, root / ".artifacts.tmp")
             index = int(root.parent.parent.name.split("-")[1])
             if interrupted: raise KeyboardInterrupt
             result = next(c for c in round_fixture(index)["suites"][suite]["cases"] if c["case"] == name)
@@ -429,6 +437,20 @@ class StabilityRunnerTests(unittest.TestCase):
              patch.object(runner, "execution_inventory", side_effect=inventory), redirect_stdout(io.StringIO()):
             report = runner.run_campaign(self.root / "out", qemu=Path("qemu"), plugin=Path("plugin"), observer=Path("observer"), rounds=rounds)
             return report, cases.call_count
+
+    def test_full_disk_during_final_publication_preserves_the_stop_receipt(self):
+        write = runner.write_json
+
+        def fail_passed_report(path, data):
+            if path.name == "report.json" and data.get("exit_code") == 0:
+                raise OSError(errno.ENOSPC, "no space for the final replacement")
+            return write(path, data)
+
+        with patch.object(runner, "write_json", side_effect=fail_passed_report):
+            report, _ = self.run_fixture()
+        self.assertEqual((report["status"], report["exit_code"], report["full_stability"]), ("blocked", 2, False))
+        self.assertEqual(report["storage"]["stop"]["stage"], "final_report")
+        self.assertEqual(json.loads((self.root / "out/storage-diagnostic.json").read_bytes()), report["storage"]["stop"])
 
     def test_complete_campaign_writes_66_execution_report(self):
         report, calls = self.run_fixture()

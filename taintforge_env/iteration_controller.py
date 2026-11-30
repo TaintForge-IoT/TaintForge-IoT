@@ -7,7 +7,7 @@ import os
 import shutil
 import tempfile
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -351,6 +351,7 @@ class IterationController:
 
     def __init__(self, session_dir: str | Path) -> None:
         self.session_dir = _safe_directory_path(session_dir, "session directory")
+        self.artifact_copy_monitor = None
         self.session_manifest_path = self.session_dir / "session.json"
         self.lock_path = self.session_dir / ".session.lock"
 
@@ -688,7 +689,9 @@ class IterationController:
             if temporary_artifacts.exists():
                 shutil.rmtree(temporary_artifacts)
             try:
-                _copy_artifacts(source_artifacts, temporary_artifacts)
+                monitor = self.artifact_copy_monitor
+                with monitor(source_artifacts, temporary_artifacts) if monitor else nullcontext():
+                    _copy_artifacts(source_artifacts, temporary_artifacts)
                 RepairPlan.load(
                     temporary_artifacts / "repair_plan.json"
                 )
