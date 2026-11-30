@@ -3,6 +3,7 @@
  * NET6_STALL leaves the client alive after its first validated TCP reply.
  * NET6_FAILURE_GRACE_MS keeps a failed repair probe alive for observer evidence.
  * NET6_SUCCESS_GRACE_MS reserves observation time after a validated dialogue.
+ * NET6_BUDGET_GATE_MS bounds the fixture's wait for permission to start TCP.
  */
 .ifndef NET6_PORT
 .set NET6_PORT,4444
@@ -34,6 +35,14 @@
 .if NET6_SUCCESS_GRACE_MS < 0 || NET6_SUCCESS_GRACE_MS > 10000 || NET6_SUCCESS_GRACE_MS % 10 != 0
 .error "NET6_SUCCESS_GRACE_MS must be 0..10000 in 10 ms steps"
 .endif
+.ifdef NET6_BUDGET_GATE_MS
+.set .Lbudget_gate_ms,NET6_BUDGET_GATE_MS
+.else
+.set .Lbudget_gate_ms,0
+.endif
+.if .Lbudget_gate_ms < 0 || .Lbudget_gate_ms > 30000 || .Lbudget_gate_ms % 10 != 0
+.error "NET6_BUDGET_GATE_MS must be 0..30000 in 10 ms steps"
+.endif
 .global _start
 .section .text
 _start:
@@ -59,6 +68,46 @@ _start:
     /* Phase 1 discovers the written page through an indirect transfer. */
     mov $payload_page,%eax
     call *%eax
+.if .Lbudget_gate_ms
+    # The harness locks this attempt's working directory after verifying RESUME 2.
+    # Only an exclusive lock can block the shared probe. An absent harness times out.
+    mov $5,%eax                   # open(".", O_RDONLY | O_DIRECTORY)
+    mov $budget_dir,%ebx
+    mov $0x10000,%ecx
+    xor %edx,%edx
+    int $0x80
+    test %eax,%eax
+    js failed
+    mov %eax,%ebp
+    mov $(.Lbudget_gate_ms / 10),%edi
+budget_wait:
+    mov $143,%eax                 # flock(fd, LOCK_SH | LOCK_NB)
+    mov %ebp,%ebx
+    mov $5,%ecx
+    int $0x80
+    cmp $-11,%eax                 # EWOULDBLOCK: the harness holds its grant
+    je budget_ready
+    test %eax,%eax
+    js failed
+    mov $143,%eax
+    mov $8,%ecx                   # LOCK_UN
+    int $0x80
+    test %eax,%eax
+    js failed
+    mov $162,%eax                 # yield, then execute another guest block
+    mov $budget_pause,%ebx
+    xor %ecx,%ecx
+    int $0x80
+    dec %edi
+    jnz budget_wait
+    jmp failed
+budget_ready:
+    mov $6,%eax
+    mov %ebp,%ebx
+    int $0x80
+    test %eax,%eax
+    js failed
+.endif
     mov $359,%eax
     mov $2,%ebx
 .if NET6_TRANSPORT == 1 || NET6_TRANSPORT == 2
@@ -223,6 +272,11 @@ configuration: .ascii "interval=30\n"
 ping: .ascii "ping"
 pong: .ascii "pong"
 marker: .ascii "NET6_OK\n"
+.if .Lbudget_gate_ms
+budget_dir: .asciz "."
+.balign 4
+budget_pause: .long 0,10000000
+.endif
 .if NET6_FAILURE_GRACE_MS
 failure_pause: .long 0,10000000
 .endif

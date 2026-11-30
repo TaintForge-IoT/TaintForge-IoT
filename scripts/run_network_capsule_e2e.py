@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
 import struct
@@ -16,6 +19,7 @@ import time
 from scripts.run_unified_pipeline import parser as unified_parser, prepare, run_session
 from taintforge_env.capsule_resources import preflight
 from taintforge_env.dns_protocol import build_query, canonical_exchange, question
+from taintforge_env.network_acceptance import write_json as write_receipt
 from taintforge_env.network_capsule import verify_runtime, require
 from taintforge_env.network_observer import validate_observer
 from taintforge_env.network_namespace import namespace_exists
@@ -42,17 +46,21 @@ def sha(path):
 
 
 def build_guest(directory, *, port, transport=0, stall=False, remote="127.0.0.1", work=20000000,
-                failure_grace_ms=0, success_grace_ms=0):
+                failure_grace_ms=0, success_grace_ms=0, budget_gate_ms=0):
     require(type(failure_grace_ms) is int and 0 <= failure_grace_ms <= 10000 and failure_grace_ms % 10 == 0,
             "fixture failure grace must be 0..10000 ms in 10 ms steps")
     require(type(success_grace_ms) is int and 0 <= success_grace_ms <= 10000 and success_grace_ms % 10 == 0,
             "fixture success grace must be 0..10000 ms in 10 ms steps")
+    require(type(budget_gate_ms) is int and 0 <= budget_gate_ms <= 30000 and budget_gate_ms % 10 == 0,
+            "fixture budget gate must be 0..30000 ms in 10 ms steps")
     directory.mkdir(parents=True, exist_ok=False)
     source = PROJECT / "samples/network_capsule_i386.S"
     obj, binary = directory / "client.o", directory / "client.elf"
     definitions = {"NET6_PORT": port, "NET6_TRANSPORT": transport, "NET6_STALL": int(stall), "NET6_WORK": work}
     definitions["NET6_FAILURE_GRACE_MS"] = failure_grace_ms
     definitions["NET6_SUCCESS_GRACE_MS"] = success_grace_ms
+    if budget_gate_ms:
+        definitions["NET6_BUDGET_GATE_MS"] = budget_gate_ms
     definitions.update({"NET6_IP" + str(index): int(part) for index, part in enumerate(remote.split("."))})
     command = ["as", "--32"]
     for name, value in definitions.items():
@@ -97,7 +105,7 @@ def policy_and_store(root, name, *, port, remote):
     return store
 
 
-class FaultRunner(PrebuiltRootfsRunner):
+class RetirementProbeRunner(PrebuiltRootfsRunner):
     def _fault_probe(self, context, *, timeout):
         # The live service owns mode-0600 evidence. Read it with the same sudo
         # authorization, without changing permissions or the runtime protocol.
@@ -116,6 +124,69 @@ class FaultRunner(PrebuiltRootfsRunner):
                 "responder fault gate returned an invalid attempt/result")
         return value
 
+
+class ReceiveBudgetRunner(RetirementProbeRunner):
+    def _grant(self, context, network_backend, directory_fd, stop, finish_lock):
+        receipt = {"status": "cancelled", "attempt_id": context.attempt_contract.attempt_id}
+        deadline = time.monotonic() + 45
+        gate = None
+        try:
+            while not stop.wait(.05):
+                require(time.monotonic() + 6 < deadline, "timed out waiting for retirement before receive_budget")
+                if gate is None or gate["status"] != "ready":
+                    gate = self._fault_probe(context, timeout=6)
+                    if gate["status"] != "ready":
+                        continue
+                    proof = gate.get("retirement", {})
+                    require(proof.get("status") == "verified" and proof.get("phase1_retired") is True
+                            and proof.get("observer_completed") is False
+                            and gate.get("attempt_id") == context.attempt_contract.attempt_id
+                            and gate.get("attempt_contract_sha256") == context.attempt_contract.contract_sha256,
+                            "receive_budget lacks a verified retirement for this attempt")
+                with finish_lock:
+                    if stop.is_set():
+                        break
+                    state = network_backend.runtime.snapshot()
+                    usage = state["budget_usage"]
+                    require(state["termination_reason"] is None and usage["total_connections"] == 0
+                            and usage["received_bytes"] == usage["sent_bytes_reserved"] == 0,
+                            "receive_budget fixture used the network before its grant")
+                    grant_ns = time.monotonic_ns()
+                    try:
+                        fcntl.flock(directory_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        continue  # The guest releases its shared probe before yielding.
+                    receipt.update(status="granted", gate=gate, grant_started_ns=grant_ns,
+                                   connections_before_grant=usage["total_connections"],
+                                   received_before_grant=usage["received_bytes"])
+                    return receipt
+        except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            receipt.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+        finally:
+            write_receipt(context.run_dir / "logs/net6_budget_grant.json", receipt)
+        return receipt
+
+    def _execute_guest(self, context, *, network_backend=None):
+        stop, finish_lock = threading.Event(), threading.Lock()
+        fd = os.open(context.execution_rootfs, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            # Check for an existing owner before the fixture can observe this directory.
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="net6-budget") as worker:
+                grant = worker.submit(self._grant, context, network_backend, fd, stop, finish_lock)
+                try:
+                    result = super()._execute_guest(context, network_backend=network_backend)
+                finally:
+                    with finish_lock:
+                        stop.set()
+                grant.result()
+                return result
+        finally:
+            os.close(fd)
+
+
+class FaultRunner(RetirementProbeRunner):
     def _execute_guest(self, context, *, network_backend=None):
         stop = threading.Event()
         injection_lock = threading.Lock()
@@ -240,6 +311,36 @@ def validate_attempt(run, *, expected_reason=None, goal=True):
         "observer": endpoint}
 
 
+def verify_budget_grant(run, grant):
+    binding = read(run / "config/capsule_binding.json")
+    capsule = read(run / "config/capsule_result.json")
+    network = read(run / "logs/network_runtime_status.json")
+    gate, stop = grant["gate"], capsule["network_termination"]
+    proof = gate["retirement"]
+    journal_hash = proof.get("observer_journal_sha256")
+    require(grant["status"] == "granted" and gate["status"] == "ready"
+            and grant["attempt_id"] == gate["attempt_id"] == binding["attempt_id"] == network["attempt_id"]
+            and gate["attempt_contract_sha256"] == binding["attempt_contract_sha256"]
+            and gate["lifecycle_attempt"] == binding["lifecycle_attempt"]
+            and gate["qemu_pid"] == capsule["qemu_pid"]
+            and proof.get("phase1_retired") is True and proof.get("status") == "verified"
+            and proof.get("observer_completed") is False and isinstance(journal_hash, str)
+            and len(journal_hash) == 64 and all(c in "0123456789abcdef" for c in journal_hash),
+            "receive_budget grant belongs to another attempt or lacks verified retirement")
+    verified, released, stopped = gate["observed_monotonic_ns"], grant["grant_started_ns"], stop["observed_monotonic_ns"]
+    require(all(type(t) is int and t > 0 for t in (verified, released, stopped)) and verified <= released <= stopped,
+            "receive_budget grant or network stop is out of order")
+    usage = network["budget_usage"]
+    require(grant["connections_before_grant"] == grant["received_before_grant"] == 0
+            and stop["reason"] == network["termination_reason"] == "network_receive_budget_exceeded"
+            and network["limits"]["max_received_bytes"] == 12 and 6 <= usage["received_bytes"] <= 12
+            and usage["received_reserved"] == 0, "receive_budget did not enforce the expected 12-byte limit")
+    return {"status": "verified", "attempt_id": binding["attempt_id"], "verified_ns": verified,
+            "grant_started_ns": released, "stop_observed_ns": stopped,
+            "observer_journal_sha256": journal_hash, "received_before_grant": 0,
+            "received_bytes": usage["received_bytes"], "limit_bytes": 12}
+
+
 def run_case(root, name, qemu, plugin, observer, *, runner_factory=None):
     root.mkdir()
     remote = "192.0.2.10" if name == "udp" else "127.0.0.1"
@@ -252,6 +353,7 @@ def run_case(root, name, qemu, plugin, observer, *, runner_factory=None):
     binary = build_guest(root / "input", port=port, transport=transport, remote=remote,
                          stall=name in {"responder_crash", "timeout"},
                          failure_grace_ms=REPAIR_FAILURE_GRACE_MS if name == "repair" else 0,
+                         budget_gate_ms=30000 if name == "receive_budget" else 0,
                          success_grace_ms=SUCCESS_OBSERVATION_GRACE_MS)
     store = policy_and_store(root, name, port=port, remote=remote)
     original_store = store.validate()["store_sha256"]
@@ -269,16 +371,29 @@ def run_case(root, name, qemu, plugin, observer, *, runner_factory=None):
     if name == "timeout":
         arguments += ["--capsule-total-ms", "10000", "--timeout", "30"]
     launch = prepare(unified_parser().parse_args(arguments))
+    if runner_factory is None:
+        runner_factory = {"responder_crash": FaultRunner, "receive_budget": ReceiveBudgetRunner}.get(name)
     report, code = run_session(pipeline, launch, max_steps=2 if name == "repair" else 1,
-        runner_factory=runner_factory if runner_factory is not None else FaultRunner if name == "responder_crash" else None)
+                               runner_factory=runner_factory)
     reasons = {"receive_budget": "network_receive_budget_exceeded", "responder_crash": "network_responder_exited",
                "timeout": "network_capsule_timeout"}
     reason = reasons.get(name)
     require(code == (1 if reason else 0), "unified outcome differs: " + str(report.get("error")))
     runs = sorted((pipeline / "session/iterations").glob("*/run"))
     require(len(runs) == (2 if name == "repair" else 1), "unexpected number of fresh native attempts")
+    grant = None
+    if name == "receive_budget":
+        grant_path = runs[0] / "logs/net6_budget_grant.json"
+        if grant_path.is_file():
+            grant = read(grant_path)
+            if grant.get("status") == "failed":
+                raise RuntimeError("receive_budget traffic was not released: " + str(grant.get("error")))
     attempts = [validate_attempt(run, expected_reason=reason, goal=reason is None and not (name == "repair" and index == 0))
                 for index, run in enumerate(runs)]
+    if name == "receive_budget":
+        require(grant is not None and grant.get("status") == "granted",
+                "missing receive_budget grant for this attempt: " + str(report.get("error") or grant))
+        attempts[0]["budget_grant"] = verify_budget_grant(runs[0], grant)
     if name == "responder_crash":
         fault = read(runs[0] / "logs/net6_fault.json")
         gate = fault.get("gate", {})

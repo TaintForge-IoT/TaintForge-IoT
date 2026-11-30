@@ -17,6 +17,7 @@ sys.path.insert(0, str(PROJECT))
 from scripts import run_network_capsule_e2e as net6
 from scripts import run_network_capsule_sessions_e2e as net8
 from taintforge_env.capsule_resources import preflight
+from taintforge_env.network_disk import DEFAULT_FLOOR_MIB, DEFAULT_ROUND_MIB, SPACE_ERRORS, NetworkDisk, mib
 from taintforge_env.network_acceptance import (
     CHECKS, prerequisites, read_json, require, runtime_identity, source_identity, write_json,
 )
@@ -41,6 +42,10 @@ class AuditedFaultRunner(OwnershipMixin, net6.FaultRunner):
     pass
 
 
+class AuditedReceiveBudgetRunner(OwnershipMixin, net6.ReceiveBudgetRunner):
+    pass
+
+
 def execution_inventory(root):
     phases, supervisors, errors = [], [], []
     for suffix, values in (("config/phase1_result.json", phases), ("logs/capsule/supervisor.json", supervisors)):
@@ -60,21 +65,32 @@ def execution_inventory(root):
             "artifact_errors": errors}
 
 
-def run_audited_case(root, suite, name, binaries):
+def run_audited_case(root, suite, name, binaries, *, storage=None):
     before = host_snapshot()
     write_json(root.parent / (name + ".before.json"), before)
     row = {"case": name, "status": "failed"}
     interrupted = False
     try:
+        special = {"responder_crash": AuditedFaultRunner, "receive_budget": AuditedReceiveBudgetRunner}
+        runner_class = special.get(name, AuditedRunner) if suite == "capsule" else AuditedRunner
+
+        def monitored(config):
+            runner = runner_class(config)
+            runner.controller.artifact_copy_monitor = storage.observe_copy
+            return runner
+
+        factory = monitored if storage else runner_class
         if suite == "capsule":
             row = net6.run_case(root, name, *binaries,
-                               runner_factory=AuditedFaultRunner if name == "responder_crash" else AuditedRunner)
+                               runner_factory=factory)
         else:
-            row = net8.run_case(root, net8.BY_NAME[name], *binaries, runner_factory=AuditedRunner)
+            row = net8.run_case(root, net8.BY_NAME[name], *binaries, runner_factory=factory)
     except KeyboardInterrupt:
         interrupted = True
         row.update(status="interrupted", error="interrupted; successful cleanup is not certified")
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        if storage and isinstance(exc, OSError) and exc.errno in SPACE_ERRORS:
+            storage.stop("case", errno_value=exc.errno)
         row.update(status="failed", error=f"{type(exc).__name__}: {exc}")
     finally:
         audits = []
@@ -112,12 +128,16 @@ def run_audited_case(root, suite, name, binaries):
     return row
 
 
-def run_campaign(out, *, qemu, plugin, observer, rounds=DEFAULT_ROUNDS):
+def run_campaign(out, *, qemu, plugin, observer, rounds=DEFAULT_ROUNDS,
+                 floor_mib=DEFAULT_FLOOR_MIB, round_mib=DEFAULT_ROUND_MIB):
     require(type(rounds) is int and 1 <= rounds <= MAX_ROUNDS, "rounds must be between 1 and 10")
+    mib(floor_mib)
+    mib(round_mib)
     out = Path(out).expanduser().absolute()
     require(not out.is_symlink(), "output cannot be a symlink")
     out.mkdir(parents=True, mode=0o700, exist_ok=False)
-    report = {"schema_version": 1, "scope": SCOPE, "status": "blocked", "full_stability": False,
+    storage = NetworkDisk(out, floor_mib=floor_mib, round_mib=round_mib)
+    report = {"schema_version": 2, "storage": storage.data, "scope": SCOPE, "status": "blocked", "full_stability": False,
               "rounds_requested": rounds, "rounds": [], "guest_executions": 0, "qemu_launch_attempts": 0,
               "phase1_executed": False, "capsule_executed": False, "namespace_executed": False,
               "oep_proven": False, "hostile_sample_ready": False, "source_unchanged": False, "runtime_unchanged": False}
@@ -139,11 +159,13 @@ def run_campaign(out, *, qemu, plugin, observer, rounds=DEFAULT_ROUNDS):
         report.update(status="failed", runtime_sha256={str(path): initial_runtime[name]["sha256"]
                       for name, path in zip(("qemu", "plugin", "observer"), binaries)}, plugin_api=6,
                       source_sha256=initial_source["sha256"])
+        storage.open()
         seen = {key: set() for key in IDENTITIES}
         reference = None
         for index in range(1, rounds + 1):
             row = {"index": index, "status": "running", "suites": {}}
             report["rounds"].append(row)
+            storage.begin_round(index)
             for suite in SUITES:
                 root = out / f"round-{index:02d}" / suite
                 root.mkdir(parents=True, mode=0o700)
@@ -156,8 +178,10 @@ def run_campaign(out, *, qemu, plugin, observer, rounds=DEFAULT_ROUNDS):
                     print(f"round {index}/{rounds} {suite}/{name}: running", flush=True)
                     write_json(out / "report.json", report)
                     try:
-                        case = run_audited_case(root / name, suite, name, binaries)
+                        storage.check("before_case")
+                        case = run_audited_case(root / name, suite, name, binaries, storage=storage)
                         data["cases"].append(case)
+                        storage.check("after_case")
                     finally:
                         data.update(execution_inventory(root))
                         write_json(root / "report.json", data)
@@ -176,11 +200,15 @@ def run_campaign(out, *, qemu, plugin, observer, rounds=DEFAULT_ROUNDS):
     except KeyboardInterrupt:
         report.update(status="interrupted", error="interrupted; full cleanup is not certified")
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, OSError) and exc.errno in SPACE_ERRORS:
+            storage.stop("campaign", errno_value=exc.errno)
         report["error"] = f"{type(exc).__name__}: {exc}"
+        if storage.data["stop"]:
+            report.update(status="blocked", error=f"Disk budget at {storage.data['stop']['stage']}; see storage-diagnostic.json")
     finally:
         for row in report["rounds"]:
             if row["status"] == "running":
-                row["status"] = "interrupted" if report["status"] == "interrupted" else "failed"
+                row["status"] = report["status"] if report["status"] in {"blocked", "interrupted"} else "failed"
         suites = [data for row in report["rounds"] for data in row["suites"].values()]
         for key in ("guest_executions", "qemu_launch_attempts"):
             report[key] = sum(data.get(key, 0) for data in suites)
@@ -201,7 +229,17 @@ def run_campaign(out, *, qemu, plugin, observer, rounds=DEFAULT_ROUNDS):
         report["full_stability"] = report["status"] == "passed"
         report["elapsed_seconds"] = round(time.monotonic() - started, 3)
         report["exit_code"] = {"passed": 0, "failed": 1, "blocked": 2, "incomplete": 2, "interrupted": 130}[report["status"]]
-        write_json(out / "report.json", report)
+        try:
+            write_json(out / "report.json", report)
+        except OSError as exc:
+            if exc.errno not in SPACE_ERRORS:
+                raise
+            storage.stop("final_report", errno_value=exc.errno)
+            report.update(status="blocked", exit_code=2, full_stability=False,
+                          error=f"Disk budget at {storage.data['stop']['stage']}; see storage-diagnostic.json")
+            write_json(out / "report.json", report)
+        finally:
+            storage.close()
     return report
 
 
@@ -210,13 +248,16 @@ def main():
     for name in ("out", "qemu", "plugin", "observer"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--rounds", type=int, default=DEFAULT_ROUNDS, choices=range(1, MAX_ROUNDS + 1))
+    parser.add_argument("--min-free-mib", type=int, default=DEFAULT_FLOOR_MIB)
+    parser.add_argument("--round-estimate-mib", type=int, default=DEFAULT_ROUND_MIB)
     args = parser.parse_args()
     os.umask(0o077)
     def interrupted(signum, frame):
         raise KeyboardInterrupt
     previous = signal.signal(signal.SIGTERM, interrupted)
     try:
-        report = run_campaign(args.out, qemu=args.qemu, plugin=args.plugin, observer=args.observer, rounds=args.rounds)
+        report = run_campaign(args.out, qemu=args.qemu, plugin=args.plugin, observer=args.observer, rounds=args.rounds,
+                              floor_mib=args.min_free_mib, round_mib=args.round_estimate_mib)
     except (OSError, ValueError) as exc:
         print(f"NET-9: {exc}", file=sys.stderr)
         return 1

@@ -18,7 +18,7 @@ import uuid
 
 
 UNIT_TESTS = tuple("tests." + name for name in (
-    "test_network_acceptance", "test_network_capsule_sessions", "test_network_stability", "test_network_modes", "test_network_evidence",
+    "test_network_acceptance", "test_network_capsule_sessions", "test_network_stability", "test_network_disk", "test_network_modes", "test_network_evidence",
     "test_network_delivery", "test_network_replay", "test_replay_store", "test_replay_cli",
     "test_dns_udp_replay", "test_unresolved_network_requirements",
     "test_network_endpoints", "test_network_observer_binding", "test_network_repairs",
@@ -32,6 +32,7 @@ UNIT_TESTS = tuple("tests." + name for name in (
     "test_controlled_network_selftest_retry", "test_controlled_network_sudo_hotfix",
     "test_network_capsule", "test_network_capsule_bootstrap", "test_network_capsule_pipeline",
     "test_network_capsule_fault_gate", "test_network_capsule_exec_identity",
+    "test_network_receive_budget_gate.BudgetGateTests",
     "test_network_capsule_repair_fixture.NetworkCapsuleRepairFixtureTests",
     "test_network_capsule_observation_window.ObservationWindowFixtureTests",
 )) + (
@@ -80,7 +81,8 @@ CHECKS = (
     Check("qemu_protocols", "NET-6 guest fixtures", "qemu_component",
           tests=("tests.test_network_capsule_guest",
                  "tests.test_network_capsule_repair_fixture.NetworkCapsuleRepairGuestTests",
-                 "tests.test_network_capsule_observation_window.ObservationWindowGuestTests"),
+                 "tests.test_network_capsule_observation_window.ObservationWindowGuestTests",
+                 "tests.test_network_receive_budget_gate.BudgetGuestTests"),
           tools=("as", "ld"), qemu=True),
     Check("endpoints", "NET-2", "qemu_loopback", "run_network_endpoint_e2e.py",
           tools=("as", "ld"), qemu=True),
@@ -460,7 +462,14 @@ def publish(out, report):
     (out / "report.md").write_text("\n".join(lines))
 
 
-def run_acceptance(project, out, *, profile="full", qemu=None, plugin=None, observer=None):
+def run_acceptance(project, out, *, profile="full", qemu=None, plugin=None, observer=None,
+                   min_free_mib=None, round_estimate_mib=None):
+    from .network_disk import DEFAULT_FLOOR_MIB, DEFAULT_ROUND_MIB, MIB, mib
+    if min_free_mib is None:
+        min_free_mib = DEFAULT_FLOOR_MIB
+    mib(min_free_mib)
+    if round_estimate_mib is not None:
+        mib(round_estimate_mib)
     require(profile in {"full", "component"}, "unknown acceptance profile")
     project = Path(project).resolve(strict=True)
     out = Path(out).expanduser().absolute()
@@ -503,12 +512,19 @@ def run_acceptance(project, out, *, profile="full", qemu=None, plugin=None, obse
             directory = out / check.name
             directory.mkdir(mode=0o700)
             command, env, result_path = command_for(check, project, directory, profile, runtime_before, run_id)
+            if check.name == "stability":
+                # The same two suites run once before NET-9 in a full matrix.
+                growth = sum(row.get("retained_fs_growth_bytes", 0) for row in checks
+                             if row["name"] in {"capsule", "capsule_sessions"} and row["status"] == "passed")
+                estimate = round_estimate_mib or max(DEFAULT_ROUND_MIB, (growth + MIB - 1) // MIB)
+                command.extend(("--min-free-mib", str(min_free_mib), "--round-estimate-mib", str(estimate)))
             current.update(status="running", command=command,
                            stdout=(directory / "stdout.log").relative_to(out).as_posix(),
                            stderr=(directory / "stderr.log").relative_to(out).as_posix())
             publish(out, report)
             print(check.name + ": running", flush=True)
             step_start = time.monotonic()
+            free_before = shutil.disk_usage(out).free
             try:
                 code = run_child(command, env, project, directory / "stdout.log", directory / "stderr.log")
                 current["returncode"] = code
@@ -518,6 +534,8 @@ def run_acceptance(project, out, *, profile="full", qemu=None, plugin=None, obse
                     current.update(status="blocked", reason=str(data.get("error", "native capsule preflight blocked")))
                 else:
                     require(code == 0, child_failure(code, data))
+                    if check.name == "stability":
+                        require(data.get("schema_version") == 2, "new NET-9 run lacks disk observations")
                     current["status"] = validate_report(check, data, profile, run_id, runtime_before)
                     if check.tests:
                         current.update(tests_run=data["tests_run"], skipped=data["skipped"], expected_failures=data["expected_failures"])
@@ -533,6 +551,8 @@ def run_acceptance(project, out, *, profile="full", qemu=None, plugin=None, obse
                 current.update(status="failed", reason=f"{type(exc).__name__}: {exc}")
             finally:
                 current["elapsed_seconds"] = round(time.monotonic() - step_start, 3)
+                if check.name in {"capsule", "capsule_sessions"}:
+                    current["retained_fs_growth_bytes"] = max(0, free_before - shutil.disk_usage(out).free)
             publish(out, report)
             print(check.name + ": " + current["status"], flush=True)
             if current["status"] == "failed":

@@ -16,46 +16,72 @@ class CapturedNetworkProcess:
     def __init__(self, command, *, cwd, stdout_path, stderr_path, runtime):
         self.command, self.runtime = [str(value) for value in command], runtime
         environment = {**os.environ, "PYTHONPATH": str(cwd)}
-        self.process = subprocess.Popen(self.command, cwd=cwd, env=environment,
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, process_group=0)
+        self.process = None
+        self.threads = []
+        launched = threading.Event()
+        try:
+            # Reserve both logs on the owner thread before the responder can use the ledger.
+            for stream, path in (("stdout", stdout_path), ("stderr", stderr_path)):
+                try:
+                    stage = "client"
+                    client = self.runtime.client()
+                    stage = "open"
+                    output = network_open(path, "wb", runtime=client)
+                except (OSError, ValueError, NetworkRuntimeError) as error:
+                    self.runtime.service_output_failed(stream, path, stage, error)
+                    raise NetworkRuntimeError("network_service_output_failed") from error
+                try:
+                    thread = threading.Thread(target=self._drain, args=(launched, stream, path, output),
+                                              name="network-service-output", daemon=True)
+                    thread.start()
+                except BaseException:
+                    output.close()
+                    raise
+                self.threads.append(thread)
+            self.process = subprocess.Popen(self.command, cwd=cwd, env=environment,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, process_group=0)
+        finally:
+            launched.set()
+            if self.process is None:
+                for thread in self.threads:
+                    thread.join()
         try:
             self.proc_pid = child_proc_pid(self.process.pid)
             self.birth = process_start(self.proc_pid)
         except BaseException:
             self.process.kill()
-            self.process.communicate(timeout=2)
+            self.process.wait(timeout=2)
+            for thread in self.threads:
+                thread.join(timeout=2)
             raise
-        self.threads = []
-        for source, path in ((self.process.stdout, stdout_path), (self.process.stderr, stderr_path)):
-            thread = threading.Thread(target=self._drain, args=(source, Path(path)),
-                                      name="network-service-output", daemon=True)
-            self.threads.append(thread)
-            thread.start()
 
-    def _drain(self, source, path):
-        output = None
+    def _drain(self, launched, stream, path, output):
+        source = None
         try:
-            try:
-                output = network_open(path, "wb", runtime=self.runtime.client())
-            except (OSError, NetworkRuntimeError):
-                self.runtime.fail("network_service_output_failed")
+            launched.wait()
+            if self.process is None:
+                return
+            source = getattr(self.process, stream)
+            writable = True
             while True:
                 data = source.read(4096)
                 if not data:
                     return
-                if output is not None:
+                if writable:
                     try:
                         output.write(data)
-                    except (OSError, NetworkRuntimeError):
-                        self.runtime.fail("network_service_output_failed")
-                        output.close()
-                        output = None
-        except OSError:
-            self.runtime.fail("network_service_output_failed")
+                    except (OSError, ValueError, NetworkRuntimeError) as error:
+                        self.runtime.service_output_failed(stream, path, "write", error)
+                        writable = False
+        except (OSError, ValueError, NetworkRuntimeError) as error:
+            self.runtime.service_output_failed(stream, path, "read", error)
         finally:
-            if output is not None:
-                output.close()
-            source.close()
+            for handle in (output, source):
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except (OSError, ValueError) as error:
+                        self.runtime.service_output_failed(stream, path, "close", error)
 
     def poll(self):
         return self.process.poll()

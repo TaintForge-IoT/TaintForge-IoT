@@ -266,6 +266,9 @@ def validate_result(data, runtime):
     require(data.get("full_stability") is True and data.get("source_unchanged") is True
             and data.get("runtime_unchanged") is True, "NET-9 is incomplete or its inputs changed")
     require(data.get("oep_proven") is False and data.get("hostile_sample_ready") is False, "unsupported NET-9 claims")
+    if data.get("schema_version") == 2 or "storage" in data:
+        from .network_disk import validate_disk
+        validate_disk(data.get("storage"), rounds)
     expected = {runtime[k]["resolved_path"]: runtime[k]["sha256"] for k in ("qemu", "plugin", "observer")}
     require(data.get("runtime_sha256") == expected, "NET-9 used different runtime binaries")
     for key in ("guest_executions", "qemu_launch_attempts"):

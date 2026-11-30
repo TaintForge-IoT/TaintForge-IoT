@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import gc
 import json
 import os
@@ -10,15 +11,18 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
 
 from taintforge_env.controlled_network_backend import ControlledNetworkBackend, ControlledNetworkConfig, ControlledNetworkError
 from taintforge_env.network_aggregation import aggregate_network_events
+from taintforge_env.network_owner_diagnostics import OWNER_DIAGNOSTIC_FILE
 from taintforge_env.network_process import CapturedNetworkProcess
 from taintforge_env.network_runtime import (NetworkRuntimeOwner, NetworkRuntimeClient, NetworkRuntimeLimits,
-                                           NetworkRuntimeError, _CURRENT, network_write, proc_self, process_start)
+                                           NetworkRuntimeError, NetworkFile, _CURRENT, ledger_lock,
+                                           network_write, proc_self, process_start)
 from taintforge_env.network_runtime_transport import start_server
 from tests.test_controlled_network_backend import FakeExecutor, FakeProcess, FakeSupervisor, FakePortAllocator
 
@@ -48,6 +52,14 @@ class NetworkLifecycleTests(unittest.TestCase):
             attempt_id="lifecycle", limits=NetworkRuntimeLimits.parse(limits))
         self.owners.append(owner)
         return owner
+
+    def assert_output_fds_closed(self):
+        for fd in Path("/proc/self/fd").iterdir():
+            try:
+                target = fd.readlink()
+            except FileNotFoundError:
+                continue
+            self.assertNotEqual(target.parent, self.logs, str(target))
 
     def backend(self):
         run = self.root / "run"
@@ -317,6 +329,129 @@ Path(sys.argv[2]).write_text('ready'); time.sleep(60)
         self.assertLess(time.monotonic() - started, 1)
         self.assertEqual(backend.processes, [])
         self.assertTrue(all(process.poll() is not None for process in self.processes))
+
+    def test_both_output_logs_are_reserved_before_the_responder_starts(self):
+        owner = self.owner()
+        stdout, stderr = self.logs / "out", self.logs / "err"
+        popen = subprocess.Popen
+
+        def checked_launch(*args, **kwargs):
+            self.assertEqual(owner.snapshot()["budget_usage"]["log_files"], 2)
+            self.assertEqual((stdout.read_bytes(), stderr.read_bytes()), (b"", b""))
+            return popen(*args, **kwargs)
+
+        with patch("taintforge_env.network_process.subprocess.Popen", side_effect=checked_launch):
+            process = CapturedNetworkProcess(
+                [sys.executable, "-c", "import os; os.write(1, b'out'); os.write(2, b'err')"],
+                cwd=PROJECT, stdout_path=stdout, stderr_path=stderr, runtime=owner)
+        self.processes.append(process)
+        self.assertEqual(process.wait(timeout=3), 0)
+        self.assertEqual((stdout.read_bytes(), stderr.read_bytes()), (b"out", b"err"))
+        status = owner.close()
+        self.assertTrue(status["evidence_complete"])
+        self.assertEqual(status["budget_usage"]["producer_log_bytes"], 6)
+        self.assertNotIn("service_output_error", json.loads((self.root / OWNER_DIAGNOSTIC_FILE).read_text()))
+
+    def test_stderr_open_failure_releases_stdout_before_any_child_is_started(self):
+        owner = self.owner()
+        stderr = self.logs / "err"
+        stderr.mkdir()
+        with patch("taintforge_env.network_process.subprocess.Popen") as launch:
+            with self.assertRaisesRegex(NetworkRuntimeError, "network_service_output_failed"):
+                CapturedNetworkProcess([sys.executable], cwd=PROJECT, stdout_path=self.logs / "out",
+                                       stderr_path=stderr, runtime=owner)
+        launch.assert_not_called()
+        self.assert_output_fds_closed()
+        status = owner.close()
+        self.assertEqual(status["termination_reason"], "network_log_open_failed")
+        self.assertEqual(status["cleanup_status"], "cleaned")
+        detail = json.loads((self.root / OWNER_DIAGNOSTIC_FILE).read_text())["service_output_error"]
+        self.assertEqual((detail["stream"], detail["stage"], detail["log"], detail["errno"]),
+                         ("stderr", "open", "err", errno.EISDIR))
+
+    def test_locked_ledger_keeps_the_first_output_error_even_if_fail_cannot_write(self):
+        owner = self.owner()
+        with patch("taintforge_env.network_process.subprocess.Popen") as launch, ledger_lock(owner.directory):
+            with self.assertRaisesRegex(NetworkRuntimeError, "network_service_output_failed"):
+                CapturedNetworkProcess([sys.executable], cwd=PROJECT, stdout_path=self.logs / "out",
+                                       stderr_path=self.logs / "err", runtime=owner)
+            self.assertEqual(owner.snapshot()["termination_reason"], "network_service_output_failed")
+        launch.assert_not_called()
+        status = owner.close()
+        self.assertFalse(status["evidence_complete"])
+        self.assertEqual(status["termination_reason"], "network_service_output_failed")
+        self.assertEqual(status["remaining_resources_total"], 0)
+        detail = json.loads((self.root / OWNER_DIAGNOSTIC_FILE).read_text())["service_output_error"]
+        self.assertEqual((detail["stream"], detail["stage"], detail["operation"], detail["check"]),
+                         ("stdout", "open", "log", "ledger_lock_timeout"))
+        self.assertGreaterEqual(detail["wait_seconds"], detail["timeout_seconds"])
+
+    def test_launch_failure_closes_both_output_logs_and_joins_readers(self):
+        owner = self.owner()
+        threads = set(threading.enumerate())
+        with self.assertRaises(FileNotFoundError):
+            CapturedNetworkProcess([str(self.root / "missing")], cwd=PROJECT,
+                                   stdout_path=self.logs / "out", stderr_path=self.logs / "err", runtime=owner)
+        self.assertTrue((self.logs / "out").is_file() and (self.logs / "err").is_file())
+        self.assert_output_fds_closed()
+        self.assertEqual(set(threading.enumerate()), threads)
+
+    def test_reader_start_failure_closes_both_logs_before_launch(self):
+        owner = self.owner()
+        original = threading.Thread.start
+        started = []
+
+        def start(thread):
+            if started:
+                raise RuntimeError("reader unavailable")
+            original(thread)
+            started.append(thread)
+
+        with patch("taintforge_env.network_process.subprocess.Popen") as launch, \
+             patch.object(threading.Thread, "start", new=start):
+            with self.assertRaisesRegex(RuntimeError, "reader unavailable"):
+                CapturedNetworkProcess([sys.executable], cwd=PROJECT, stdout_path=self.logs / "out",
+                                       stderr_path=self.logs / "err", runtime=owner)
+        launch.assert_not_called()
+        self.assertEqual(len(started), 1)
+        self.assertFalse(started[0].is_alive())
+        self.assert_output_fds_closed()
+
+    def test_failed_pipe_read_is_distinguished_from_a_log_write(self):
+        owner = self.owner()
+        popen = subprocess.Popen
+
+        def launch_with_unreadable_stdout(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            child.stdout.close()
+            read_fd, write_fd = os.pipe()
+            os.close(read_fd)
+            child.stdout = os.fdopen(write_fd, "rb")
+            return child
+
+        with patch("taintforge_env.network_process.subprocess.Popen", side_effect=launch_with_unreadable_stdout):
+            process = CapturedNetworkProcess([sys.executable, "-c", "pass"], cwd=PROJECT,
+                stdout_path=self.logs / "out", stderr_path=self.logs / "err", runtime=owner)
+        self.processes.append(process)
+        self.assertEqual(process.wait(timeout=3), 0)
+        self.assertFalse(owner.close()["evidence_complete"])
+        detail = json.loads((self.root / OWNER_DIAGNOSTIC_FILE).read_text())["service_output_error"]
+        self.assertEqual((detail["stream"], detail["stage"], detail["errno"]), ("stdout", "read", errno.EBADF))
+
+    def test_write_failure_keeps_draining_and_preserves_only_the_first_cause(self):
+        owner = self.owner()
+        with patch.object(NetworkFile, "write", side_effect=OSError(errno.ENOSPC, "private text")):
+            process = CapturedNetworkProcess(
+                [sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'x' * (1024 * 1024))"],
+                cwd=PROJECT, stdout_path=self.logs / "out", stderr_path=self.logs / "err", runtime=owner)
+            self.processes.append(process)
+            self.assertEqual(process.wait(timeout=3), 0)
+        owner.service_output_failed("stderr", self.logs / "err", "close", OSError(errno.EBADF, "later"))
+        status = owner.close()
+        self.assertFalse(status["evidence_complete"])
+        detail = json.loads((self.root / OWNER_DIAGNOSTIC_FILE).read_text())["service_output_error"]
+        self.assertEqual((detail["stream"], detail["stage"], detail["errno"]), ("stdout", "write", errno.ENOSPC))
+        self.assertNotIn("private text", json.dumps(detail))
 
     def test_responder_stdout_cannot_exceed_the_shared_log_budget(self):
         owner = self.owner(max_log_bytes=4096)
