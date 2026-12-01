@@ -55,7 +55,7 @@ def patched_source(source):
     result = source.replace(include, include + '\n#include "hybrid_initial_pages.h"', 1)
     result = result.replace(function, INSTALL_PAGE + function, 1)
     result = result.replace(call,
-        '    if (!tf_hybrid_initial_pages(&image, effective_page_size, NULL, tf_hybrid_install_initial_page))\n'
+        '    if (!tf_hybrid_initial_pages(&image, aux.page_size, NULL, tf_hybrid_install_initial_page))\n'
         '        return false;\n'
         '    fprintf(stderr, "[HYBRID-ELF-PAGES] initial PT_LOAD protections registered\\n");\n' + call, 1)
     return result

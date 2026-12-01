@@ -2,7 +2,7 @@
 from pathlib import Path
 import copy
 import ctypes
-from contextlib import redirect_stdout
+from contextlib import ExitStack, redirect_stdout
 import io
 import json
 import os
@@ -19,7 +19,7 @@ from unittest.mock import patch
 from . import controller as live
 from .policy import SEED, INPUT_PATH, MAP_SIZE, CoveragePlateau, checked_mask, checked_input
 from .policy import count_class, digest, masked_mutation, changed_offsets
-from .runtime import HERE, PROJECT, build_fixture, patched_source, patched_concolic_source
+from .runtime import HERE, PROJECT, build_fixture, build_plugin, patched_source, patched_concolic_source
 from .run import launcher, check_afl_only_outcome
 from . import run as runner
 from taintforge_env import concolic_environment as ce
@@ -93,6 +93,41 @@ class PolicyTests(unittest.TestCase):
 
 
 class ModeTests(unittest.TestCase):
+    def test_stock_afl_passes_the_directory_containing_the_selected_executable(self):
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            root = Path(tmp)
+            bin_dir = root / 'bin'
+            bin_dir.mkdir()
+            selected = root / 'versioned-afl'
+            selected.touch(mode=0o700)
+            (bin_dir / 'afl-fuzz').symlink_to(selected)
+            stack.enter_context(patch.dict(os.environ, {'PATH': str(bin_dir)}))
+            stack.enter_context(patch.object(runner, 'build_fixture', return_value=(selected, {'ir_start': 0})))
+            stack.enter_context(patch.object(runner, 'build_plugin', return_value=selected))
+            stack.enter_context(patch('taintforge_env.phase1_runtime.Phase1Runtime.load'))
+            stack.enter_context(patch('scripts.verify_afl_phase2_e2e.SudoLease'))
+            stack.enter_context(patch('taintforge_env.afl_warm.prepare_campaign'))
+            transport = stack.enter_context(patch('taintforge_env.afl_transport.run_campaign',
+                                                  side_effect=RuntimeError('reached transport')))
+            for mode, location in (('path', None), ('explicit', bin_dir)):
+                args = SimpleNamespace(out=root / mode, afl_bin=location, executions=64, seconds=120,
+                                       qemu=selected, flags_receipt=selected, qemu_include=root)
+                with self.subTest(mode=mode), redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(RuntimeError, 'reached transport'):
+                        runner.verify_afl_only(args)
+                    transport.assert_called_once_with(args.out / 'campaign', afl_bin=bin_dir,
+                                                      seconds=120, executions=64)
+                    transport.reset_mock()
+
+    def test_missing_stock_afl_is_reported_before_creating_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            args = SimpleNamespace(out=root / 'run', afl_bin=root, executions=64, seconds=120,
+                                   qemu=Path(sys.executable), flags_receipt=Path(__file__), qemu_include=root)
+            with self.assertRaisesRegex(RuntimeError, 'AFL is missing or not executable'):
+                runner.verify_afl_only(args)
+            self.assertFalse(args.out.exists())
+
     def test_afl_only_rejects_incomplete_or_failed_campaigns(self):
         complete = {'status': 'completed', 'evidence_complete': True, 'afl_exit': 0}
         self.assertEqual(check_afl_only_outcome(complete, Path('/tmp/campaign'))['status'], 'completed')
@@ -185,11 +220,25 @@ class BuildTests(unittest.TestCase):
     def test_native_source_hooks_are_unique_and_keep_retirement_checks(self):
         original = (PROJECT / 'unpacker/test/qemu_unpacker.c').read_text()
         changed = patched_source(original)
-        self.assertIn('tf_hybrid_initial_pages(&image, effective_page_size', changed)
+        install = 'tf_hybrid_initial_pages(&image, aux.page_size,'
+        self.assertEqual(changed.count(install), 1)
+        self.assertLess(changed.index('if (!resolve_main_image(&aux, &image))'), changed.index(install))
+        self.assertLess(changed.index(install), changed.index('if (!seed_main_file_taint(&image))'))
         self.assertIn('retirement_boundary_not_reached', changed)
         self.assertIn('qemu_plugin_uninstall', changed)
         with self.assertRaises(RuntimeError):
             patched_source(changed)
+
+    def test_build_plugin_with_selected_qemu_sdk(self):
+        include = os.environ.get('TF_QEMU_INCLUDE')
+        if not include:
+            self.skipTest('set TF_QEMU_INCLUDE to build the experiment plugin')
+        sdk = Path(include).expanduser().resolve(strict=True)
+        with tempfile.TemporaryDirectory() as directory:
+            plugin = build_plugin(Path(directory) / 'runtime', sdk)
+            manifest = json.loads(plugin.with_name(plugin.name + '.runtime.json').read_text())
+            self.assertEqual(manifest['build_inputs']['qemu_header_sha256'],
+                             digest((sdk / 'qemu-plugin.h').read_bytes()))
 
     def test_native_concolic_hook_records_setup_instead_of_skipping_it(self):
         original = (PROJECT / 'unpacker/test/ir_concolic.c').read_text()
@@ -224,7 +273,9 @@ int main(void) {
         assert(tf_hybrid_initial_pages(&image,4096,NULL,install));
         assert(calls==1 && observed==(((flags&4)?1:0)|((flags&2)?2:0)|((flags&1)?4:0)));
     }
-    calls=0; image.loads[0].memory_size = (uint64_t)4097*4096;
+    calls=0;
+    assert(!tf_hybrid_initial_pages(&image,8192,NULL,install) && calls==0);
+    image.loads[0].memory_size = (uint64_t)4097*4096;
     assert(!tf_hybrid_initial_pages(&image,4096,NULL,install) && calls==0);
     image.loads[0].memory_size=4096; image.load_count=2; image.loads[1]=image.loads[0];
     assert(!tf_hybrid_initial_pages(&image,4096,NULL,install) && calls==0);

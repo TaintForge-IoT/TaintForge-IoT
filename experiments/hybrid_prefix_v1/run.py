@@ -250,9 +250,11 @@ def verify_afl_only(args):
     qemu = args.qemu.expanduser().resolve(strict=True)
     receipt = args.flags_receipt.expanduser().resolve(strict=True)
     qemu_include = args.qemu_include.expanduser().resolve(strict=True)
-    executable = args.afl_bin / 'afl-fuzz' if args.afl_bin else Path(shutil.which('afl-fuzz') or '/missing/afl-fuzz')
-    executable = executable.expanduser().resolve(strict=True)
-    require(os.access(executable, os.X_OK), 'AFL is not executable')
+    executable = (args.afl_bin.expanduser() / 'afl-fuzz' if args.afl_bin
+                  else shutil.which('afl-fuzz'))
+    require(executable and Path(executable).is_file() and os.access(executable, os.X_OK),
+            'AFL is missing or not executable')
+    afl_directory = Path(executable).absolute().parent
     afl_warm.configuration(root / 'campaign', bootstrap_seconds=180,
         campaign_seconds=args.seconds + 60, timeout_ms=3000, max_rss_mib=512,
         phase2_mode='parallel', capsule_m5=True)
@@ -292,7 +294,7 @@ def verify_afl_only(args):
                     ir_start=metadata['ir_start'])
             stage('stock_AFL_without_DTA_or_DSE')
             with (root / 'campaign.log').open('w') as log, redirect_stdout(log), redirect_stderr(log):
-                outcome = run_campaign(campaign, afl_bin=executable, seconds=args.seconds,
+                outcome = run_campaign(campaign, afl_bin=afl_directory, seconds=args.seconds,
                                        executions=args.executions)
             report['campaign_outcome'] = check_afl_only_outcome(outcome, campaign)
             stage('verify_AFL_case_and_capsule_evidence')
@@ -332,7 +334,7 @@ def main(argv=None):
         value = os.environ.get(variable)
         parser.add_argument('--' + name, type=Path, default=Path(value) if value else None,
                             required=not bool(value))
-    parser.add_argument('--afl-bin', type=Path)
+    parser.add_argument('--afl-bin', type=Path, help='Directory containing afl-fuzz (default: search PATH).')
     parser.add_argument('--seconds', type=int, default=600)
     parser.add_argument('--executions', type=int, default=128)
     parser.add_argument('--stall-cases', type=int, default=16)

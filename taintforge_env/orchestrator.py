@@ -6,37 +6,53 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
+from .auto_sysroot import create_auto_sysroot
 from .c2_record_policy import (
     C2RecordPolicy,
     C2RecordPolicyError,
     load_c2_record_policy,
 )
 from .egress_policy import EgressPolicy, EgressPolicyError, load_egress_policy
+from .models import TaintLog
 from .network_modes import (
     NetworkMode,
     requires_egress_policy,
     requires_record_policy,
 )
+from .parser import load_taint_log
+from .phase1_runtime import Phase1RuntimeError, read_json
 from .run_manifest import (
+    RUN_MANIFEST_SCHEMA_VERSION,
     build_run_manifest,
     create_run_id,
     save_run_manifest,
 )
+from .validators import validate_arch
 
 
 class OrchestratorError(RuntimeError):
     pass
 
 
+def validate_output_path(path: Path, *, allow_existing: bool = False) -> Path:
+    path = path.absolute()
+    if (path == path.parent or ".." in path.parts
+            or any(part.is_symlink() for part in (path, *path.parents))):
+        raise OrchestratorError(f"Invalid output path: {path}")
+    if not allow_existing and path.exists():
+        raise OrchestratorError(f"Output already exists, choose a new --out: {path}")
+    return path
+
+
 @dataclass(slots=True)
 class OrchestratorConfig:
     taint_path: Path
     binary_path: Path
-    sysroot_path: Path
-    out_dir: Path
+    sysroot_path: Path | None
+    out_dir: Path | None
 
     timeout_seconds: int = 60
     network_mode: NetworkMode = NetworkMode.EMULATED
@@ -57,14 +73,19 @@ class OrchestratorConfig:
 
 class Phase2Orchestrator:
     def __init__(self, config: OrchestratorConfig):
-        self.config = config
         self.project_root = Path.cwd()
+        self.run_id = create_run_id(config.binary_path)
+        requested = config.out_dir or self.project_root / "workdir" / f"phase2-{self.run_id}"
+        out_dir = validate_output_path(requested, allow_existing=config.keep_workdir)
+        if config.keep_workdir and out_dir.exists():
+            if not self.is_previous_run(out_dir):
+                raise OrchestratorError(f"No matching Phase 2 run manifest in {out_dir}")
+            out_dir = out_dir.with_name(f"{out_dir.name}-{self.run_id}")
+        self.config = replace(config, out_dir=out_dir)
 
         self.config_dir = self.config.out_dir / "config"
         self.logs_dir = self.config.out_dir / "logs"
         self.rootfs_dir = self.config.out_dir / "rootfs"
-
-        self.run_id = create_run_id(self.config.binary_path)
 
         self.network_policy_path = self.config_dir / "network_policy.json"
         self.library_plan_path = self.config_dir / "library_plan.json"
@@ -165,13 +186,20 @@ class Phase2Orchestrator:
             check=False,
         )
 
-    def run(self) -> None:
+    def run(self, *, taint_log: TaintLog | None = None) -> None:
         self.print_header()
+        if taint_log is None:
+            taint_log = load_taint_log(self.config.taint_path)
+        else:
+            validate_arch(taint_log.arch)
+        self.check_dependencies()
+        self.validate_network_configuration()
+        self.prepare_workdir()
 
         try:
-            self.check_dependencies()
-            self.validate_network_configuration()
-            self.prepare_workdir()
+            if self.config.sysroot_path is None:
+                self.config.sysroot_path = create_auto_sysroot(self.config.out_dir, taint_log)
+                print(f"[+] Auto sysroot: {self.config.sysroot_path}")
             self.copy_egress_policy_if_needed()
             self.copy_record_policy_if_needed()
             self.write_run_manifest()
@@ -275,7 +303,7 @@ class Phase2Orchestrator:
         print("[+] TaintForge-IoT Phase 2 orchestrator")
         print(f"[+] taint:   {self.config.taint_path}")
         print(f"[+] binary:  {self.config.binary_path}")
-        print(f"[+] sysroot: {self.config.sysroot_path}")
+        print(f"[+] sysroot: {self.config.sysroot_path or 'automatic'}")
         print(f"[+] out:     {self.config.out_dir}")
         print(f"[+] run id:  {self.run_id}")
         print(f"[+] network: {self.config.network_mode.value}")
@@ -317,7 +345,7 @@ class Phase2Orchestrator:
         self.require_file(self.config.taint_path, "taint file")
         self.require_file(self.config.binary_path, "binary file")
 
-        if not self.config.sysroot_path.exists():
+        if self.config.sysroot_path is not None and not self.config.sysroot_path.is_dir():
             raise OrchestratorError(f"sysroot not found: {self.config.sysroot_path}")
 
     def validate_network_configuration(self) -> None:
@@ -506,14 +534,55 @@ class Phase2Orchestrator:
         if not path.is_file():
             raise OrchestratorError(f"{description} is not a file: {path}")
 
+    @staticmethod
+    def is_previous_run(out_dir: Path) -> bool:
+        manifest_path = out_dir / "config" / "run_manifest.json"
+        if manifest_path.parent.is_symlink():
+            return False
+        try:
+            manifest = read_json(manifest_path)
+        except (OSError, ValueError, Phase1RuntimeError):
+            return False
+        return (
+            manifest.get("schema_version") == RUN_MANIFEST_SCHEMA_VERSION
+            and isinstance(manifest.get("run_id"), str)
+            and bool(manifest["run_id"])
+            and isinstance(manifest.get("output"), dict)
+            and manifest["output"].get("path") == str(out_dir)
+        )
+
     def prepare_workdir(self) -> None:
         print("[+] Preparing workdir")
-
-        if self.config.out_dir.exists() and not self.config.keep_workdir:
-            shutil.rmtree(self.config.out_dir)
-
-        self.config_dir.mkdir(parents=True, exist_ok=True)
-        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        out = self.config.out_dir
+        flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
+        directory = os.open(out.anchor, flags)
+        try:
+            # An ancestor can change after CLI validation. Claim the output relative
+            # to open directories, without following a replacement symlink.
+            for name in out.parts[1:-1]:
+                try:
+                    child = os.open(name, flags, dir_fd=directory)
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(name, dir_fd=directory)
+                    except FileExistsError:
+                        pass  # Another run created the common parent.
+                    child = os.open(name, flags, dir_fd=directory)
+                os.close(directory)
+                directory = child
+            os.mkdir(out.name, mode=0o700, dir_fd=directory)
+            run = os.open(out.name, flags, dir_fd=directory)
+            try:
+                os.mkdir("config", dir_fd=run)
+                os.mkdir("logs", dir_fd=run)
+            finally:
+                os.close(run)
+        except FileExistsError as exc:
+            raise OrchestratorError(f"Output already exists, choose a new --out: {out}") from exc
+        except NotADirectoryError as exc:
+            raise OrchestratorError(f"Invalid output path: {out}") from exc
+        finally:
+            os.close(directory)
 
     def build_environment(self) -> None:
         self.reconstruct_env()

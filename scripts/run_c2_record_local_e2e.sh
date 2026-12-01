@@ -4,21 +4,38 @@ set -Eeuo pipefail
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
-OUT_DIR="${1:-workdir/c2_record_e2e}"
-MOCK_LOG="$OUT_DIR/mock_c2.log"
+OUT_DIR="${1:-workdir/c2_record_e2e-$(date -u +%Y%m%dT%H%M%SZ)-$$}"
+MOCK_LOG=""
 MOCK_PID=""
 
-cleanup() {
-    local exit_code=$?
-
+stop_mock() {
     if [[ -n "$MOCK_PID" ]]; then
         kill "$MOCK_PID" 2>/dev/null || true
         wait "$MOCK_PID" 2>/dev/null || true
+        MOCK_PID=""
     fi
+}
 
+cleanup() {
+    local exit_code=$?
+    stop_mock
+    if [[ -n "$MOCK_LOG" ]]; then
+        echo "[+] Mock server log: $MOCK_LOG" >&2
+    fi
     exit "$exit_code"
 }
 trap cleanup EXIT INT TERM
+
+PYTHONPATH=. python3 - "$OUT_DIR" <<'PY'
+from pathlib import Path
+import sys
+from taintforge_env.orchestrator import OrchestratorError, validate_output_path
+
+try:
+    validate_output_path(Path(sys.argv[1]))
+except (OrchestratorError, OSError) as exc:
+    sys.exit(str(exc))
+PY
 
 required_files=(
     "scripts/run_sample.py"
@@ -42,8 +59,7 @@ if [[ ! -x samples/c2_record_client_x86_64 ]]; then
     "$PROJECT_ROOT/scripts/build_c2_record_client.sh"
 fi
 
-rm -rf "$OUT_DIR"
-mkdir -p "$OUT_DIR"
+MOCK_LOG="$(mktemp -t taintforge-mock-c2.XXXXXXXX)"
 
 echo "[+] Starting local mock C2 on 127.0.0.1:49001"
 
@@ -97,6 +113,10 @@ PYTHONPATH=. python scripts/run_sample.py \
     --record-policy examples/c2_record_e2e_policy.json \
     --timeout 30
 
+stop_mock
+mv -- "$MOCK_LOG" "$OUT_DIR/mock_c2.log"
+MOCK_LOG=""
+
 echo "[+] Validating the captured session"
 
 PYTHONPATH=. python \
@@ -106,7 +126,7 @@ PYTHONPATH=. python \
 echo
 echo "[+] End-to-end local recording test passed"
 echo "    output: $OUT_DIR"
-echo "    mock log: $MOCK_LOG"
+echo "    mock log: $OUT_DIR/mock_c2.log"
 
 find "$OUT_DIR/captures" \
     -maxdepth 4 \

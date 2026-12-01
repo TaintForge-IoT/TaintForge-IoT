@@ -1,9 +1,5 @@
 import argparse
 from pathlib import Path
-import json
-import os
-import stat
-
 
 from taintforge_env.c2_record_policy import (
     C2RecordPolicyError,
@@ -24,96 +20,7 @@ from taintforge_env.orchestrator import (
     OrchestratorError,
     Phase2Orchestrator,
 )
-
-def create_auto_sysroot(out_dir: Path, taint_path: Path) -> Path:
-    """
-    Create a minimal base sysroot automatically.
-
-    This is enough for statically linked binaries and simple smoke tests.
-    For dynamic firmware binaries, --sysroot can still be used to provide
-    real vendor libraries.
-    """
-    with taint_path.open("r", encoding="utf-8") as f:
-        cfg = json.load(f)
-
-    arch = cfg.get("arch", "generic")
-    lib_deps = cfg.get("library_dependencies", [])
-
-    sysroot = out_dir.parent / "_auto_sysroots" / f"{arch}-minimal"
-
-    dirs = [
-        "bin",
-        "sbin",
-        "lib",
-        "lib32",
-        "usr/bin",
-        "usr/sbin",
-        "usr/lib",
-        "usr/lib32",
-        "etc",
-        "proc",
-        "sys",
-        "dev",
-        "tmp",
-        "var",
-        "var/run",
-        "run",
-    ]
-
-    for d in dirs:
-        path = sysroot / d
-        path.mkdir(parents=True, exist_ok=True)
-
-    os.chmod(sysroot / "tmp", 0o1777)
-
-    (sysroot / "etc" / "hosts").write_text(
-        "127.0.0.1 localhost\n",
-        encoding="utf-8",
-    )
-
-    (sysroot / "etc" / "hostname").write_text(
-        "iot-device\n",
-        encoding="utf-8",
-    )
-
-    (sysroot / "etc" / "resolv.conf").write_text(
-        "nameserver 127.0.0.1\n",
-        encoding="utf-8",
-    )
-
-    # Create basic device nodes when running as root.
-    # If not root, skip: many static smoke tests do not need them.
-    devices = [
-        ("null", 0o666, 1, 3),
-        ("zero", 0o666, 1, 5),
-        ("random", 0o666, 1, 8),
-        ("urandom", 0o666, 1, 9),
-    ]
-
-    for name, mode, major, minor in devices:
-        dev_path = sysroot / "dev" / name
-        if dev_path.exists():
-            continue
-
-        try:
-            os.mknod(
-                dev_path,
-                stat.S_IFCHR | mode,
-                os.makedev(major, minor),
-            )
-        except PermissionError:
-            pass
-        except FileExistsError:
-            pass
-
-    marker = sysroot / ".taintforge-auto-sysroot"
-    marker.write_text(
-        f"auto-generated minimal sysroot for arch={arch}\n"
-        f"library_dependencies={len(lib_deps)}\n",
-        encoding="utf-8",
-    )
-
-    return sysroot
+from taintforge_env.parser import load_taint_log
 
 
 def main():
@@ -124,7 +31,7 @@ def main():
     parser.add_argument("--taint", required=True)
     parser.add_argument("--binary", required=True)
     parser.add_argument("--sysroot", default=None, help="Optional base sysroot. If omitted, TaintForge creates a minimal one automatically.")
-    parser.add_argument("--out", required=True)
+    parser.add_argument("--out", type=Path, help="New run directory (default: workdir/phase2-RUN_ID).")
 
     parser.add_argument("--timeout", type=int, default=60)
 
@@ -166,23 +73,22 @@ def main():
 
     parser.add_argument("--build-only", action="store_true")
     parser.add_argument("--keep-namespace", action="store_true")
-    parser.add_argument("--keep-workdir", action="store_true")
+    parser.add_argument(
+        "--keep-workdir", action="store_true",
+        help="If --out contains a previous Phase 2 run, create a fresh sibling directory.",
+    )
     parser.add_argument("--allow-missing-libraries", action="store_true")
     parser.add_argument("--self-test-network", action="store_true")
 
     args = parser.parse_args()
 
-    with open(args.taint, "r", encoding="utf-8") as f:
-        taint_raw = json.load(f)
-
-    network_deps = taint_raw.get("network_dependencies", [])
-
     try:
+        taint = load_taint_log(args.taint)
         effective_network_mode = normalize_network_mode(
             args.network,
-            has_network_dependencies=bool(network_deps),
+            has_network_dependencies=bool(taint.network_dependencies or taint.network_events),
         )
-    except ValueError as exc:
+    except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
     egress_policy_path: Path | None = None
@@ -235,20 +141,11 @@ def main():
             "brokered_fetch or brokered_relay"
         )
 
-    out_dir = Path(args.out).resolve()
-    taint_path = Path(args.taint).resolve()
-
-    if args.sysroot is None:
-        args.sysroot = str(create_auto_sysroot(out_dir, taint_path))
-        print(f"[info] auto sysroot: {args.sysroot}")
-    else:
-        args.sysroot = str(Path(args.sysroot).resolve())
-
     config = OrchestratorConfig(
         taint_path=Path(args.taint),
         binary_path=Path(args.binary),
-        sysroot_path=Path(args.sysroot),
-        out_dir=Path(args.out),
+        sysroot_path=Path(args.sysroot).resolve() if args.sysroot else None,
+        out_dir=args.out,
         timeout_seconds=args.timeout,
         network_mode=effective_network_mode,
         egress_policy_path=egress_policy_path,
@@ -264,8 +161,8 @@ def main():
         self_test_network=args.self_test_network)
 
     try:
-        Phase2Orchestrator(config).run()
-    except OrchestratorError as e:
+        Phase2Orchestrator(config).run(taint_log=taint)
+    except (OrchestratorError, OSError, ValueError) as e:
         print(f"[-] Orchestrator failed: {e}")
         raise SystemExit(1)
 

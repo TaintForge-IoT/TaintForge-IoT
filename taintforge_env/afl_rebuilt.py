@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import array
+import fcntl
 import hashlib
 import json
 import os
@@ -399,7 +400,7 @@ def prepare(root, binary, seeds, qemu, plugin, case_seconds=5, *, fixed_fork_rep
         'protected_control_channel': False, 'hostile_sample_ready': False, 'cases': 0}
     if fixed_fork_replay:
         manifest['fixed_inputs'] = [hashlib.sha256(data).hexdigest() for data in corpus]
-    write_json(root / 'campaign.json', manifest)
+    afl_file.atomic_json(root / 'campaign.json', manifest)
     return manifest
 
 
@@ -552,23 +553,98 @@ def build_afl_command(*, afl, root, manifest, seconds, max_cases, afl_seed,
 
 def campaign(root, afl, seconds=180, max_cases=512, disk_mib=1024, *, hybrid=None,
              hybrid_library=None, afl_seed=42, afl_stage_policy='full'):
-    root = private_path(root)
-    try:
-        return run_campaign(root, afl, seconds, max_cases, disk_mib,
-            hybrid=hybrid, hybrid_library=hybrid_library, afl_seed=afl_seed,
-            afl_stage_policy=afl_stage_policy)
-    except BaseException as exc:
-        manifest = read_json(root / 'campaign.json')
-        manifest.update(status='failed', error=f'{type(exc).__name__}: {exc}')
-        write_json(root / 'campaign.json', manifest)
-        raise
+    return run_campaign(root, afl, seconds, max_cases, disk_mib,
+        hybrid=hybrid, hybrid_library=hybrid_library, afl_seed=afl_seed,
+        afl_stage_policy=afl_stage_policy)
 
 
 def run_campaign(root, afl, seconds, max_cases, disk_mib, *, hybrid=None,
                  hybrid_library=None, afl_seed=42, afl_stage_policy='full'):
     root = private_path(root)
-    manifest = read_json(root / 'campaign.json')
-    require(manifest['profile'] == PROFILE and manifest['status'] == 'prepared', 'Expected a new rebuilt campaign')
+    lock = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f'Rebuilt campaign already in use: {root}') from exc
+        manifest = read_json(root / 'campaign.json')
+        require(manifest.get('profile') == PROFILE and manifest.get('status') == 'prepared',
+                'Expected a new rebuilt campaign')
+        require('fixed_inputs' not in manifest, 'Use fork-replay for a fixed-corpus campaign')
+        try:
+            return _run_prepared_campaign(root, manifest, afl, seconds, max_cases, disk_mib,
+                hybrid=hybrid, hybrid_library=hybrid_library, afl_seed=afl_seed,
+                afl_stage_policy=afl_stage_policy)
+        except BaseException as exc:
+            if manifest['status'] != 'prepared':
+                manifest.update(status='failed', error=f'{type(exc).__name__}: {exc}')
+                afl_file.atomic_json(root / 'campaign.json', manifest)
+            raise
+    finally:
+        os.close(lock)
+
+
+def replay_observation(root, path, data, case_dir, repetition):
+    result, bitmap = execute_case(root, data, case_dir)
+    input_hash = hashlib.sha256(data).hexdigest()
+    require(result.get('input_sha256') == input_hash, f'Replay input identity mismatch: {case_dir}')
+    coverage = result.get('coverage')
+    require(isinstance(coverage, dict) and isinstance(bitmap, bytes) and len(bitmap) == MAP_SIZE,
+            f'Missing replay coverage: {case_dir}')
+    if result.get('status') == 'quarantined':
+        require(coverage.get('status') == 'unavailable' and coverage.get('map_sha256') is None
+                and not any(bitmap) and isinstance(result.get('classification'), str) and result['classification'],
+                f'Invalid quarantine receipt: {case_dir}')
+        return {'status': 'quarantined', 'input': str(path), 'input_sha256': input_hash, 'repetition': repetition,
+                'classification': result['classification'], 'error_scope': result.get('error_scope'),
+                'service_result': result.get('service_result'), 'receipt': str(case_dir / 'result.json')}
+    branches = coverage.get('branch_outcomes')
+    require(result.get('status') == 'passed' and coverage.get('status') == 'verified'
+            and coverage.get('map_sha256') == hashlib.sha256(bitmap).hexdigest() and isinstance(branches, list)
+            and type(result.get('guest_exit')) is int, f'Unverified replay coverage: {case_dir}')
+    for branch in branches:
+        require(isinstance(branch, (tuple, list)) and len(branch) == 2
+                and type(branch[0]) is int and 0 < branch[0] <= 0xffffffff
+                and type(branch[1]) is int and branch[1] in (0, 1), f'Invalid branch observation: {case_dir}')
+    return {'status': 'verified', 'map_sha256': coverage['map_sha256'],
+            'branch_outcomes': branches, 'guest_exit': result['guest_exit']}
+
+
+def verify_queue(root, known, disk_mib):
+    proof = None
+    quarantined = []
+    for index, path in enumerate(sorted((root / 'afl/default/queue').glob('id:*'))):
+        if ',orig:' in path.name:
+            continue
+        require(measured_bytes(root) <= disk_mib * 1024 ** 2, 'Campaign disk budget exhausted during replay')
+        data = path.read_bytes()
+        case_dir = root / 'proof'
+        first = replay_observation(root, path, data, case_dir / f'{index:06d}-0', 1)
+        if first['status'] == 'quarantined':
+            quarantined.append(first)
+            continue
+        fresh = set(map(tuple, first['branch_outcomes'])) - known
+        if not fresh:
+            continue
+        second = replay_observation(root, path, data, case_dir / f'{index:06d}-1', 2)
+        if second['status'] == 'quarantined':
+            quarantined.append(second)
+            continue
+        require(first == second, 'Queue replay is not deterministic')
+        proof = {'input': str(path), 'input_sha256': hashlib.sha256(data).hexdigest(), 'repetitions': 2,
+                 'new_branch_outcomes': [{'pc': hex(pc), 'taken': bool(taken)} for pc, taken in sorted(fresh)],
+                 'scope': 'guest_conditional_branches', 'parser_domain_provided': False,
+                 'parser_specific_claim': False, 'map_sha256': first['map_sha256']}
+        break
+    afl_file.atomic_json(root / 'new-branches.json', {
+        'status': 'verified' if proof else 'no_new_branch_verified',
+        'proof': proof, 'quarantined_replays': quarantined,
+    })
+    return proof
+
+
+def _run_prepared_campaign(root, manifest, afl, seconds, max_cases, disk_mib, *,
+                           hybrid, hybrid_library, afl_seed, afl_stage_policy):
     require(1 <= seconds <= 3600 and 128 <= max_cases <= 4096 and 256 <= disk_mib <= 4096, 'Invalid campaign budgets')
     require(type(afl_seed) is int and 1 <= afl_seed <= 2147483647, 'Invalid AFL random seed')
     require(afl_stage_policy in ('full', 'fast'), 'Invalid AFL deterministic-stage policy')
@@ -582,20 +658,31 @@ def run_campaign(root, afl, seconds, max_cases, disk_mib, *, hybrid=None,
                     afl_executable_sha256=digest(Path(afl)),
                     afl_stage_policy=afl_stage_policy,
                     enhanced_deterministic_skipped=(afl_stage_policy == 'fast'))
-    write_json(root / 'campaign.json', manifest)
+    afl_file.atomic_json(root / 'campaign.json', manifest)
     known, baseline_maps = set(), {}
     for index, seed in enumerate(sorted((root / 'seeds').iterdir())):
+        data = seed.read_bytes()
         repeated = []
         for repetition in range(2):
-            result, bitmap = execute_case(root, seed.read_bytes(), root / 'baseline' / f'{index:02d}-{repetition}')
-            repeated.append((result['coverage']['map_sha256'], result['coverage']['branch_outcomes'], result['guest_exit']))
+            case_dir = root / 'baseline' / f'{index:02d}-{repetition}'
+            observation = replay_observation(root, seed, data, case_dir, repetition + 1)
+            if observation['status'] == 'quarantined':
+                afl_file.atomic_json(root / 'baseline.json', {
+                    'status': 'quarantined', 'stable': False, 'case': observation,
+                    'parser_domain_provided': False,
+                })
+                raise RuntimeError(f"Baseline seed {seed.name} quarantined on repetition {repetition + 1}: "
+                                   f"{observation['classification']} ({case_dir / 'result.json'})")
+            repeated.append(observation)
         require(repeated[0] == repeated[1], 'Seed coverage or conditional outcomes are unstable')
-        known.update(tuple(item) for item in repeated[0][1])
-        baseline_maps[seed.name] = repeated[0][0]
+        known.update(tuple(item) for item in repeated[0]['branch_outcomes'])
+        baseline_maps[seed.name] = repeated[0]['map_sha256']
         print(f'Baseline: {index + 1} seeds, each repeated twice', flush=True)
         require(measured_bytes(root) <= disk_mib * 1024 ** 2, 'Campaign disk budget exhausted')
-    write_json(root / 'baseline.json', {'stable': True, 'maps': baseline_maps, 'branch_outcomes': sorted(known),
-                                      'parser_domain_provided': False})
+    afl_file.atomic_json(root / 'baseline.json', {
+        'stable': True, 'maps': baseline_maps, 'branch_outcomes': sorted(known),
+        'parser_domain_provided': False,
+    })
     require((hybrid is None) == (hybrid_library is None),
             'The hybrid controller and mutator must be configured together')
     if hybrid is not None:
@@ -637,7 +724,7 @@ def run_campaign(root, afl, seconds, max_cases, disk_mib, *, hybrid=None,
     failure = None
     try:
         manifest.update(status='running', command=command)
-        write_json(root / 'campaign.json', manifest)
+        afl_file.atomic_json(root / 'campaign.json', manifest)
         with (root / 'afl.log').open('wb') as log:
             process = subprocess.Popen(command, cwd=PROJECT, env=environment, stdin=subprocess.DEVNULL,
                 stdout=log, stderr=log, start_new_session=True, pass_fds=(server.peer.fileno(),))
@@ -698,28 +785,9 @@ def run_campaign(root, afl, seconds, max_cases, disk_mib, *, hybrid=None,
         manifest.update(status='failed' if failure else 'fuzzed', cases=server.count, delivered_cases=server.delivered,
                         quarantined_cases=len(server.quarantined), final_delivery_error=server.delivery_error,
                         afl_exit=process.returncode if process is not None else None, error=failure)
-        write_json(root / 'campaign.json', manifest)
+        afl_file.atomic_json(root / 'campaign.json', manifest)
     require(failure is None, failure)
-    proof = None
-    for index, path in enumerate(sorted((root / 'afl/default/queue').glob('id:*'))):
-        if ',orig:' in path.name:
-            continue
-        require(measured_bytes(root) <= disk_mib * 1024 ** 2, 'Campaign disk budget exhausted during replay')
-        first, _ = execute_case(root, path.read_bytes(), root / 'proof' / f'{index:06d}-0')
-        fresh = set(map(tuple, first['coverage']['branch_outcomes'])) - known
-        if not fresh:
-            continue
-        second, _ = execute_case(root, path.read_bytes(), root / 'proof' / f'{index:06d}-1')
-        require(first['coverage']['map_sha256'] == second['coverage']['map_sha256']
-                and first['coverage']['branch_outcomes'] == second['coverage']['branch_outcomes']
-                and first['guest_exit'] == second['guest_exit'],
-                'Queue replay is not deterministic')
-        proof = {'input': str(path), 'input_sha256': digest(path), 'repetitions': 2,
-                 'new_branch_outcomes': [{'pc': hex(pc), 'taken': bool(taken)} for pc, taken in sorted(fresh)],
-                 'scope': 'guest_conditional_branches', 'parser_domain_provided': False,
-                 'parser_specific_claim': False, 'map_sha256': first['coverage']['map_sha256']}
-        break
-    write_json(root / 'new-branches.json', {'status': 'verified' if proof else 'no_new_branch_verified', 'proof': proof})
+    proof = verify_queue(root, known, disk_mib)
     hybrid_summary = None
     if hybrid is not None:
         hybrid_summary = hybrid.finish()
@@ -748,5 +816,5 @@ def run_campaign(root, afl, seconds, max_cases, disk_mib, *, hybrid=None,
             'DSE_jobs': len(hybrid_summary['DSE_jobs']),
             'mutator_hooks': hybrid_summary['mutator_hooks'],
             'dse_callback_lags': hybrid_summary['dse_callback_lags']}
-    write_json(root / 'campaign.json', manifest)
+    afl_file.atomic_json(root / 'campaign.json', manifest)
     return manifest
