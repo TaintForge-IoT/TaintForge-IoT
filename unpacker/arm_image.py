@@ -45,9 +45,22 @@ def check_entry(report: dict, image: ElfImage) -> bytes:
     if thumb and size != (4 if int.from_bytes(actual[:2], "little") >> 11 >= 29 else 2):
         raise ValueError("Thumb instruction width differs from the ELF")
     lo, hi = (int(x, 16) for x in report["writer_range"])
-    if not all(lo <= int(b["writer_pc"], 16) < hi and
-               0 < b["write_seq"] < report["writer_unmap_seq"] <= report["unmap_seq"] < report["exec_seq"]
-               for b in evidence):
+    if report.get("backing") == "initial_elf_text":
+        start, end = (int(x, 16) for x in report["rewritten_range"])
+        before = bytes.fromhex(report["entry_before"])
+        load = loads[0]
+        if not (load.address <= start <= pc and pc + size <= end <= load.address + load.file_size and
+                0 <= lo <= int(report["branch_pc"], 16) < hi <= 2**32 and
+                all(hi <= s.address or s.address + s.memory_size <= lo for s in image.segments if s.kind == 1) and
+                start <= int(report["successor_pc"], 16) < end and
+                report["verified_store_bytes"] == end - start and len(before) == size and before != actual and
+                sum(a != b for a, b in zip(before, actual)) <= report["changed_bytes"] <= end - start and
+                all(lo <= int(b["writer_pc"], 16) < hi and 0 < b["write_seq"] < report["exec_seq"]
+                    for b in evidence)):
+            raise ValueError("missing initial text rewrite or observed handoff evidence")
+    elif not all(lo <= int(b["writer_pc"], 16) < hi and
+                 0 < b["write_seq"] < report["writer_unmap_seq"] <= report["unmap_seq"] < report["exec_seq"]
+                 for b in evidence):
         raise ValueError("missing ordered store, stage retirement and execution evidence")
     return actual
 

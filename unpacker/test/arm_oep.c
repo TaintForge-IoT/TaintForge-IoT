@@ -1,5 +1,4 @@
-/* ARM linux-user: follow the handoff out of a released unpacking stage.
- * Only the optional image capture, after candidate selection, uses ELF headers. */
+/* ARM linux-user: observe a released writer stage or a rewrite of mapped text. */
 #include "arm_oep.h"
 #include "elf_image.h"
 #include "qemu_plugin_compat.h"
@@ -13,6 +12,8 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+
+#include "arm_inplace.h"
 
 enum { PAGE = 4096, MAX_SHADOW_PAGES = 4096 };
 enum { MAX_IMAGE_BYTES = 64 * 1024 * 1024 };
@@ -49,6 +50,9 @@ typedef struct {
     Stage cleanup, producer;
     bool shared;
     Store bytes[4];
+    TfArmRange rewritten;
+    uint32_t changed;
+    uint8_t before[4];
 } Candidate;
 
 static GArray *maps;
@@ -91,6 +95,46 @@ static GHashTable *new_history(void) {
     return g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, free_page);
 }
 
+static TfArmInplace inplace;
+static Mapping text_history;
+static uint8_t *initial_text;
+
+static void discard_inplace(void) {
+    g_clear_pointer(&text_history.pages, g_hash_table_unref);
+    g_clear_pointer(&initial_text, g_free);
+    g_clear_pointer(&inplace.code_sections, g_array_unref);
+}
+
+static void init_inplace(uint32_t pc, unsigned width) {
+    g_autofree char *path = (char *)qemu_plugin_path_to_binary();
+    if (!tf_arm_inplace_read(path, pc, width, &inplace)) return;
+    size_t size = inplace.text.end - inplace.text.start;
+    if (size > (uint64_t)MAX_SHADOW_PAGES * PAGE || !(initial_text = g_try_malloc(size))) {
+        discard_inplace();
+        return;
+    }
+    for (size_t pos = 0; pos < size;) {
+        size_t take = MIN(PAGE, size - pos);
+        if (!qemu_plugin_read_memory_vaddr(inplace.text.start + pos, buffer, take) || buffer->len != take) {
+            discard_inplace();
+            return;
+        }
+        memcpy(initial_text + pos, buffer->data, take);
+        pos += take;
+    }
+    if (memcmp(initial_text, inplace.packed_header, inplace.header_size)) {
+        discard_inplace();
+        return;
+    }
+    text_history = (Mapping){.base = inplace.text.start, .end = inplace.text.end, .pages = new_history()};
+}
+
+static void invalidate_inplace(uint64_t start, uint64_t end) {
+    if (text_history.pages && ((start < inplace.text.end && inplace.text.start < end) ||
+                               (start < inplace.data.end && inplace.data.start < end)))
+        discard_inplace();
+}
+
 static Mapping *mapping_at(uint64_t address) {
     for (guint i = 0; i < maps->len; i++) {
         Mapping *m = &g_array_index(maps, Mapping, i);
@@ -107,6 +151,7 @@ static uint64_t page_end(uint64_t start, uint32_t len) {
 /* Forget whole records on partial replacement: a surviving fragment cannot
  * serve as proof that the complete writer stage was retired. */
 static void forget_maps(uint64_t start, uint64_t end) {
+    invalidate_inplace(start, end);
     for (guint i = maps->len; i-- > 0;) {
         Mapping *m = &g_array_index(maps, Mapping, i);
         if (start < m->end && m->base < end) {
@@ -137,10 +182,16 @@ static Store *byte_at(Mapping *m, uint64_t addr, bool create) {
     return page ? &page[offset % PAGE] : NULL;
 }
 
+static Mapping *store_mapping(uint64_t addr) {
+    if (text_history.pages && text_history.base <= addr && addr < text_history.end)
+        return &text_history;
+    return mapping_at(addr);
+}
+
 static void store(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, void *data) {
     if (cpu || g_atomic_int_get(&phase) != TRACKING) return;
     unsigned size = 1u << qemu_plugin_mem_size_shift(info);
-    Mapping *m = mapping_at(addr);
+    Mapping *m = store_mapping(addr);
     if ((!m || !m->pages) && (addr % PAGE) + size <= PAGE) return;
     qemu_plugin_mem_value value = qemu_plugin_mem_get_value(info);
     uint64_t lo = 0, hi = 0;
@@ -154,7 +205,8 @@ static void store(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, void 
     }
     bool big = qemu_plugin_mem_is_big_endian(info);
     for (unsigned i = 0; i < size; i++) {
-        if (i && ((addr + i) % PAGE == 0)) m = mapping_at(addr + i);
+        if (i && ((addr + i) % PAGE == 0 || (m && addr + i == m->end)))
+            m = store_mapping(addr + i);
         if (!m || !m->pages) continue;
         Store *s = byte_at(m, addr + i, true);
         if (!s) return;
@@ -175,7 +227,15 @@ static const char *capture_image(const Candidate *candidate) {
     uint8_t header_page[PAGE];
     bool found = false;
     uint32_t entry = candidate->pc | ((candidate->cpsr & 32) != 0);
-    for (guint i = 0; i < maps->len; i++) {
+    if (candidate->rewritten.end) {
+        if (!tf_elf_arm_payload(inplace.rebuilt_header, inplace.text.start, entry, candidate->size, &layout) ||
+            !qemu_plugin_read_memory_vaddr(inplace.text.start, buffer, MIN(PAGE, inplace.text.end - inplace.text.start)) ||
+            buffer->len != MIN(PAGE, inplace.text.end - inplace.text.start) ||
+            memcmp(buffer->data, inplace.packed_header, inplace.header_size)) return "inplace_header_changed";
+        memcpy(header_page, buffer->data, buffer->len);
+        found = true;
+    }
+    for (guint i = 0; !candidate->rewritten.end && i < maps->len; i++) {
         Mapping *m = &g_array_index(maps, Mapping, i);
         if (!qemu_plugin_read_memory_vaddr(m->base, buffer, PAGE) || buffer->len != PAGE ||
             !tf_elf_arm_payload(buffer->data, m->base, entry, candidate->size, &match))
@@ -207,8 +267,11 @@ static const char *capture_image(const Candidate *candidate) {
             entry_offset = load->file_offset + candidate->pc - load->address;
         for (size_t pos = 0; pos < load->memory_size;) {
             uint64_t addr = load->address + pos;
-            Mapping *m = mapping_at(addr);
-            size_t take = m ? MIN(m->end - addr, MIN(PAGE, load->memory_size - pos)) : 0;
+            size_t take = MIN(PAGE, load->memory_size - pos);
+            if (!candidate->rewritten.end) {
+                Mapping *m = mapping_at(addr);
+                take = m ? MIN(m->end - addr, take) : 0;
+            }
             if (!take || !qemu_plugin_read_memory_vaddr(addr, buffer, take) || buffer->len != take) {
                 error = "unreadable_load";
                 break;
@@ -226,6 +289,7 @@ static const char *capture_image(const Candidate *candidate) {
             error = "header_page_changed";
     }
     if (!error) {
+        if (candidate->rewritten.end) memcpy(bytes, inplace.rebuilt_header, inplace.header_size);
         uint32_t encoded = GUINT32_TO_LE(entry);
         memcpy(bytes + offsetof(Elf32_Ehdr, e_entry), &encoded, sizeof(encoded));
         /* Section tables outside the load image have no guest bytes. */
@@ -267,19 +331,56 @@ static const char *publish_image(void) {
     return status;
 }
 
-static void consider(uint32_t pc, unsigned size) {
-    Mapping *m = mapping_at(pc);
-    if (!m || !m->pages || (uint64_t)pc + size > m->end) return;
+/* Verify the complete executable section while still stopped before its
+ * first instruction. A write to a neighbouring byte or a same-value rewrite
+ * at entry is insufficient, even when the subsequent branch looks right. */
+static bool verify_rewrite(Candidate *c) {
+    for (guint i = 0; i < inplace.code_sections->len; i++) {
+        TfArmRange r = g_array_index(inplace.code_sections, TfArmRange, i);
+        if (r.start <= c->pc && (uint64_t)c->pc + c->size <= r.end) {
+            if (c->rewritten.end) return false;
+            c->rewritten = r;
+        }
+    }
+    if (!c->rewritten.end) return false;
+    c->producer = (Stage){.base = inplace.stub.start, .end = inplace.stub.end};
+    memcpy(c->before, initial_text + (c->pc - text_history.base), c->size);
+    for (uint64_t addr = c->rewritten.start; addr < c->rewritten.end;) {
+        size_t n = MIN(PAGE - (addr - text_history.base) % PAGE, c->rewritten.end - addr);
+        const Store *stores = byte_at(&text_history, addr, false);
+        if (!stores || !qemu_plugin_read_memory_vaddr(addr, buffer, n) || buffer->len != n) return false;
+        for (size_t i = 0; i < n; i++) {
+            const Store *s = &stores[i];
+            if (!s->seq || s->seq >= seq || s->writer < inplace.stub.start ||
+                s->writer >= inplace.stub.end || s->value != buffer->data[i]) return false;
+            c->changed += s->value != initial_text[addr + i - text_history.base];
+            if (addr + i >= c->pc && addr + i < (uint64_t)c->pc + c->size)
+                c->bytes[addr + i - c->pc] = *s;
+        }
+        addr += n;
+    }
+    for (unsigned i = 0; i < c->size; i++)
+        if (c->bytes[i].value != c->before[i]) return true;
+    return false;
+}
+
+static void consider(uint32_t pc, unsigned size, bool original_mapping) {
+    Mapping *m = original_mapping ? &text_history : mapping_at(pc);
+    if (!m || !m->pages || pc < m->base || (uint64_t)pc + size > m->end) return;
     Candidate c = {.pc = pc, .size = size, .seq = seq, .branch = prev_pc,
                    .cleanup = released, .mapping_born = m->born, .shared = m->shared};
-    /* The earlier packed text can contain the decompressor while a second
-     * stage owns the final handoff. Both lifetimes must end before the jump. */
-    const Store *first = byte_at(m, pc, false);
-    c.producer = written_by(first, &released) ? released : packed_text;
-    for (unsigned i = 0; i < size; i++) {
-        Store *s = byte_at(m, (uint64_t)pc + i, false);
-        if (!written_by(s, &c.producer)) return;
-        c.bytes[i] = *s;
+    if (original_mapping) {
+        if (!verify_rewrite(&c)) return;
+    } else {
+        /* The earlier packed text can contain the decompressor while a second
+         * stage owns the final handoff. Both lifetimes must end before the jump. */
+        const Store *first = byte_at(m, pc, false);
+        c.producer = written_by(first, &released) ? released : packed_text;
+        for (unsigned i = 0; i < size; i++) {
+            Store *s = byte_at(m, (uint64_t)pc + i, false);
+            if (!written_by(s, &c.producer)) return;
+            c.bytes[i] = *s;
+        }
     }
     if (!qemu_plugin_read_memory_vaddr(pc, buffer, size) || buffer->len != size) return;
     for (unsigned i = 0; i < size; i++)
@@ -305,15 +406,24 @@ static void exec_insn(unsigned cpu, void *data) {
     if (++seq == 1) {
         packed_text.base = qemu_plugin_start_code();
         packed_text.end = qemu_plugin_end_code();
+        init_inplace(pc, size);
     }
     if (selected.size && !selected.saw_successor) {
         selected.saw_successor = true;
         selected.successor = pc;
+        if (selected.rewritten.end && (pc < selected.rewritten.start || pc >= selected.rewritten.end))
+            ambiguous = true;
     }
     if (unmap_seq && pc != next_pc) {
         handoffs++;
-        consider(pc, size);
+        consider(pc, size, false);
         unmap_seq = 0;
+    }
+    if (text_history.pages && prev_pc >= inplace.stub.start && prev_pc < inplace.stub.end &&
+        (pc < inplace.stub.start || pc >= inplace.stub.end)) {
+        handoffs++;
+        if (pc != next_pc) consider(pc, size, true);
+        if (!selected.rewritten.end) discard_inplace();
     }
     prev_pc = pc;
     next_pc = (uint64_t)pc + size;
@@ -518,6 +628,7 @@ static void syscall_out(qemu_plugin_id_t id, unsigned cpu, int64_t n, int64_t re
     case ARM_READLINK:
         if (ret) {
             uint64_t dest = args[1], stop = dest + ret;
+            invalidate_inplace(dest, stop);
             for (uint64_t p = dest; p < stop; p = (p & ~(uint64_t)(PAGE - 1)) + PAGE) {
                 Mapping *m = mapping_at(p);
                 if (m && m->pages) g_hash_table_remove_all(m->pages);
@@ -557,12 +668,23 @@ static void finish(qemu_plugin_id_t id, void *data) {
         bool thumb = (c->cpsr & 32) != 0;
         fprintf(report, "\"0x%x\",\"runtime_pc\":\"0x%x\",\"isa\":\"%s\","
                 "\"cpsr\":\"0x%x\",\"branch_pc\":\"0x%x\",\"exec_seq\":%" PRIu64
-                ",\"successor_pc\":\"0x%x\",\"unmap_seq\":%" PRIu64 ",\"retired_range\":[\"0x%" PRIx64 "\",\"0x%" PRIx64
-                "\"],\"writer_range\":[\"0x%" PRIx64 "\",\"0x%" PRIx64 "\"],\"writer_unmap_seq\":%" PRIu64
-                ",\"backing\":\"%s\",\"entry_bytes\":[", c->pc | thumb, c->pc,
-                thumb ? "thumb" : "arm", c->cpsr, c->branch, c->seq, c->successor, c->cleanup.unmapped,
-                c->cleanup.base, c->cleanup.end, c->producer.base, c->producer.end,
-                c->producer.unmapped, c->shared ? "shared_memfd" : "private_anonymous");
+                ",\"successor_pc\":\"0x%x\",\"writer_range\":[\"0x%" PRIx64 "\",\"0x%" PRIx64 "\"]",
+                c->pc | thumb, c->pc, thumb ? "thumb" : "arm", c->cpsr, c->branch, c->seq,
+                c->successor, c->producer.base, c->producer.end);
+        if (c->rewritten.end) {
+            fprintf(report, ",\"backing\":\"initial_elf_text\",\"rewritten_range\":[\"0x%" PRIx64
+                    "\",\"0x%" PRIx64 "\"],\"verified_store_bytes\":%" PRIu64
+                    ",\"changed_bytes\":%u,\"entry_before\":\"", c->rewritten.start, c->rewritten.end,
+                    c->rewritten.end - c->rewritten.start, c->changed);
+            for (unsigned i = 0; i < c->size; i++) fprintf(report, "%02x", c->before[i]);
+            fputc('"', report);
+        } else {
+            fprintf(report, ",\"unmap_seq\":%" PRIu64 ",\"retired_range\":[\"0x%" PRIx64
+                    "\",\"0x%" PRIx64 "\"],\"writer_unmap_seq\":%" PRIu64 ",\"backing\":\"%s\"",
+                    c->cleanup.unmapped, c->cleanup.base, c->cleanup.end, c->producer.unmapped,
+                    c->shared ? "shared_memfd" : "private_anonymous");
+        }
+        fputs(",\"entry_bytes\":[", report);
         for (unsigned i = 0; i < c->size; i++) {
             Store *s = &c->bytes[i];
             fprintf(report, "%s{\"value\":%u,\"writer_pc\":\"0x%x\",\"write_seq\":%" PRIu64 "}",

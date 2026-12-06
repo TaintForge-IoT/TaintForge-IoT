@@ -404,6 +404,12 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             entry_fields = dict(architecture='arm', isa=report['isa'], entry=int(report['selected_oep'], 16),
                                 runtime_pc=int(report['runtime_pc'], 16), capture_trace_seq=report['exec_seq'],
                                 observed_capture_bytes=reconstruction['observed_bytes'])
+            inplace = report.get('backing') == 'initial_elf_text'
+            if inplace:
+                scope = dict(scope, reconstruction_scope='Static ARM32 ELF with observed load bytes and PT_LOAD '
+                             'extents and permissions inferred from the packed ELF section table.')
+                entry_fields.update(rewritten_range=report['rewritten_range'],
+                                    verified_store_bytes=report['verified_store_bytes'])
         else:
             token = uuid.uuid4().hex
             run = Phase1Run(runtime, 'unpack-' + token, 'attempt-1', 'analysis-' + token,
@@ -570,7 +576,7 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             fresh_process_per_execution=True,
             scope='Observed selected candidate image and equivalence on the supplied finite case set under the selected trusted QEMU/plugin. No formal OEP theorem is established.')
         if arm:
-            summary.update(observed_program_headers_preserved=True,
+            summary.update(observed_program_headers_preserved=not inplace,
                            original_program_headers_recovered=True if oracle is not None else None,
                            elf_flags=reconstruction['elf_flags'], bss_bytes=reconstruction['bss_bytes'],
                            output_limit_bytes=arm_image.OUTPUT_LIMIT)
