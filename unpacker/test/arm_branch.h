@@ -19,14 +19,24 @@ typedef struct {
     uint32_t load_values[THUMB_POP_MAX_WORDS];
     union {
         uint32_t store_value;
-        uint32_t store_words[THUMB_PUSH_MAX_WORDS]; /* PUSH, in ascending address order */
+        uint32_t store_words[THUMB_PUSH_MAX_WORDS]; /* PUSH or STRD, in ascending address order */
     };
     uint32_t store_base;
-    bool has_store, has_store_base;
-    uint8_t push_count;
+    uint32_t thread_pointer;
+    uint32_t byte_map_result;
+    bool has_store, has_store_base, has_thread_pointer;
+    uint8_t store_count;
     uint8_t nzcv; /* CPSR[31:28] before this instruction */
     uint8_t load_count, load_size, size; /* event count, event width, instruction width */
 } ArmBranchStep;
+
+static inline int tf_thumb_tpidruro_dest(const ArmBranchStep *s) {
+    /* MRC p15, 0, Rt, c13, c0, 3. Rt=PC updates flags instead of a GPR. */
+    unsigned rt = s->insn >> 28;
+    if (s->size != 4 || (s->insn & 0x0fffffffu) != 0x0f70ee1du || rt == 13 || rt == 15)
+        return -1;
+    return rt;
+}
 
 static inline unsigned tf_thumb_pop_list(const ArmBranchStep *s) {
     if (s->size == 2 && (s->insn & ~0x1ffu) == 0xbc00) {
@@ -57,26 +67,52 @@ static inline bool tf_thumb_ldrd_offset(const ArmBranchStep *s) {
     return s->size == 4 && (s->insn & 0xff70) == 0xe950 && (s->insn & 15) != 15;
 }
 
-typedef struct { unsigned rt, rn, displacement; } ThumbWordStore;
+typedef struct { unsigned rt, rt2, rn, displacement; } ThumbStorePair;
 
-static inline bool tf_thumb_word_store(const ArmBranchStep *s, ThumbWordStore *store) {
+static inline bool tf_thumb_strd_offset(const ArmBranchStep *s, ThumbStorePair *store) {
+    /* Immediate offset (P=1, W=0, L=0). U selects the sign. */
+    if (s->size != 4 || (s->insn & 0xff70u) != 0xe940) return false;
+    unsigned rn = s->insn & 15, rt = s->insn >> 28, rt2 = (s->insn >> 24) & 15;
+    if (rn == 15 || rt == 13 || rt == 15 || rt2 == 13 || rt2 == 15) return false;
+    unsigned offset = ((s->insn >> 16) & 255) * 4;
+    if (store) *store = (ThumbStorePair){rt, rt2, rn, (s->insn & 0x80) ? offset : 0u - offset};
+    return true;
+}
+
+typedef struct { unsigned rt, rn, displacement, width; } ThumbStore;
+
+static inline bool tf_thumb_word_store(const ArmBranchStep *s, ThumbStore *store) {
     if (s->size == 4 && (s->insn & 0xffffu) == 0xf8cd) {
         unsigned rt = s->insn >> 28;
         if (rt == 13 || rt == 15) return false;
-        if (store) *store = (ThumbWordStore){rt, 13, (s->insn >> 16) & 0xfff};
+        if (store) *store = (ThumbStore){rt, 13, (s->insn >> 16) & 0xfff, 4};
         return true;
     }
     if (s->size != 2) return false;
     switch (s->insn & ~0x7ffu) {
     case 0x6000: /* T1: imm5, Rn, Rt */
-        if (store) *store = (ThumbWordStore){s->insn & 7, (s->insn >> 3) & 7, ((s->insn >> 6) & 31) * 4};
+        if (store) *store = (ThumbStore){s->insn & 7, (s->insn >> 3) & 7, ((s->insn >> 6) & 31) * 4, 4};
         return true;
     case 0x9000: /* T2: Rt, imm8; the base is SP */
-        if (store) *store = (ThumbWordStore){(s->insn >> 8) & 7, 13, (s->insn & 255) * 4};
+        if (store) *store = (ThumbStore){(s->insn >> 8) & 7, 13, (s->insn & 255) * 4, 4};
         return true;
     default:
         return false;
     }
+}
+
+static inline bool tf_thumb_store(const ArmBranchStep *s, ThumbStore *store) {
+    if (tf_thumb_word_store(s, store)) return true;
+    if (s->size == 2 && (s->insn & ~0x7ffu) == 0x7000) {
+        if (store) *store = (ThumbStore){s->insn & 7, (s->insn >> 3) & 7, (s->insn >> 6) & 31, 1};
+        return true;
+    }
+    /* STRB immediate with a negative imm8 and no writeback (P=1,U=W=0). */
+    if (s->size != 4 || (s->insn & 0x0f00fff0u) != 0x0c00f800u) return false;
+    unsigned rn = s->insn & 15, rt = s->insn >> 28;
+    if (rn == 15 || rt == 13 || rt == 15) return false;
+    if (store) *store = (ThumbStore){rt, rn, 0u - ((s->insn >> 16) & 255), 1};
+    return true;
 }
 
 /* Byte offsets of explicit operands, IT predicates and effective addresses. */
@@ -87,6 +123,21 @@ typedef struct {
     uint32_t count, offsets[ARM_BRANCH_BYTES];
 } ArmSourceMap;
 
+/* A verified byte write with one absolute input source, retained at its address. */
+typedef struct { uint32_t address, offset; uint8_t value; } ArmCarriedByte;
+/* A byte-to-bits function at a verified decoder boundary. Unmapped bytes have UINT16_MAX. */
+typedef struct {
+    uint32_t load_pc, result_pc;
+    uint16_t values[256];
+    uint8_t reg, bits;
+} ArmByteMap;
+typedef struct {
+    uint32_t pc, address;
+    ArmSources sources;
+    uint8_t value;
+    bool store, external_data;
+} ArmByteAccess;
+
 typedef struct {
     uint32_t address, length, initial[15], final[15], count, successor;
     bool thumb, mark_window_inputs;
@@ -95,6 +146,10 @@ typedef struct {
     ArmSources prior_sources[15];
     ArmSourceMap prior_map;
     const uint8_t *read_snapshot; /* observation only, length bytes */
+    const ArmCarriedByte *carried;
+    uint32_t carried_count;
+    bool after_eof;
+    const ArmByteMap *byte_map;
     uint8_t final_nzcv;
     uint8_t bytes[ARM_BRANCH_BYTES];
     ArmBranchStep steps[ARM_OBSERVE_STEPS];
@@ -132,6 +187,9 @@ typedef struct {
     ArmCmnFlags cmn[ARM_OBSERVE_STEPS];
     uint32_t count, cmn_count;
     uint16_t external_data; /* register bits with data from before the window */
+    uint32_t carried_count, byte_access_count, byte_map_matches;
+    ArmCarriedByte carried[ARM_BRANCH_BYTES];
+    ArmByteAccess byte_accesses[ARM_OBSERVE_STEPS];
 } ArmRegisterObservation;
 
 /* An unsupported observation clears the result buffer. */
