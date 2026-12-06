@@ -3,6 +3,7 @@
 #include "arm_oep.h"
 #include "elf_image.h"
 #include "qemu_plugin_compat.h"
+#include "process_event.h"
 
 #include <elf.h>
 #include <errno.h>
@@ -33,6 +34,7 @@ typedef struct {
     uint64_t base, end, born, offset;
     GHashTable *pages; /* private anonymous mapping, or a shared memfd's store history */
     bool shared;
+    bool shared_mapping;
 } Mapping;
 
 typedef struct {
@@ -66,6 +68,11 @@ static uint64_t seq, next_pc, unmap_seq;
 static uint32_t prev_pc, args[6];
 static Stage released, packed_text;
 static pid_t owner;
+static pid_t root_pid, child_pid;
+static int fork_channel = -1;
+static uint64_t fork_seq;
+static int64_t fork_syscall;
+static char *report_path;
 static Candidate selected;
 static bool ambiguous;
 static unsigned handoffs;
@@ -358,8 +365,10 @@ static bool thread_clone(int64_t nr, uint64_t flags) {
 static void syscall_in(qemu_plugin_id_t id, unsigned cpu, int64_t n, uint64_t a, uint64_t b,
                        uint64_t c, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h) {
     (void)id; (void)g; (void)h;
+    if (fork_channel >= 0 && (n == ARM_EXIT || n == ARM_EXIT_GROUP) &&
+        !tf_process_event(fork_channel, 'X', a & 255, 0)) _exit(125);
     int state = g_atomic_int_get(&phase);
-    if (n == ARM_CLONE3) {
+    if (n == ARM_CLONE3 && fork_channel < 0) {
         /* glibc probes clone3 before falling back to clone on ENOSYS. */
         g_atomic_int_inc(&pending_clone3);
         if (!cpu && state == TRACKING) unmap_seq = 0;
@@ -371,16 +380,27 @@ static void syscall_in(qemu_plugin_id_t id, unsigned cpu, int64_t n, uint64_t a,
         g_atomic_int_compare_and_exchange(&phase, THREAD_PENDING, THREADED);
     }
     if (!cpu && state == TRACKING) unmap_seq = 0;
-    if (thread_clone(n, a)) {
+    /* The exit observer used by --follow-fork accounts for processes only. */
+    if (fork_channel < 0 && thread_clone(n, a)) {
         if (state != TRACKING) return;
         if (!cpu && selected.saw_successor && !ambiguous && (!image_path || image_bytes)) {
             g_atomic_int_compare_and_exchange(&phase, TRACKING, THREAD_PENDING);
             return;
         }
     }
+    if (fork_channel >= 0 && (n == ARM_FORK || (n == ARM_CLONE && a == 17 && b == 0))) {
+        bool shared = g_hash_table_size(fds) != 0;
+        for (guint i = 0; i < maps->len; ++i)
+            shared |= g_array_index(maps, Mapping, i).shared_mapping;
+        if (!shared && !child_pid && !selected.size) return;
+    }
     if (n == ARM_FORK || n == ARM_VFORK || n == ARM_CLONE || n == ARM_CLONE3 ||
         n == ARM_EXECVE || n == ARM_EXECVEAT) {
         g_atomic_int_set(&phase, UNSUPPORTED);
+        if (fork_channel >= 0) {
+            tf_process_event(fork_channel, '!', n, 0);
+            _exit(125);
+        }
         return;
     }
     if (cpu || state != TRACKING) return;
@@ -404,7 +424,7 @@ static void forget_shared_writes(void) {
 
 static void syscall_out(qemu_plugin_id_t id, unsigned cpu, int64_t n, int64_t result) {
     (void)id;
-    if (n == ARM_CLONE3) {
+    if (n == ARM_CLONE3 && fork_channel < 0) {
         if ((int32_t)result != -ARM_ENOSYS)
             g_atomic_int_set(&phase, UNSUPPORTED);
         g_atomic_int_add(&pending_clone3, -1);
@@ -427,6 +447,26 @@ static void syscall_out(qemu_plugin_id_t id, unsigned cpu, int64_t n, int64_t re
     gpointer fd = GUINT_TO_POINTER(args[0]);
     GHashTable *hist;
     switch (n) {
+    case ARM_FORK: case ARM_CLONE:
+        if (fork_channel < 0) break;
+        child_pid = ret ? (pid_t)ret : getpid();
+        fork_seq = seq;
+        fork_syscall = n;
+        if (!ret) {
+            owner = child_pid;
+            fclose(report);
+            char *child_report = g_strconcat(report_path, ".child", NULL);
+            report = fopen(child_report, "wxe");
+            g_free(child_report);
+            if (!report) _exit(125);
+            if (image_path) {
+                char *path = g_strconcat(image_path, ".child", NULL);
+                g_free(image_path);
+                image_path = path;
+            }
+        }
+        if (!tf_process_event(fork_channel, ret ? 'F' : 'C', ret, child_pid)) _exit(125);
+        break;
     case ARM_MEMFD_CREATE:
         g_hash_table_replace(fds, GUINT_TO_POINTER(ret), new_history());
         break;
@@ -444,6 +484,7 @@ static void syscall_out(qemu_plugin_id_t id, unsigned cpu, int64_t n, int64_t re
             packed_text = (Stage){0};
         forget_maps(m.base, m.end);
         unsigned type = args[3] & 0xf;
+        m.shared_mapping = type != PRIVATE_MAP;
         if (type == PRIVATE_MAP && (args[3] & ANONYMOUS_MAP))
             m.pages = new_history();
         if (type == SHARED_MAP && !(args[3] & ANONYMOUS_MAP)) {
@@ -542,12 +583,18 @@ static void finish(qemu_plugin_id_t id, void *data) {
         g_free(image_bytes);
         g_free(image_path);
     }
+    if (fork_channel >= 0) {
+        fprintf(report, ",\"pid\":%d,\"root_pid\":%d,\"child_pid\":%d,"
+                "\"fork_syscall\":%" PRId64 ",\"fork_seq\":%" PRIu64,
+                (int)owner, (int)root_pid, (int)child_pid, fork_syscall, fork_seq);
+    }
     fputs("}\n", report);
     if (fclose(report)) perror("ARM OEP report");
     forget_maps(0, UINT64_C(1) << 32);
     g_array_free(maps, true);
     g_hash_table_unref(fds);
     g_byte_array_unref(buffer);
+    g_free(report_path);
 }
 
 int tf_arm_oep_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, char **argv) {
@@ -558,6 +605,12 @@ int tf_arm_oep_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, c
             output = argv[i] + strlen("tf-arm-oep=");
         else if (!image && g_str_has_prefix(argv[i], "tf-arm-image="))
             image = argv[i] + strlen("tf-arm-image=");
+        else if (fork_channel < 0 && g_str_has_prefix(argv[i], "tf-arm-follow-fork=")) {
+            guint64 fd;
+            if (!g_ascii_string_to_unsigned(argv[i] + strlen("tf-arm-follow-fork="),
+                                            10, 3, G_MAXINT, &fd, NULL)) return -1;
+            fork_channel = (int)fd;
+        }
         else if (!budget_set && g_str_has_prefix(argv[i], "tf-max-capture-bytes=")) {
             guint64 value;
             if (!g_ascii_string_to_unsigned(argv[i] + strlen("tf-max-capture-bytes="),
@@ -569,7 +622,11 @@ int tf_arm_oep_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, c
     }
     if (!info || !info->target_name || info->system_emulation || strcmp(info->target_name, "arm") ||
         !output || !*output || (image && !*image)) return -1;
-    owner = getpid();
+    owner = root_pid = getpid();
+    if (fork_channel >= 0) {
+        if (!tf_process_event(fork_channel, 'S', 0, 0)) return -1;
+        report_path = g_canonicalize_filename(output, NULL);
+    }
     report = fopen(output, "wxe");
     if (!report) { perror("ARM OEP report"); return -1; }
     if (image) image_path = g_canonicalize_filename(image, NULL);

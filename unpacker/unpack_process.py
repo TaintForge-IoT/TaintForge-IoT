@@ -90,7 +90,7 @@ def validate_cases(cases):
             'INVALID_CASE', 'Require one to 64 input cases')
     normalized, ids = [], set()
     for case in cases:
-        require(type(case) is dict and set(case) <= {'id', 'argv', 'stdin_base64', 'files', 'output_files'},
+        require(type(case) is dict and set(case) <= {'id', 'argv', 'stdin_base64', 'files', 'output_files', 'expected'},
                 'INVALID_CASE', 'Unknown input-case fields')
         name = case.get('id')
         require(_name(name) and name not in ids, 'INVALID_CASE', 'Case IDs must be unique simple names')
@@ -109,7 +109,32 @@ def validate_cases(cases):
         require(total <= 8 * MAX_INPUT, 'INVALID_CASE', 'Case input exceeds 8 MiB')
         normalized.append({'id': name, 'argv': list(argv), 'stdin_base64': stdin,
                            'files': dict(files), 'output_files': list(outputs)})
+        if 'expected' in case:
+            expected = case['expected']
+            require(type(expected) is dict and bool(expected) and
+                    set(expected) <= {'returncode', 'stdout_base64', 'stderr_base64'},
+                    'INVALID_CASE', 'Invalid expected behavior')
+            if 'returncode' in expected:
+                code = expected['returncode']
+                require(type(code) is int and 0 <= code <= 255, 'INVALID_CASE', 'Invalid expected exit code')
+            for key in ('stdout_base64', 'stderr_base64'):
+                if key in expected:
+                    _decode(expected[key])
+            normalized[-1]['expected'] = dict(expected)
     return normalized
+
+
+def check_expected(case, result, artifact):
+    expected = case.get('expected', {})
+    for key, value in expected.items():
+        if key == 'returncode':
+            actual = result[key]
+        else:
+            stream = key.removesuffix('_base64')
+            value = hashlib.sha256(_decode(value)).hexdigest()
+            actual = result[stream + '_sha256']
+        require(value == actual, 'CASE_EXPECTATION_MISMATCH',
+                f"{case['id']} ({artifact}): {key} expected {value}, observed {actual}")
 
 
 def _digest(path, limit):
@@ -162,7 +187,7 @@ def _limits(timeout, file_limit):
 
 def run_process(command, case, directory, *, timeout=10, file_limit=1024**2,
                 rss_limit_mib=2048, environment=None, extended_timeout=False, wait_for_group=False,
-                pass_fds=()):
+                pass_fds=(), output_limit=None):
     case = validate_cases([case])[0]
     require(type(command) is list and command and all(type(a) is str and '\0' not in a for a in command),
             'INVALID_COMMAND', 'Require an explicit command argument list')
@@ -172,6 +197,9 @@ def run_process(command, case, directory, *, timeout=10, file_limit=1024**2,
     require(type(file_limit) is int and 1 <= file_limit <= 64 * 1024**2
             and type(rss_limit_mib) is int and 32 <= rss_limit_mib <= 4096,
             'INVALID_BUDGET', 'Invalid file or resident-memory budget')
+    output_limit = file_limit if output_limit is None else output_limit
+    require(type(output_limit) is int and 1 <= output_limit <= file_limit,
+            'INVALID_BUDGET', 'Output budget exceeds the file-size limit')
     require(environment is None or type(environment) is dict
             and set(environment) <= {'LC_ALL', 'TZ', 'LD_LIBRARY_PATH'}
             and all(type(v) is str and '\0' not in v for v in environment.values()),
@@ -250,8 +278,8 @@ def run_process(command, case, directory, *, timeout=10, file_limit=1024**2,
     for stream in ('stdout', 'stderr'):
         item = _digest(directory / stream, file_limit)
         result[stream + '_sha256'], result[stream + '_bytes'] = item['sha256'], item['bytes']
-        result['output_limit_exceeded'] |= item['bytes'] == file_limit
-    result['output_limit_exceeded'] |= any(v['bytes'] == file_limit for v in outputs.values())
+        result['output_limit_exceeded'] |= item['bytes'] >= output_limit
+    result['output_limit_exceeded'] |= any(v['bytes'] >= output_limit for v in outputs.values())
     save(directory / 'result.json', result)
     return result
 
@@ -471,10 +499,13 @@ def compare_results(results, *, same_process_tree=False):
             if (codes['parent'] != row['returncode'] or exits['parent']['pid'] != row.get('root_pid')
                     or len({p['pid'] for p in exits.values()}) != len(exits)):
                 return False
-            # The captured child can become the rebuilt root. An additional
-            # successful wrapper is allowed; its abnormal exit is observable.
+            # A wrapper can forward the child's status. The root's externally
+            # visible exit and the selected payload's status are compared separately.
             other = 'child' if role == 'parent' else 'parent'
-            family = (codes[role], codes.get(other, 0))
+            extra_code = codes.get(other, 0)
+            if role == 'child' and extra_code == codes[role]:
+                extra_code = 0
+            family = (codes[role], extra_code)
             if same_process_tree:
                 family += (codes,)
         observations.append((family, row['returncode'], row['stdout_bytes'], row['stdout_sha256'],

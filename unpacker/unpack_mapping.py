@@ -223,7 +223,7 @@ def write_trial(image, target, start, length):
 
 
 def diagnose(qemu, packed, rebuilt, case, directory, executions, *, expected_hashes, timeout,
-             rss_limit_mib, environment, follow_fork=False, replay_process=run_process):
+             rss_limit_mib, environment, follow_fork=False, replay_process=run_process, argv0='target.elf'):
     directory.mkdir()
     report = dict(schema_version=1, case_id=case['id'], status='INCONCLUSIVE')
     budgets = dict(timeout=timeout, rss_limit_mib=rss_limit_mib, environment=environment)
@@ -232,7 +232,7 @@ def diagnose(qemu, packed, rebuilt, case, directory, executions, *, expected_has
     def replay(binary, label, options, limit):
         # Identical argv[0] and exec filename, including its length on the
         # initial guest stack. Each case still has a fresh working directory.
-        command = [str(qemu), *options, '-0', 'target.elf', '../image.elf', *case['argv']]
+        command = [str(qemu), *options, '-0', argv0, '../image.elf', *case['argv']]
         result = replay_process(command, case, binary.parent / label, file_limit=limit, **budgets)
         check_single_process(result)
         return result

@@ -1,9 +1,11 @@
 """Validate the ARM32 entry trace and the static ELF captured at that instruction."""
+import os
 from pathlib import Path
 
 from taintforge_env.elf_runtime import ElfImage
 from taintforge_env.phase1_runtime import read_json
-from unpacker.unpack_process import UnpackError, compare_results, run_process, save
+from unpacker.unpack_process import (UnpackError, compare_results, run_fork_replay, run_observed_process,
+                                    run_process, save)
 
 
 OUTPUT_LIMIT = 1024**2
@@ -11,13 +13,7 @@ OUTPUT_LIMIT = 1024**2
 
 # UPX writes its unpacked image to a memfd subject to RLIMIT_FSIZE.
 def run_guest(command, case, directory, **limits):
-    result = run_process(command, case, directory, file_limit=64 * 1024**2, **limits)
-    sizes = [result["stdout_bytes"], result["stderr_bytes"]]
-    sizes.extend(item["bytes"] for item in result["output_files"].values())
-    if max(sizes) >= OUTPUT_LIMIT and not result["output_limit_exceeded"]:
-        result["output_limit_exceeded"] = True
-        save(directory / "result.json", result)
-    return result
+    return run_process(command, case, directory, file_limit=64 * 1024**2, output_limit=OUTPUT_LIMIT, **limits)
 
 
 def check_entry(report: dict, image: ElfImage) -> bytes:
@@ -91,28 +87,85 @@ def check_image(path: Path, reference: Path, detection: dict) -> dict:
             "normalized_load_bytes_match": True}
 
 
-def capture(packed, output, qemu, plugin, argv0, case, budget, **limits):
+def _select_process(report_path, image_path, result):
+    exits = result.get('process_exits', {})
+    if 'process_exit_error' in result:
+        error = result['process_exit_error']
+        raise UnpackError(error['reason'], error['detail'])
+    if 'parent' not in exits or exits['parent']['pid'] != result['root_pid']:
+        raise UnpackError('ARM_CAPTURE_FAILED', 'Missing capture process identity')
+    root = result['root_pid']
+    child = exits.get('child', {}).get('pid', 0)
+    selected = []
+    states = {}
+    paths = []
+    fork = None
+    for role, process in exits.items():
+        suffix = '.child' if role == 'child' else ''
+        path = report_path.with_name(report_path.name + suffix)
+        if path.is_symlink() or not path.is_file():
+            raise UnpackError('ARM_CAPTURE_FAILED', f'Missing report for {role}')
+        item = read_json(path, 64 * 1024)
+        if (item.get('pid'), item.get('root_pid'), item.get('child_pid')) != (process['pid'], root, child):
+            raise UnpackError('ARM_CAPTURE_FAILED', 'Detector and observed process identity differ')
+        paths.append(path)
+        boundary = item['fork_seq']
+        if child:
+            current = dict(parent_pid=root, child_pid=child, syscall_nr=item['fork_syscall'], fork_trace_seq=boundary)
+            if (boundary <= 0 or current['syscall_nr'] not in (2, 120) or
+                    (fork is not None and current != fork)):
+                raise UnpackError('ARM_CAPTURE_FAILED', 'Inconsistent process boundary')
+            fork = current
+        elif boundary or item['fork_syscall']:
+            raise UnpackError('ARM_CAPTURE_FAILED', 'Unexpected fork boundary in the root process')
+        states[role] = dict(pid=process['pid'], status=item['status'], report=str(path.relative_to(report_path.parent.parent)))
+        if item['status'] == 'selected' and item['exec_seq'] > boundary:
+            selected.append((role, item, image_path.with_name(image_path.name + suffix)))
+        elif item['status'] != 'no_candidate':
+            raise UnpackError('ARM_OEP_UNAVAILABLE', f"{role}: {item['status']}")
+    if len(selected) != 1:
+        raise UnpackError('ARM_OEP_UNAVAILABLE', f'Expected one process with an OEP, observed {len(selected)}')
+    role, report, observed = selected[0]
+    family = dict(selected_role=role, fork=fork, processes=states)
+    return report, observed, family, paths
+
+
+def capture(packed, output, qemu, plugin, argv0, case, budget, *, follow_fork=False, **limits):
     directory = output / "capture"
     directory.mkdir()
     report_path = directory / "arm-oep.json"
     rebuilt = output / "rebuilt.elf"
-    options = [str(plugin), "tf-arm-oep=" + str(report_path), "tf-arm-image=" + str(rebuilt)]
+    observed = directory / 'observed.elf' if follow_fork else rebuilt
+    options = [str(plugin), "tf-arm-oep=" + str(report_path), "tf-arm-image=" + str(observed)]
     if budget != 64 * 1024**2:
         options.append(f"tf-max-capture-bytes={budget}")
     argument = ",".join(part.replace(",", ",,") for part in options)
-    command = [str(qemu), "-plugin", argument, "-0", argv0, str(packed), *case["argv"]]
-    result = run_guest(command, case, output / "capture-process", **limits)
+    command = [str(qemu), "-0", argv0, str(packed), *case["argv"]]
+    family = None
+    evidence_paths = [report_path]
+    if follow_fork:
+        result = run_observed_process(command, case, output / 'capture-process',
+            plugin_option=argument + ',tf-arm-follow-fork=', file_limit=64 * 1024**2,
+            output_limit=OUTPUT_LIMIT, **limits)
+        save(output / 'capture-process.json', result)
+        report, observed, family, evidence_paths = _select_process(report_path, observed, result)
+        result['payload_role'] = family['selected_role']
+        save(output / 'process-capture.json', family)
+    else:
+        command[1:1] = ['-plugin', argument]
+        result = run_guest(command, case, output / "capture-process", **limits)
     save(output / "capture-process.json", result)
     if not compare_results([result]) or not report_path.is_file():
         raise UnpackError("ARM_CAPTURE_FAILED", "Capture failed; inspect capture-process/stderr and capture-process.json")
-    report = read_json(report_path, 64 * 1024)
+    if not follow_fork:
+        report = read_json(report_path, 64 * 1024)
     if report.get("status") != "selected":
         raise UnpackError("ARM_OEP_UNAVAILABLE", f"ARM detector status: {report.get('status')}")
     if report.get("image_status") != "rebuilt":
         raise UnpackError("ARM_IMAGE_UNAVAILABLE", f"ARM capture status: {report.get('image_status')}")
-    if rebuilt.is_symlink() or not rebuilt.is_file() or not 0 < rebuilt.stat().st_size <= budget:
+    if observed.is_symlink() or not observed.is_file() or not 0 < observed.stat().st_size <= budget:
         raise UnpackError("INVALID_ARM_IMAGE", "Missing or oversized rebuilt ELF")
-    image = ElfImage(rebuilt)
+    image = ElfImage(observed)
     first = check_entry(report, image)
     loads = [s for s in image.segments if s.kind == 1]
     file_bytes = sum(s.file_size for s in loads)
@@ -129,8 +182,15 @@ def capture(packed, output, qemu, plugin, argv0, case, budget, **limits):
                           bss_bytes=memory_bytes - file_bytes)
     save(output / "capture-verification.json", verification)
     save(output / "rebuild.json", reconstruction)
+    if follow_fork:
+        os.link(observed, rebuilt)
     first_dir = output / "runs" / "case-000" / "rebuilt" / "0"
-    replay = run_guest([str(qemu), "-0", argv0, str(rebuilt), *case["argv"]], case, first_dir, **limits)
+    command = [str(qemu), "-0", argv0, str(rebuilt), *case["argv"]]
+    if follow_fork:
+        replay = run_fork_replay(command, case, first_dir, plugin=plugin, payload_role='parent',
+                                 file_limit=64 * 1024**2, output_limit=OUTPUT_LIMIT, **limits)
+    else:
+        replay = run_guest(command, case, first_dir, **limits)
     if not compare_results([result, replay]):
         raise UnpackError("SELECTED_CASE_MISMATCH", "Capture and first standalone replay differ on " + case["id"])
-    return report, reconstruction, report_path, replay
+    return report, reconstruction, evidence_paths, replay, family

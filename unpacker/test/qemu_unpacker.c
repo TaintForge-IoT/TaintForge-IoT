@@ -69,18 +69,22 @@ static uint64_t g_explicitly_wiped_bytes;
  * or be automatically reaped before the parent callback. */
 static int replay_socket;
 static bool replay_forked;
+static bool replay_arm;
 
 static void replay_syscall(qemu_plugin_id_t id, unsigned cpu, int64_t num,
                            uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
                            uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8) {
     (void)id; (void)cpu; (void)a3; (void)a4;
     (void)a5; (void)a6; (void)a7; (void)a8;
-    if (num == 57 || num == 66 || (process_transition_i386(num) &&
-        (replay_forked || !private_fork_i386(num, a1, a2)))) {
+    bool transition = replay_arm ? (num == 2 || num == 11 || num == 120 || num == 190 ||
+                                    num == 387 || num == 435) : process_transition_i386(num);
+    bool private_fork = replay_arm ? (num == 2 || (num == 120 && a1 == 17 && !a2)) :
+                                     private_fork_i386(num, a1, a2);
+    if (num == 57 || num == 66 || (transition && (replay_forked || !private_fork))) {
         tf_process_event(replay_socket, '!', num, 0);
         _exit(125);
     }
-    if ((num == 1 || num == 252) && !tf_process_event(replay_socket, 'X', a1 & 255U, 0))
+    if ((num == 1 || num == (replay_arm ? 248 : 252)) && !tf_process_event(replay_socket, 'X', a1 & 255U, 0))
         _exit(125);
 }
 
@@ -97,8 +101,10 @@ static int replay_install(qemu_plugin_id_t id, const qemu_info_t *info, const ch
     char *end;
     long fd = strtol(fd_arg, &end, 10);
     if (end == fd_arg || *end || fd < 3 || fd > INT_MAX ||
-        !info || !info->target_name || strcmp(info->target_name, "i386") || info->system_emulation)
+        !info || !info->target_name || info->system_emulation ||
+        (strcmp(info->target_name, "i386") && strcmp(info->target_name, "arm")))
         return -1;
+    replay_arm = !strcmp(info->target_name, "arm");
     replay_socket = (int)fd;
     if (!tf_process_event(replay_socket, 'S', 0, 0))
         return -1;

@@ -34,10 +34,10 @@ from taintforge_env.phase1_runtime import Phase1Run, Phase1Runtime, Phase1Runtim
 
 try:
     from .mvp import ct_elf
-    from .unpack_process import UnpackError, compare_results, run_fork_replay, run_process, save, validate_cases
+    from .unpack_process import UnpackError, check_expected, compare_results, run_fork_replay, run_process, save, validate_cases
 except ImportError:
     from mvp import ct_elf
-    from unpack_process import UnpackError, compare_results, run_fork_replay, run_process, save, validate_cases
+    from unpack_process import UnpackError, check_expected, compare_results, run_fork_replay, run_process, save, validate_cases
 
 
 STATUS = 'PASS_WITH_OBSERVED_IMAGE_AND_SELECTED_CASE_EQUIVALENCE'
@@ -334,7 +334,8 @@ def _mapping_failure(qemu, artifacts, hashes, case, output, executions, **option
 
 
 def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=120,
-                  rss_limit_mib=2048, capture_bytes=64 * 1024**2, follow_fork=False, diagnose_mappings=False):
+                  rss_limit_mib=2048, capture_bytes=64 * 1024**2, follow_fork=False, diagnose_mappings=False,
+                  argv0=None):
     """Fresh capture/rebuild and selected-case differential runs; no OEP proof."""
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
@@ -349,14 +350,16 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
         with packed.open('rb') as stream:
             header = stream.read(20)
         arm = header[:6] == b'\x7fELF\x01\x01' and header[18:20] == b'\x28\x00'
-        argv0 = packed.name if arm else 'target.elf'
+        if argv0 is None:
+            argv0 = packed.name if arm else 'target.elf'
+        require(isinstance(argv0, str) and argv0 and '\0' not in argv0 and len(os.fsencode(argv0)) <= 4096,
+                'INVALID_INPUT', 'Invalid guest argv[0]')
         if arm:
             scope = ARM_SCOPE
             image = ElfImage(packed)
             require(image.target.file_type_id == 2 and not any(s.kind in (2, 3) for s in image.segments),
                     'UNSUPPORTED_PROFILE', 'Require a static little-endian ARM32 ET_EXEC')
-            require(not follow_fork and not diagnose_mappings, 'UNSUPPORTED_PROFILE',
-                    'Fork tracing and mapping diagnosis require the i386 profile')
+            require(not diagnose_mappings, 'UNSUPPORTED_PROFILE', 'Mapping diagnosis requires the i386 profile')
         else:
             ct_elf.read_elf(packed)
         qemu = regular(qemu, 512 * 1024**2, 'QEMU executable')
@@ -395,11 +398,9 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             source_hashes[name] = file_digest(target)
         rebuilt = output / 'rebuilt.elf'
         if arm:
-            report, reconstruction, event_path, first_replay = arm_image.capture(
+            report, reconstruction, evidence_paths, first_replay, family = arm_image.capture(
                 copied, output, qemu, runtime.plugin, argv0, cases[0], capture_bytes,
-                timeout=timeout, rss_limit_mib=rss_limit_mib, environment=environment)
-            family = None
-            evidence_paths = [event_path]
+                timeout=timeout, rss_limit_mib=rss_limit_mib, environment=environment, follow_fork=follow_fork)
             entry_fields = dict(architecture='arm', isa=report['isa'], entry=int(report['selected_oep'], 16),
                                 runtime_pc=int(report['runtime_pc'], 16), capture_trace_seq=report['exec_seq'],
                                 observed_capture_bytes=reconstruction['observed_bytes'])
@@ -414,7 +415,7 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             if follow_fork:
                 extras += ('tf-follow-fork=on',)
             option = run.plugin_argument(ir=False, extra=extras)
-            command = [str(qemu), '-plugin', option, '-0', 'target.elf', str(copied), *cases[0]['argv']]
+            command = [str(qemu), '-plugin', option, '-0', argv0, str(copied), *cases[0]['argv']]
             print('capture: new packed-ELF run; automatic candidate selection', flush=True)
             captured_process = run_process(command, cases[0], output / 'capture-process',
                 timeout=timeout, file_limit=64 * 1024**2, rss_limit_mib=rss_limit_mib,
@@ -498,6 +499,8 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                 if follow_fork:
                     role = family['selected_role'] if name == 'packed' else 'parent'
                     execute = partial(run_fork_replay, plugin=runtime.plugin, payload_role=role)
+                    if arm:
+                        execute = partial(execute, file_limit=64 * 1024**2, output_limit=arm_image.OUTPUT_LIMIT)
                 for repeat in range(2):
                     command = [str(qemu), '-0', argv0, str(path), *case['argv']]
                     directory = output / 'runs' / f'case-{index:03d}' / name / str(repeat)
@@ -515,7 +518,7 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                         error = _mapping_failure(qemu, artifacts, artifact_hashes, case, output,
                             row['executions'], timeout=timeout, rss_limit_mib=rss_limit_mib,
                             environment=environment, follow_fork=family is not None and family['fork'] is not None,
-                            replay_process=execute)
+                            replay_process=execute, argv0=argv0)
                         row['mapping_diagnosis'] = error.mapping_diagnosis
                         save(output / 'comparisons.json', comparisons)
                         raise error
@@ -525,6 +528,7 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                     if 'process_exit_error' in result:
                         error = result['process_exit_error']
                         raise UnpackError(error['reason'], f"{case['id']} ({name}): {error['detail']}")
+                    check_expected(case, result, name)
             stable = not follow_fork or all(compare_results(repeats, same_process_tree=True)
                                             for repeats in row['executions'].values())
             if not stable or not compare_results(results):
@@ -550,7 +554,7 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                 'IDENTITY_CHANGED', 'Selected host runtime changed during execution')
         status = ARM_STATUS if arm else (FORK_STATUS if follow_fork else STATUS)
         summary = dict(schema_version=1, status=status, errors=[], **scope,
-            packed_sha256=packed_sha256, rebuilt_sha256=artifact_hashes['rebuilt'],
+            packed_sha256=packed_sha256, rebuilt_sha256=artifact_hashes['rebuilt'], guest_argv0=argv0,
             **entry_fields, capture_case_id=cases[0]['id'],
             source_files_sha256=source_hashes, cases=len(cases), repetitions_per_artifact=2,
             guest_executions=len(cases) * len(artifacts) * 2,
@@ -571,10 +575,11 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                            elf_flags=reconstruction['elf_flags'], bss_bytes=reconstruction['bss_bytes'],
                            output_limit_bytes=arm_image.OUTPUT_LIMIT)
         if family is not None:
-            family['artifact_sha256'] = dict(packed=packed_sha256, rebuilt=artifact_hashes['rebuilt'],
-                report=reconstruction['report_sha256'], dump=reconstruction['dump_sha256'],
-                comparisons=file_digest(output / 'comparisons.json'), cases=file_digest(output / 'cases.json'))
-            save(output / 'process-capture.json', family)
+            if status == FORK_STATUS:
+                family['artifact_sha256'] = dict(packed=packed_sha256, rebuilt=artifact_hashes['rebuilt'],
+                    report=reconstruction['report_sha256'], dump=reconstruction['dump_sha256'],
+                    comparisons=file_digest(output / 'comparisons.json'), cases=file_digest(output / 'cases.json'))
+                save(output / 'process-capture.json', family)
             summary['process_capture'] = family
             summary['comparison_fields'].append('process_exits')
         save(output / 'summary.json', summary)
@@ -588,8 +593,9 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('packed', type=Path)
+    parser.add_argument('--argv0', help='Guest invocation name (ARM defaults to the filename, i386 to target.elf)')
     parser.add_argument('--follow-fork', action='store_true',
-                        help='Follow one private i386 fork or fork-equivalent clone before the first OEP candidate')
+                        help='Follow one private i386 or ARM32 fork or fork-equivalent clone before the first OEP candidate')
     parser.add_argument('--cases', required=True, type=Path)
     parser.add_argument('--qemu', required=True, type=Path)
     parser.add_argument('--plugin', type=Path)
@@ -617,7 +623,7 @@ def main(argv=None):
             plugin = build_plugin(args.qemu_include or os.environ.get('TF_QEMU_INCLUDE'), build_base / 'plugin')
         entered_unpack = True
         report = unpack_sample(args.packed, output, qemu=args.qemu, plugin=plugin,
-            diagnose_mappings=args.diagnose_mappings,
+            diagnose_mappings=args.diagnose_mappings, argv0=args.argv0,
             cases=cases, oracle=args.oracle, timeout=args.timeout,
             rss_limit_mib=args.rss_limit_mib, capture_bytes=args.capture_bytes, follow_fork=args.follow_fork)
         print(report['status'])
