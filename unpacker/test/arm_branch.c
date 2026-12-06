@@ -1,13 +1,28 @@
 #include "arm_branch.h"
 #include "qemu_plugin_compat.h"
 
+#include <capstone/capstone.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
 typedef struct { uint32_t pc, word; uint8_t size; } Instruction;
-enum { MAX_TRANSLATED = 8192, ARM_READ = 3 };
+enum { MAX_TRANSLATED = 8192, ARM_READ = 3, ARM_WRITE = 4 };
+enum { ARM_EXIT = 1, ARM_FORK = 2, ARM_EXECVE = 11, ARM_CLONE = 120, ARM_VFORK = 190,
+       ARM_EXIT_GROUP = 248, ARM_EXECVEAT = 387, ARM_CLONE3 = 435 };
+/* ARM EABI statx writes the fixed 256-byte Linux UAPI structure at arg5. */
+enum { ARM_STATX = 397, ARM_STATX_BYTES = 256, MAX_VISITS = 64 };
+enum { MAX_STREAM_VISITS = 8192, MAX_STREAM_READS = 64 };
+typedef struct {
+    uint32_t first_pc, steps, values[15], read_number;
+    uint64_t offsets[15];
+    ArmSourceMap sources;
+    uint16_t external_data;
+    uint8_t nzcv;
+} RegisterVisit;
 
 static ArmBranchTrace trace;
 static bool observe;
@@ -23,6 +38,29 @@ static FILE *report;
 static pid_t owner;
 static const char *failure;
 static bool pending, active, complete;
+static uint32_t resume_pc, requested_visits, gap_statx_calls;
+static GArray *visits;
+static bool until_eof, eof_seen;
+static uint32_t eof_address, eof_request;
+static int exit_code = -1;
+static bool between_windows;
+static int pending_gap_syscall;
+static uint32_t pending_write_length, gap_stdout_writes;
+
+typedef struct {
+    uint32_t address, offset, length, refill_steps;
+    uint16_t untouched;
+    uint64_t data[8]; /* r4..r11 at the preceding refill checkpoint */
+    ArmSourceMap sources;
+} StdinRead;
+
+static uint32_t refill_pc, pending_address, stream_length, read_count, refill_steps;
+static uint16_t untouched;
+static bool in_refill, at_read_svc, absolute_offsets;
+static uint8_t *stream_bytes;
+static StdinRead reads[MAX_STREAM_READS];
+static csh refill_decoder;
+static cs_insn *refill_insn;
 
 static void fail(const char *reason) {
     failure = reason;
@@ -64,9 +102,100 @@ static bool read_reg(unsigned i, uint32_t *out) {
     return true;
 }
 
+static bool read_overlap(uint64_t address, uint64_t length) {
+    return address < (uint64_t)trace.address + trace.length &&
+           trace.address < address + length;
+}
+
+static bool same_input(void) {
+    return qemu_plugin_read_memory_vaddr(trace.address, scratch, trace.length) &&
+           scratch->len == trace.length && !memcmp(scratch->data, tf_arm_read_bytes(&trace), trace.length);
+}
+
+static void record_visit(void) {
+    if (visits->len == MAX_STREAM_VISITS) { fail("stream_visit_limit"); return; }
+    g_array_set_size(visits, visits->len + 1);
+    RegisterVisit *v = &g_array_index(visits, RegisterVisit, visits->len - 1);
+    v->first_pc = trace.steps[0].pc;
+    v->steps = trace.count;
+    v->read_number = read_count;
+    v->nzcv = trace.final_nzcv;
+    v->external_data = observation.external_data;
+    if (absolute_offsets) v->sources = observation.source_map;
+    memcpy(v->values, trace.final, sizeof(v->values));
+    for (unsigned i = 0; i < G_N_ELEMENTS(v->values); i++)
+        v->offsets[i] = observation.registers[i].data;
+    if (!until_eof && visits->len == requested_visits) {
+        complete = true;
+        g_atomic_int_set(&stopped, 1);
+    } else {
+        between_windows = true;
+    }
+}
+
+static uint16_t tracked_register(unsigned reg) {
+    return reg >= ARM_REG_R4 && reg <= ARM_REG_R11 ? 1u << (reg - ARM_REG_R0) : 0;
+}
+
+/* During the libc refill we carry only r4..r11 that no instruction can
+ * have overwritten. For these scalar forms every changed GPR in that range
+ * is explicit. Include read operands as well, even in a skipped IT slot. */
+static void check_refill_step(const Instruction *op) {
+    if (++refill_steps > ARM_BRANCH_STEPS) { fail("refill_step_limit"); return; }
+    uint32_t raw = GUINT32_TO_LE(op->word);
+    const uint8_t *bytes = (const uint8_t *)&raw;
+    size_t size = op->size;
+    uint64_t pc = op->pc;
+    if (!cs_disasm_iter(refill_decoder, &bytes, &size, &pc, refill_insn) ||
+        size || !refill_insn->detail) { fail("refill_decode_failed"); return; }
+    at_read_svc = op->size == 2 && op->word == 0xdf00;
+    switch (refill_insn->id) {
+    case ARM_INS_SVC:
+        if (!at_read_svc) fail("unsupported_refill_svc");
+        return;
+    case ARM_INS_ADD: case ARM_INS_SUB: case ARM_INS_LSL: case ARM_INS_BIC:
+    case ARM_INS_MOV: case ARM_INS_MOVW: case ARM_INS_CMP: case ARM_INS_TST:
+    case ARM_INS_B: case ARM_INS_BL: case ARM_INS_BLX: case ARM_INS_BX:
+    case ARM_INS_CBZ: case ARM_INS_CBNZ: case ARM_INS_IT:
+    case ARM_INS_PUSH: case ARM_INS_POP: case ARM_INS_LDR: case ARM_INS_LDRB:
+    case ARM_INS_LDRD: case ARM_INS_STR: case ARM_INS_STRD: case ARM_INS_MRC:
+        break;
+    default:
+        fail("unsupported_refill_instruction"); return;
+    }
+    const cs_detail *detail = refill_insn->detail;
+    for (unsigned i = 0; i < detail->regs_write_count; i++)
+        untouched &= ~tracked_register(detail->regs_write[i]);
+    const cs_arm *a = &detail->arm;
+    for (unsigned i = 0; i < a->op_count; i++) {
+        const cs_arm_op *operand = &a->operands[i];
+        if (operand->type == ARM_OP_REG) untouched &= ~tracked_register(operand->reg);
+        if (operand->shift.type >= ARM_SFT_ASR_REG && operand->shift.type <= ARM_SFT_RRX_REG)
+            untouched &= ~tracked_register(operand->shift.value);
+        if (operand->type == ARM_OP_MEM)
+            untouched &= ~(tracked_register(operand->mem.base) | tracked_register(operand->mem.index));
+    }
+}
+
 static void execute(unsigned cpu, void *data) {
-    if (cpu || !active || g_atomic_int_get(&stopped)) return;
+    if (cpu || g_atomic_int_get(&stopped)) return;
     const Instruction *op = data;
+    if (!active || eof_seen) {
+        if (until_eof && op->pc == requested_pc)
+            fail(eof_seen ? "visit_after_stdin_eof" : "visit_before_stdin");
+        return;
+    }
+    if (between_windows) {
+        if (op->pc == requested_pc) { fail("visit_without_resume"); return; }
+        if (op->pc != resume_pc) return;
+        if (pending_gap_syscall || !same_input()) { fail("stdin_changed_between_windows"); return; }
+        between_windows = false;
+        trace.count = 0;
+        trace.retained = 0;
+        trace.prior_map.count = 0;
+    } else if (visits && visits->len && op->pc == resume_pc) {
+        fail("unexpected_window_start"); return;
+    }
     uint32_t cpsr;
     if (!read_reg(15, &cpsr)) { fail("missing_cpsr"); return; }
     bool thumb = (cpsr & (1u << 5)) != 0;
@@ -79,14 +208,34 @@ static void execute(unsigned cpu, void *data) {
         (uint64_t)trace.address < (uint64_t)op->pc + op->size) {
         fail("stdin_overlaps_code"); return;
     }
-    bool at_boundary = observe ? op->pc == requested_pc :
+    if (in_refill) {
+        if (op->pc == requested_pc || op->pc == refill_pc) { fail("refill_without_read"); return; }
+        check_refill_step(op);
+        return;
+    }
+    bool at_refill = refill_pc && op->pc == refill_pc;
+    bool at_boundary = observe ? (op->pc == requested_pc || at_refill) :
                                  (trace.count && trace.steps[trace.count - 1].pc == requested_pc);
     if (at_boundary) {
         if (observe) {
             for (unsigned i = 0; i < G_N_ELEMENTS(trace.final); i++)
                 if (!read_reg(i, &trace.final[i])) { fail("missing_boundary_register"); return; }
+            trace.final_nzcv = cpsr >> 28;
         }
         trace.successor = op->pc;
+        if (visits) {
+            ArmBranchResult result = tf_arm_observe_registers(&trace, &observation);
+            if (strcmp(result.status, "observed_registers")) { fail(result.reason); return; }
+            if (at_refill) {
+                in_refill = true;
+                untouched = 0x0ff0; /* r4..r11 */
+                refill_steps = 0;
+                check_refill_step(op);
+            } else {
+                record_visit();
+            }
+            return;
+        }
         complete = true;
         g_atomic_int_set(&stopped, 1);
         return;
@@ -95,37 +244,108 @@ static void execute(unsigned cpu, void *data) {
     if (thumb && !trace.count && (cpsr & ((3u << 25) | (63u << 10)))) {
         fail("thumb_it_before_read"); return;
     }
-    if (trace.count == ARM_BRANCH_STEPS) { fail("trace_limit"); return; }
+    if (trace.count >= tf_arm_trace_limit(observe)) { fail("trace_limit"); return; }
     if (!trace.count) {
-        for (unsigned i = 0; i < G_N_ELEMENTS(trace.initial); i++)
+        for (unsigned i = 0; i < G_N_ELEMENTS(trace.initial); i++) {
             if (!read_reg(i, &trace.initial[i])) { fail("missing_boundary_register"); return; }
+            if ((trace.retained & (1u << i)) && trace.initial[i] != trace.final[i]) {
+                fail("retained_register_changed"); return;
+            }
+        }
     }
-    trace.steps[trace.count++] = (ArmBranchStep){
-        .pc = op->pc, .insn = op->word, .size = op->size, .zero_flag = !!(cpsr & (1u << 30))};
+    ArmBranchStep *s = &trace.steps[trace.count++];
+    *s = (ArmBranchStep){
+        .pc = op->pc, .insn = op->word, .size = op->size, .nzcv = cpsr >> 28};
+    /* A predicated-off STR has no memory callback. Its base still identifies
+     * the word whose previous value the predicate preserved. */
+    if (observe && thumb) {
+        ThumbWordStore store;
+        unsigned push = tf_thumb_push_list(s);
+        if (push || tf_thumb_word_store(s, &store)) {
+            s->has_store_base = read_reg(push ? 13 : store.rn, &s->store_base);
+            if (!s->has_store_base) fail("missing_store_base");
+        }
+    }
 }
 
 static void memory(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t address, void *data) {
-    if (cpu || !active || g_atomic_int_get(&stopped)) return;
+    if (cpu || !active || eof_seen || g_atomic_int_get(&stopped)) return;
+    if (between_windows || in_refill) {
+        unsigned shift = qemu_plugin_mem_size_shift(info);
+        if (qemu_plugin_mem_is_store(info)) {
+            if (shift >= 32 || address > UINT32_MAX) { fail("invalid_gap_store"); return; }
+            uint64_t width = UINT64_C(1) << shift;
+            if (address + width > (UINT64_C(1) << 32)) { fail("invalid_gap_store"); return; }
+            if (read_overlap(address, width)) fail("write_to_stdin_between_windows");
+        }
+        return;
+    }
     const Instruction *op = data;
     if (!trace.count || trace.steps[trace.count - 1].pc != op->pc) {
         fail("memory_event_order"); return;
     }
     ArmBranchStep *s = &trace.steps[trace.count - 1];
     qemu_plugin_mem_value value = qemu_plugin_mem_get_value(info);
-    if (s->load_size || qemu_plugin_mem_is_store(info) || address > UINT32_MAX) {
+    unsigned push = observe && trace.thumb ? tf_thumb_push_list(s) : 0;
+    if (address > UINT32_MAX || (s->has_store && !push)) {
         fail("unsupported_memory_access"); return;
     }
-    if (qemu_plugin_mem_size_shift(info) == 0 && value.type == QEMU_PLUGIN_MEM_VALUE_U8) {
+    unsigned shift = qemu_plugin_mem_size_shift(info);
+    if (push) {
+        unsigned n = s->push_count;
+        if (!qemu_plugin_mem_is_store(info) || shift != 2 || qemu_plugin_mem_is_big_endian(info) ||
+            value.type != QEMU_PLUGIN_MEM_VALUE_U32 || (address & 3) ||
+            n >= G_N_ELEMENTS(s->store_words) || n >= (unsigned)__builtin_popcount(push) ||
+            (n && address != (uint64_t)s->address + 4*n)) {
+            fail("invalid_stack_push_event"); return;
+        }
+        if (!n) s->address = address;
+        s->store_words[s->push_count++] = value.data.u32;
+        s->has_store = true;
+        return;
+    }
+    if (qemu_plugin_mem_is_store(info)) {
+        if (!observe || !trace.thumb || !tf_thumb_word_store(s, NULL) || s->load_count ||
+            shift != 2 || qemu_plugin_mem_is_big_endian(info) ||
+            value.type != QEMU_PLUGIN_MEM_VALUE_U32 || address > UINT32_MAX - 3) {
+            fail("unsupported_memory_access"); return;
+        }
+        s->has_store = true;
+        s->address = address;
+        s->store_value = value.data.u32;
+        return;
+    }
+    unsigned list = observe && trace.thumb ? tf_thumb_pop_list(s) : 0;
+    bool pair = observe && tf_thumb_ldrd_offset(s);
+    if ((pair || list) && ((address & 3) || qemu_plugin_mem_is_big_endian(info))) {
+        fail("unsupported_memory_access"); return;
+    }
+    if (pair && shift == 3 && value.type == QEMU_PLUGIN_MEM_VALUE_U64) {
+        if (s->load_count || address > UINT32_MAX - 7) { fail("unsupported_memory_access"); return; }
+        s->address = address;
+        s->load_size = 8;
+        s->load_count = 1;
+        s->load_values[0] = (uint32_t)value.data.u64;
+        s->load_values[1] = (uint32_t)(value.data.u64 >> 32);
+        return;
+    }
+    unsigned limit = pair ? 2 : (list ? (unsigned)__builtin_popcount(list) : 1);
+    if (s->load_count >= limit ||
+        (s->load_count && (s->load_size != 4 || address != (uint64_t)s->address + 4u * s->load_count))) {
+        fail("unsupported_memory_access"); return;
+    }
+    if (!list && !pair && shift == 0 && value.type == QEMU_PLUGIN_MEM_VALUE_U8) {
         s->load_size = 1;
-        s->load_value = value.data.u8;
-    } else if (observe && qemu_plugin_mem_size_shift(info) == 2 &&
+        s->load_values[s->load_count] = value.data.u8;
+    } else if (observe && shift == 2 &&
                value.type == QEMU_PLUGIN_MEM_VALUE_U32 && address <= UINT32_MAX - 3) {
         s->load_size = 4;
-        s->load_value = value.data.u32;
+        s->load_values[s->load_count] = value.data.u32;
     } else {
         fail("unsupported_memory_access"); return;
     }
-    s->address = address;
+    if (!s->load_count) s->address = address;
+    s->load_count++;
 }
 
 static void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
@@ -156,27 +376,119 @@ static void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
 
 static void syscall_in(qemu_plugin_id_t id, unsigned cpu, int64_t nr, uint64_t fd, uint64_t buf,
                        uint64_t size, uint64_t d, uint64_t e, uint64_t f, uint64_t g, uint64_t h) {
-    (void)id; (void)d; (void)e; (void)f; (void)g; (void)h;
+    (void)id; (void)d; (void)f; (void)g; (void)h;
     if (cpu || g_atomic_int_get(&stopped)) return;
-    if (nr != ARM_READ || fd || active || pending || buf > UINT32_MAX || size > UINT32_MAX) {
+    if (until_eof) {
+        if (nr == ARM_EXIT || nr == ARM_EXIT_GROUP) {
+            exit_code = fd & 255; /* first argument is the guest's exit status */
+            if (!eof_seen) fail("exit_before_stdin_eof");
+            else if (exit_code) fail("nonzero_guest_exit");
+            else complete = true;
+            return;
+        }
+        if (nr == ARM_FORK || nr == ARM_VFORK || nr == ARM_CLONE || nr == ARM_CLONE3 ||
+            nr == ARM_EXECVE || nr == ARM_EXECVEAT) {
+            fail("requires_one_guest_image"); return;
+        }
+        if (eof_seen) {
+            /* The process can still flush stdout or close files. A later
+             * positive stdin read would invalidate the first EOF boundary. */
+            pending = nr == ARM_READ && fd == 0;
+            return;
+        }
+    }
+    if (between_windows) {
+        if (pending_gap_syscall) { fail("syscall_between_windows"); return; }
+        if (absolute_offsets && nr == ARM_WRITE && fd == 1 && buf <= UINT32_MAX &&
+            size <= UINT32_MAX && buf + size <= (UINT64_C(1) << 32)) {
+            pending_write_length = size;
+        } else if (nr != ARM_STATX || e > UINT32_MAX - (ARM_STATX_BYTES - 1) ||
+                   read_overlap(e, ARM_STATX_BYTES)) { fail("syscall_between_windows"); return; }
+        pending_gap_syscall = (int)nr;
+        return;
+    }
+    if (observe && !active && !pending && (nr != ARM_READ || fd)) return;
+    if (in_refill && (!at_read_svc || nr != ARM_READ || fd)) { fail("unexpected_refill_syscall"); return; }
+    if (nr != ARM_READ || fd || (active && !in_refill) || pending || buf > UINT32_MAX || size > UINT32_MAX) {
         fail("requires_one_stdin_read"); return;
     }
     pending = true;
-    trace.address = buf;
+    pending_address = buf;
+    if (!active) trace.address = buf;
     requested_bytes = size;
 }
 
 static void syscall_out(qemu_plugin_id_t id, unsigned cpu, int64_t nr, int64_t result) {
     (void)id;
     if (cpu || g_atomic_int_get(&stopped)) return;
-    if (!pending || nr != ARM_READ || result <= 0 || result > ARM_BRANCH_BYTES ||
-        (uint64_t)result > requested_bytes || (uint64_t)trace.address + result > (UINT64_C(1) << 32)) {
+    if (eof_seen) {
+        if (nr == ARM_EXIT || nr == ARM_EXIT_GROUP) fail("guest_exit_returned");
+        if (pending && nr == ARM_READ && result > 0) fail("stdin_resumed_after_eof");
+        pending = false;
+        return;
+    }
+    if (until_eof && pending && nr == ARM_READ && !result && requested_bytes) {
+        eof_seen = true;
+        eof_address = pending_address;
+        eof_request = requested_bytes;
+        pending = false;
+        if (!active) trace.address = 0;
+        return;
+    }
+    if (between_windows) {
+        if (!pending_gap_syscall || pending_gap_syscall != nr) { fail("syscall_between_windows"); return; }
+        pending_gap_syscall = 0;
+        if (nr == ARM_WRITE) {
+            if (result < 0 || (uint64_t)result > pending_write_length) { fail("stdout_write_failed"); return; }
+            gap_stdout_writes++;
+        } else gap_statx_calls++;
+        return;
+    }
+    if (observe && !active) {
+        if (!pending) return;
+        if (nr == ARM_READ && result <= 0) {
+            pending = false;
+            trace.address = 0;
+            return;
+        }
+    }
+    if (in_refill && pending && nr == ARM_READ && result <= 0) {
+        pending = false;
+        at_read_svc = false;
+        if (!result && requested_bytes) fail("refill_eof");
+        return;
+    }
+    unsigned limit = absolute_offsets ? ARM_OBSERVE_STREAM_BYTES : ARM_BRANCH_BYTES;
+    if (!pending || nr != ARM_READ || result <= 0 || result > limit - stream_length ||
+        (uint64_t)result > requested_bytes || (uint64_t)pending_address + result > (UINT64_C(1) << 32)) {
         fail("stdin_read_outside_profile"); return;
     }
-    if (!qemu_plugin_read_memory_vaddr(trace.address, scratch, result) ||
+    if (refill_pc && read_count == MAX_STREAM_READS) { fail("stream_read_limit"); return; }
+    if (!qemu_plugin_read_memory_vaddr(pending_address, scratch, result) ||
         scratch->len != (guint)result) { fail("stdin_bytes_unavailable"); return; }
+    trace.address = pending_address;
     trace.length = result;
-    memcpy(trace.bytes, scratch->data, trace.length);
+    if (absolute_offsets) trace.read_snapshot = stream_bytes + stream_length;
+    else memcpy(trace.bytes, scratch->data, trace.length);
+    if (refill_pc) {
+        trace.stream_offset = stream_length;
+        memcpy(stream_bytes + stream_length, scratch->data, trace.length);
+        StdinRead *r = &reads[read_count++];
+        *r = (StdinRead){.address = trace.address, .offset = stream_length, .length = trace.length};
+        stream_length += trace.length;
+        if (in_refill) {
+            r->refill_steps = refill_steps;
+            r->untouched = trace.retained = untouched;
+            trace.external_at_refill = observation.external_data;
+            if (absolute_offsets) r->sources = trace.prior_map = observation.source_map;
+            memcpy(trace.prior_sources, observation.registers, sizeof(trace.prior_sources));
+            for (unsigned i = 4; i <= 11; i++)
+                if (untouched & (1u << i)) r->data[i-4] = observation.registers[i].data;
+            trace.count = 0;
+            in_refill = false;
+            at_read_svc = false;
+        }
+    }
     pending = false;
     active = true;
 }
@@ -185,16 +497,26 @@ static void hex_bytes(const uint8_t *bytes, uint32_t n) {
     for (uint32_t i = 0; i < n; i++) fprintf(report, "%02x", bytes[i]);
 }
 
-static void write_offsets(uint64_t offsets) {
-    bool any = false;
-    fputc('[', report);
-    for (unsigned i = 0; i < trace.length; i++) {
-        if (!(offsets & (UINT64_C(1) << i))) continue;
-        fprintf(report, "%s%u", any ? "," : "", i);
-        any = true;
+static int compare_offset(const void *a, const void *b) {
+    uint32_t x = *(const uint32_t *)a, y = *(const uint32_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void write_mapped_offsets(uint64_t offsets, const ArmSourceMap *map) {
+    uint32_t positions[ARM_BRANCH_BYTES];
+    unsigned count = 0;
+    while (offsets) {
+        unsigned slot = __builtin_ctzll(offsets);
+        positions[count++] = map ? map->offsets[slot] : slot;
+        offsets &= offsets - 1;
     }
+    if (map && count > 1) qsort(positions, count, sizeof(positions[0]), compare_offset);
+    fputc('[', report);
+    for (unsigned i = 0; i < count; i++) fprintf(report, "%s%u", i ? "," : "", positions[i]);
     fputc(']', report);
 }
+
+static void write_offsets(uint64_t offsets) { write_mapped_offsets(offsets, NULL); }
 
 static void write_sources(ArmSources s) {
     fputs("\"data_offsets\":", report);
@@ -206,7 +528,9 @@ static void write_sources(ArmSources s) {
 }
 
 static void write_observation(void) {
-    fputs(",\"registers\":{", report);
+    static const char *const compound[] = {[8] = "hi", [10] = "ge", [12] = "gt"};
+    fprintf(report, ",\"observed_pc\":%u,\"boundary_nzcv\":%u,\"registers\":{",
+            trace.successor, (unsigned)trace.final_nzcv);
     for (unsigned i = 0; i < G_N_ELEMENTS(trace.final); i++) {
         fprintf(report, "%s\"r%u\":{\"value\":%u,", i ? "," : "", i, trace.final[i]);
         write_sources(observation.registers[i]);
@@ -217,8 +541,70 @@ static void write_observation(void) {
         const ArmItPredicate *p = &observation.predicates[i];
         fprintf(report, "%s{\"pc\":%u,\"compare_pc\":%u,\"z\":%s,",
                 i ? "," : "", p->pc, p->compare_pc, p->zero ? "true" : "false");
+        if (p->uses_carry) fprintf(report, "\"c\":%s,", p->carry ? "true" : "false");
+        if (p->base_condition < G_N_ELEMENTS(compound) && compound[p->base_condition])
+            fprintf(report, "\"%s\":%s,", compound[p->base_condition], p->base_taken ? "true" : "false");
         write_sources(p->sources);
         fputc('}', report);
+    }
+    fputs("],\"cmn_flags\":[", report);
+    for (unsigned i = 0; i < observation.cmn_count; i++) {
+        const ArmCmnFlags *f = &observation.cmn[i];
+        fprintf(report, "%s{\"pc\":%u,\"nzcv\":%u,\"operand\":{",
+                i ? "," : "", f->pc, (unsigned)f->nzcv);
+        write_sources(f->operand);
+        fputs("}}", report);
+    }
+    fputc(']', report);
+}
+
+static void write_visits(ArmBranchResult r) {
+    fprintf(report, ",\"resume_pc\":%u,\"requested_visits\":", resume_pc);
+    if (until_eof) {
+        fputs("null,\"completion\":\"stdin_eof_and_exit\",\"eof\":", report);
+        if (eof_seen) fprintf(report, "{\"address\":%u,\"requested\":%u,\"offset\":%u}",
+                              eof_address, eof_request, stream_length);
+        else fputs("null", report);
+        fputs(",\"guest_exit_code\":", report);
+        if (exit_code >= 0) fprintf(report, "%d", exit_code);
+        else fputs("null", report);
+    } else fprintf(report, "%u", requested_visits);
+    fprintf(report, ",\"completed_visits\":%u,\"gap_statx_calls\":%u", visits->len, gap_statx_calls);
+    if (refill_pc) {
+        if (absolute_offsets) fprintf(report, ",\"offset_mode\":\"absolute\",\"gap_stdout_writes\":%u", gap_stdout_writes);
+        fprintf(report, ",\"refill_pc\":%u,\"reads\":[", refill_pc);
+        for (unsigned j = 0; j < read_count; j++) {
+            const StdinRead *read = &reads[j];
+            fprintf(report, "%s{\"address\":%u,\"offset\":%u,\"length\":%u,"
+                    "\"refill_steps\":%u,\"untouched_mask\":%u,\"carried_data\":{",
+                    j ? "," : "", read->address, read->offset, read->length,
+                    read->refill_steps, (unsigned)read->untouched);
+            bool any = false;
+            for (unsigned i = 0; i < G_N_ELEMENTS(read->data); i++) {
+                if (!read->data[i]) continue;
+                fprintf(report, "%s\"r%u\":", any ? "," : "", i+4);
+                write_mapped_offsets(read->data[i], absolute_offsets ? &read->sources : NULL);
+                any = true;
+            }
+            fputs("}}", report);
+        }
+        fputc(']', report);
+    }
+    if (strcmp(r.status, "observed_windows")) return;
+    fputs(",\"visits\":[", report);
+    for (unsigned k = 0; k < visits->len; k++) {
+        const RegisterVisit *v = &g_array_index(visits, RegisterVisit, k);
+        fprintf(report, "%s{\"first_pc\":%u,\"steps\":%u,\"nzcv\":%u",
+                k ? "," : "", v->first_pc, v->steps, (unsigned)v->nzcv);
+        if (refill_pc) fprintf(report, ",\"read_number\":%u", v->read_number);
+        fputs(",\"registers\":{", report);
+        for (unsigned i = 0; i < G_N_ELEMENTS(v->values); i++) {
+            fprintf(report, "%s\"r%u\":{\"value\":%u,\"external_data\":%s,\"data_offsets\":",
+                    i ? "," : "", i, v->values[i], (v->external_data & (1u << i)) ? "true" : "false");
+            write_mapped_offsets(v->offsets[i], absolute_offsets ? &v->sources : NULL);
+            fputc('}', report);
+        }
+        fputs("}}", report);
     }
     fputc(']', report);
 }
@@ -228,24 +614,38 @@ static void finish(qemu_plugin_id_t id, void *data) {
     if (getpid() != owner) return;
     if (g_atomic_int_get(&extra_vcpu)) failure = "multiple_vcpus";
     if (g_atomic_int_get(&translation_full)) failure = "translation_limit";
-    ArmBranchResult r = {.status = "unsupported", .reason = failure ? failure : "target_not_reached"};
-    if (complete && !failure)
-        r = observe ? tf_arm_observe_registers(&trace, &observation) : tf_arm_branch_solve(&trace);
+    const char *reason = observe && !active ? "no_completed_stdin_read" : "target_not_reached";
+    if (until_eof) reason = eof_seen ? "guest_exit_not_observed" : "stdin_eof_not_observed";
+    ArmBranchResult r = {.status = "unsupported", .reason = failure ? failure : reason};
+    if (complete && !failure) {
+        if (visits) r = (ArmBranchResult){.status = "observed_windows",
+            .reason = until_eof ? "stdin_eof_and_exit_verified" : "all_visits_verified"};
+        else r = observe ? tf_arm_observe_registers(&trace, &observation) : tf_arm_branch_solve(&trace);
+    }
     fprintf(report, "{\"schema\":1,\"profile\":\"%s\",\"status\":\"%s\",\"reason\":\"%s\","
             "\"requested_pc\":%u,\"first_pc\":%u,\"last_pc\":%u,\"steps\":%u,"
             "\"stdin_address\":%u,\"stdin_hex\":\"",
-            observe ? "thumb-registers" : (trace.thumb ? "thumb-stdin" : "a32-stdin"), r.status, r.reason, requested_pc,
+            refill_pc ? "thumb-stream-registers" : visits ? "thumb-register-windows" : (observe ? "thumb-registers" :
+            (trace.thumb ? "thumb-stdin" : "a32-stdin")), r.status, r.reason, requested_pc,
             trace.count ? trace.steps[0].pc : 0,
             trace.count ? trace.steps[trace.count - 1].pc : 0,
-            trace.count, trace.address);
-    hex_bytes(trace.bytes, trace.length);
+            trace.count, refill_pc && read_count ? reads[0].address : trace.address);
+    if (refill_pc) hex_bytes(stream_bytes, stream_length);
+    else hex_bytes(trace.bytes, trace.length);
+    if (visits) {
+        fputc('"', report);
+        write_visits(r);
+        goto close_report;
+    }
     fputs("\",\"loads\":[", report);
     bool any = false;
     for (unsigned i = 0; i < trace.count; i++) {
         const ArmBranchStep *s = &trace.steps[i];
-        if (s->load_size) {
-            fprintf(report, "%s{\"pc\":%u,\"address\":%u,\"value\":%u",
-                    any ? "," : "", s->pc, s->address, s->load_value);
+        for (unsigned j = 0; j < s->load_count; j++) {
+            uint64_t value = s->load_values[j];
+            if (s->load_size == 8) value |= (uint64_t)s->load_values[1] << 32;
+            fprintf(report, "%s{\"pc\":%u,\"address\":%u,\"value\":%" PRIu64,
+                    any ? "," : "", s->pc, s->address + j * s->load_size, value);
             if (observe) fprintf(report, ",\"width\":%u", (unsigned)s->load_size);
             fputc('}', report);
             any = true;
@@ -253,6 +653,19 @@ static void finish(qemu_plugin_id_t id, void *data) {
     }
     fputc(']', report);
     if (observe) {
+        fputs(",\"stores\":[", report);
+        any = false;
+        for (unsigned i = 0; i < trace.count; i++) {
+            const ArmBranchStep *s = &trace.steps[i];
+            if (!s->has_store) continue;
+            unsigned count = s->push_count ? s->push_count : 1;
+            for (unsigned j = 0; j < count; j++) {
+                fprintf(report, "%s{\"pc\":%u,\"address\":%u,\"width\":4,\"value\":%u}",
+                        any ? "," : "", s->pc, s->address + 4*j, s->store_words[j]);
+                any = true;
+            }
+        }
+        fputc(']', report);
         if (!strcmp(r.status, "observed_registers")) write_observation();
     } else {
         fputs(",\"taint_offsets\":", report);
@@ -282,10 +695,26 @@ static void finish(qemu_plugin_id_t id, void *data) {
         hex_bytes(r.candidate, trace.length);
         fputc('"', report);
     }
+close_report:
     fputs("}\n", report);
     if (fclose(report)) perror("ARM branch report");
     g_byte_array_unref(scratch);
     g_free(translated);
+    if (visits) g_array_free(visits, true);
+    g_free(stream_bytes);
+    if (refill_insn) cs_free(refill_insn, 1);
+    if (refill_decoder) cs_close(&refill_decoder);
+}
+
+static bool option_number(const char *arg, const char *prefix, uint32_t maximum, uint32_t *out) {
+    if (!g_str_has_prefix(arg, prefix)) return false;
+    const char *number = arg + strlen(prefix);
+    char *end;
+    errno = 0;
+    guint64 n = g_ascii_strtoull(number, &end, 0);
+    if (!g_ascii_isdigit(*number) || *end || errno || !n || n > maximum) return false;
+    *out = n;
+    return true;
 }
 
 int tf_arm_branch_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, char **argv) {
@@ -293,26 +722,42 @@ int tf_arm_branch_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc
     const char *prefix = observe ? "tf-thumb-observe=" : "tf-arm-branch=";
     trace.thumb = observe;
     if (!info || info->system_emulation || g_strcmp0(info->target_name, "arm") ||
-        (argc != 2 && (observe || argc != 3)) ||
+        (argc != 2 && !(observe ? (argc >= 4 && argc <= 6) : argc == 3)) ||
         !g_str_has_prefix(argv[0], prefix) || !argv[0][strlen(prefix)] ||
         !g_str_has_prefix(argv[1], "pc=")) return -1;
     if (argc == 3) {
         if (!strcmp(argv[2], "isa=thumb")) trace.thumb = true;
         else if (strcmp(argv[2], "isa=a32")) return -1;
     }
-    const char *number = argv[1] + 3;
-    char *end;
-    errno = 0;
-    guint64 pc = g_ascii_strtoull(number, &end, 0);
-    if (!g_ascii_isdigit(*number) || *end || errno || !pc || pc > UINT32_MAX ||
-        (pc & (trace.thumb ? 1u : 3u)))
-        return -1;
-    requested_pc = pc;
+    if (!option_number(argv[1], "pc=", UINT32_MAX, &requested_pc) ||
+        (requested_pc & (trace.thumb ? 1u : 3u))) return -1;
+    if (argc >= 4) {
+        absolute_offsets = argc == 6;
+        if (absolute_offsets && strcmp(argv[5], "offsets=absolute")) return -1;
+        until_eof = absolute_offsets && !strcmp(argv[3], "visits=eof");
+        if (!option_number(argv[2], "resume=", UINT32_MAX, &resume_pc) || (resume_pc & 1u) ||
+            resume_pc == requested_pc || (!until_eof && !option_number(argv[3], "visits=",
+                absolute_offsets ? MAX_STREAM_VISITS : MAX_VISITS, &requested_visits)) ||
+            (argc == 4 && requested_visits < 2)) return -1;
+        trace.mark_window_inputs = true;
+    }
+    if (argc >= 5 && (!option_number(argv[4], "refill=", UINT32_MAX, &refill_pc) ||
+        (refill_pc & 1u) || refill_pc == requested_pc || refill_pc == resume_pc)) return -1;
     report = fopen(argv[0] + strlen(prefix), "wx");
     if (!report) { perror("ARM branch report"); return -1; }
+    if (refill_pc && (cs_open(CS_ARCH_ARM, CS_MODE_THUMB, &refill_decoder) != CS_ERR_OK ||
+        cs_option(refill_decoder, CS_OPT_DETAIL, CS_OPT_ON) != CS_ERR_OK ||
+        !(refill_insn = cs_malloc(refill_decoder)))) {
+        if (refill_decoder) cs_close(&refill_decoder);
+        fclose(report);
+        return -1;
+    }
     owner = getpid();
     scratch = g_byte_array_new();
+    if (refill_pc) stream_bytes = g_malloc(absolute_offsets ? ARM_OBSERVE_STREAM_BYTES : ARM_BRANCH_BYTES);
     translated = g_new(Instruction, MAX_TRANSLATED);
+    if (requested_visits || until_eof)
+        visits = g_array_sized_new(false, true, sizeof(RegisterVisit), requested_visits);
     TfQemuPluginCallbacks callbacks = {.vcpu_init = init_cpu, .translate = translate,
         .syscall = syscall_in, .syscall_ret = syscall_out, .finish = finish};
     tf_qemu_register_callbacks(id, &callbacks);

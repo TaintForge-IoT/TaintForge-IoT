@@ -6,23 +6,38 @@
 
 typedef struct {
     IrValueId id;
-    uint64_t offsets; /* bit i names the i-th byte of the completed read */
+    uint64_t offsets; /* source bits in the current segment */
     ArmSources live;
+    bool external_data;
 } Value;
+
+/* A skipped store can leave a predicate label on a byte whose value has
+ * never been read. The next actual read supplies that byte. */
+typedef struct {
+    ArmSources live;
+    uint64_t offsets;
+    bool known;
+    bool written_here, external_data;
+    uint8_t byte, lane;
+    IrValueId spill; /* previous register value for a data-dependent stack word */
+} StoredByte;
 
 typedef struct {
     IrModule *ir;
     IrBlockId block;
     IrOrigin origin;
-    Value regs[15], left, right;
+    Value regs[15], left, right, cmn_hi, result_zero, result_carry, shift_negative;
+    uint8_t result_nzcv;
     uint32_t compare_pc;
-    Value it_equal;
+    Value it_flag;
     uint8_t itstate;
-    bool it_zero;
+    bool it_flag_set;
+    bool source_map_full;
     const ArmBranchTrace *trace;
     ArmBranchResult result;
     ArmRegisterObservation *observation;
-    IrValueId predicate_ids[ARM_BRANCH_STEPS];
+    GHashTable *written_bytes;
+    IrValueId predicate_ids[ARM_OBSERVE_STEPS];
 } Model;
 
 static uint64_t all_sources(ArmSources s) {
@@ -36,7 +51,8 @@ static ArmSources merge_sources(ArmSources a, ArmSources b) {
 static Value emit(Model *m, IrOpcode op, unsigned width, uint64_t immediate, Value a, Value b) {
     IrInstSpec spec = {.op = op, .type = ir_type_bv(width), .immediate = immediate,
                        .args = {a.id, b.id}, .origin = m->origin};
-    return (Value){ir_emit_value(m->ir, m->block, spec), a.offsets | b.offsets, merge_sources(a.live, b.live)};
+    return (Value){ir_emit_value(m->ir, m->block, spec), a.offsets | b.offsets,
+                   merge_sources(a.live, b.live), a.external_data || b.external_data};
 }
 
 static Value constant(Model *m, uint32_t number) {
@@ -64,6 +80,15 @@ static Value operand(Model *m, const cs_arm_op *op) {
 }
 
 static Value condition(Model *m, arm_cc cc) {
+    if (m->result_zero.id) {
+        if (cc == ARM_CC_MI && m->shift_negative.id) return m->shift_negative;
+        if (cc == ARM_CC_PL && m->shift_negative.id)
+            return emit(m, IR_OP_NOT, 1, 0, m->shift_negative, (Value){0});
+        if (cc == ARM_CC_EQ) return m->result_zero;
+        if (cc == ARM_CC_NE) return emit(m, IR_OP_NOT, 1, 0, m->result_zero, (Value){0});
+        return (Value){0};
+    }
+    if (m->cmn_hi.id) return cc == ARM_CC_HI ? m->cmn_hi : (Value){0};
     Value a = m->left, b = m->right;
     if (!a.id || !b.id) return (Value){0};
     switch (cc) {
@@ -71,6 +96,21 @@ static Value condition(Model *m, arm_cc cc) {
     case ARM_CC_NE: return emit(m, IR_OP_NOT, 1, 0, emit(m, IR_OP_EQ, 1, 0, a, b), (Value){0});
     case ARM_CC_LO:
         if (m->observation) return emit(m, IR_OP_ULT, 1, 0, a, b);
+        return (Value){0};
+    case ARM_CC_HS: /* CS after a CMP */
+        if (m->observation) return emit(m, IR_OP_NOT, 1, 0, emit(m, IR_OP_ULT, 1, 0, a, b), (Value){0});
+        return (Value){0};
+    case ARM_CC_LS:
+        if (m->observation) return emit(m, IR_OP_NOT, 1, 0, emit(m, IR_OP_ULT, 1, 0, b, a), (Value){0});
+        return (Value){0};
+    case ARM_CC_GE:
+        if (m->observation) return emit(m, IR_OP_NOT, 1, 0, emit(m, IR_OP_SLT, 1, 0, a, b), (Value){0});
+        return (Value){0};
+    case ARM_CC_LT:
+        if (m->observation) return emit(m, IR_OP_SLT, 1, 0, a, b);
+        return (Value){0};
+    case ARM_CC_GT:
+        if (m->observation) return emit(m, IR_OP_SLT, 1, 0, b, a);
         return (Value){0};
     case ARM_CC_HI: return emit(m, IR_OP_ULT, 1, 0, b, a);
     case ARM_CC_LE: return emit(m, IR_OP_NOT, 1, 0, emit(m, IR_OP_SLT, 1, 0, b, a), (Value){0});
@@ -119,6 +159,72 @@ static const char *branch(Model *m, const cs_insn *insn, uint32_t next, bool las
     return ir_block_terminate(m->ir, m->block, term) ? NULL : "branch_build";
 }
 
+static uint64_t source_bit(Model *m, uint32_t absolute) {
+    if (!m->trace->read_snapshot) return UINT64_C(1) << absolute;
+    ArmSourceMap *map = &m->observation->source_map;
+    for (unsigned i = 0; i < map->count; i++)
+        if (map->offsets[i] == absolute) return UINT64_C(1) << i;
+    if (map->count == ARM_BRANCH_BYTES) {
+        m->source_map_full = true;
+        return 0;
+    }
+    unsigned slot = map->count++;
+    map->offsets[slot] = absolute;
+    return UINT64_C(1) << slot;
+}
+
+static bool import_offsets(Model *m, uint64_t prior, uint64_t *result) {
+    const ArmSourceMap *map = &m->trace->prior_map;
+    *result = 0;
+    while (prior) {
+        unsigned slot = __builtin_ctzll(prior);
+        if (slot >= map->count || map->offsets[slot] >= m->trace->stream_offset) return false;
+        *result |= source_bit(m, map->offsets[slot]);
+        prior &= prior - 1;
+    }
+    return true;
+}
+
+static Value stdin_byte(Model *m, uint32_t offset) {
+    Value byte = emit(m, IR_OP_INPUT, 8, offset + 1, (Value){0}, (Value){0});
+    byte.live.data = source_bit(m, m->trace->stream_offset + offset);
+    byte.offsets = byte.live.data;
+    return byte;
+}
+
+static Value with_stored_sources(Model *m, Value value, uint32_t address, unsigned width) {
+    if (!m->written_bytes) return value;
+    for (unsigned i = 0; i < width; i++) {
+        const StoredByte *byte = g_hash_table_lookup(m->written_bytes, GUINT_TO_POINTER(address + i));
+        if (byte) {
+            value.offsets |= byte->offsets;
+            value.live = merge_sources(value.live, byte->live);
+        }
+    }
+    return value;
+}
+
+static Value restored_word(Model *m, uint32_t address, Value value) {
+    /* A register or an untouched memory byte at the start of a window
+     * may depend on earlier input, even when its concrete value matches.
+     * A local write replaces this uncertainty on each lane it covers. */
+    if (m->trace->mark_window_inputs) {
+        for (unsigned i = 0; i < 4; i++) {
+            uint32_t at = address + i;
+            StoredByte *byte = m->written_bytes ?
+                g_hash_table_lookup(m->written_bytes, GUINT_TO_POINTER(at)) : NULL;
+            bool in_read = at >= m->trace->address && at - m->trace->address < m->trace->length;
+            value.external_data |= byte && byte->written_here ? byte->external_data : !in_read;
+        }
+    }
+    if (!m->written_bytes) return value;
+    const StoredByte *first = g_hash_table_lookup(m->written_bytes, GUINT_TO_POINTER(address));
+    /* check_readback verified that all four lanes are intact. Reuse the
+     * original register expression, including its inputs, on the read. */
+    if (first && first->spill) value.id = first->spill;
+    return with_stored_sources(m, value, address, 4);
+}
+
 /* The branch solver requires a fixed address. Observation can bind a dynamic
  * address after checking it against the trace, retaining the index's sources. */
 static const char *load_byte(Model *m, const cs_arm_op *op, const ArmBranchStep *s, int rd, bool writeback) {
@@ -142,11 +248,10 @@ static const char *load_byte(Model *m, const cs_arm_op *op, const ArmBranchStep 
         return "load_address_guard";
     uint32_t offset = s->address - m->trace->address;
     if (s->address < m->trace->address || offset >= m->trace->length ||
-        s->load_value != m->trace->bytes[offset]) return "load_outside_stdin_snapshot";
-    Value byte = emit(m, IR_OP_INPUT, 8, offset + 1, (Value){0}, (Value){0});
-    byte.live.data = UINT64_C(1) << offset;
+        s->load_values[0] != tf_arm_read_bytes(m->trace)[offset]) return "load_outside_stdin_snapshot";
+    Value byte = stdin_byte(m, offset);
     byte.live.address = all_sources(address.live);
-    byte.offsets = byte.live.data | address.offsets;
+    byte.offsets |= address.offsets;
     if (writeback) m->regs[base] = address;
     m->regs[rd] = emit(m, IR_OP_ZEXT, 32, 0, byte, (Value){0});
     return NULL;
@@ -160,7 +265,215 @@ static const char *load_literal(Model *m, const cs_arm_op *op, const ArmBranchSt
     if (address != s->address) return "literal_address_mismatch";
     if ((uint64_t)address < (uint64_t)m->trace->address + m->trace->length &&
         (uint64_t)m->trace->address < (uint64_t)address + 4) return "literal_overlaps_stdin";
-    m->regs[rd] = constant(m, s->load_value);
+    m->regs[rd] = restored_word(m, address, constant(m, s->load_values[0]));
+    return NULL;
+}
+
+/* Stores into the selected read are rejected. Reconstruct each little-endian
+ * word from the snapshot for overlapping bytes and from the event elsewhere. */
+static Value observed_word(Model *m, uint32_t address, uint32_t word) {
+    uint64_t end = (uint64_t)m->trace->address + m->trace->length;
+    if ((uint64_t)address + 4 <= m->trace->address || address >= end) return constant(m, word);
+    Value result = {0};
+    for (int i = 3; i >= 0; i--) {
+        uint32_t at = address + i;
+        uint8_t raw = word >> (8 * i);
+        Value byte;
+        if (at >= m->trace->address && at < end) {
+            uint32_t offset = at - m->trace->address;
+            if (tf_arm_read_bytes(m->trace)[offset] != raw) return (Value){0};
+            byte = stdin_byte(m, offset);
+        } else {
+            byte = emit(m, IR_OP_CONST, 8, raw, (Value){0}, (Value){0});
+        }
+        result = i == 3 ? byte : emit(m, IR_OP_CONCAT, 8 * (4 - i), 0, result, byte);
+    }
+    return result;
+}
+
+static const char *observe_word_load(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                                     bool pair, uint8_t next_nzcv) {
+    unsigned words = pair ? 2 : 1;
+    if (a->op_count != words + 1 || (pair && !tf_thumb_ldrd_offset(s))) return "unsupported_word_load";
+    const cs_arm_op *mem = &a->operands[words];
+    bool indexed = !pair && m->trace->thumb && s->size == 2 && (s->insn & 0xfe00u) == 0x5800;
+    if (mem->type != ARM_OP_MEM || mem->mem.lshift || mem->shift.type != ARM_SFT_INVALID ||
+        (indexed ? mem->mem.disp != 0 : mem->mem.index != ARM_REG_INVALID)) return "unsupported_word_load";
+    int base = index_of(mem->mem.base);
+    if (base < 0) return "unsupported_word_load";
+    int dest[2];
+    for (unsigned i = 0; i < words; i++) {
+        dest[i] = a->operands[i].type == ARM_OP_REG ? index_of(a->operands[i].reg) : -1;
+        if (dest[i] < 0 || (pair && dest[i] == 13)) return "unsupported_word_load";
+    }
+    if (pair && dest[0] == dest[1]) return "unsupported_word_load";
+    bool wide = pair && s->load_size == 8 && s->load_count == 1;
+    if (!wide && !(s->load_size == 4 && s->load_count == words)) return "incomplete_word_load";
+    if ((pair && (s->address & 3)) || (uint64_t)s->address + 4 * words > (UINT64_C(1) << 32))
+        return "word_load_range";
+    if (s->nzcv != next_nzcv) return "word_load_changed_flags";
+    int index = indexed ? index_of(mem->mem.index) : -1;
+    if (indexed && index < 0) return "unsupported_word_load";
+    Value offset = indexed ? m->regs[index] : constant(m, (uint32_t)mem->mem.disp);
+    Value address = emit(m, IR_OP_ADD, 32, 0, m->regs[base], offset);
+    if (!guard(m, emit(m, IR_OP_EQ, 1, 0, address, constant(m, s->address)))) return "load_address_guard";
+    /* Capture the original base before either destination (possibly Rn) changes. */
+    for (unsigned i = 0; i < words; i++) {
+        Value value = observed_word(m, s->address + 4 * i, s->load_values[i]);
+        if (!value.id) return "word_stdin_snapshot_mismatch";
+        value = restored_word(m, s->address + 4 * i, value);
+        value.live.address |= all_sources(address.live);
+        value.offsets |= address.offsets;
+        m->regs[dest[i]] = value;
+    }
+    return NULL;
+}
+
+static const char *observe_stack_pop(Model *m, const ArmBranchStep *s, unsigned list,
+                                     uint32_t next, uint8_t next_nzcv) {
+    unsigned count = __builtin_popcount(list), bytes = 4 * count;
+    if (s->load_size != 4 || s->load_count != count) return "incomplete_stack_pop";
+    if ((s->address & 3) || s->address > UINT32_MAX - bytes) return "stack_pop_address";
+    if ((uint64_t)s->address < (uint64_t)m->trace->address + m->trace->length &&
+        (uint64_t)m->trace->address < (uint64_t)s->address + bytes) return "stack_pop_overlaps_stdin";
+    if (list & THUMB_POP_PC) {
+        if ((next & 1) || s->load_values[count - 1] != (next | 1u)) return "stack_pop_successor_mismatch";
+        if (with_stored_sources(m, (Value){0}, s->address + bytes - 4, 4).offsets)
+            return "input_dependent_stack_return";
+    } else if (next != s->pc + s->size) {
+        return "nonsequential_instruction";
+    }
+    if (s->nzcv != next_nzcv) return "stack_pop_changed_flags";
+
+    Value sp = m->regs[13];
+    if (sp.offsets) return "input_dependent_stack_address";
+    if (!guard(m, emit(m, IR_OP_EQ, 1, 0, sp, constant(m, s->address))))
+        return "stack_pop_address_guard";
+    unsigned word = 0;
+    for (unsigned reg = 0; reg < G_N_ELEMENTS(m->regs); reg++) {
+        if (!(list & (1u << reg))) continue;
+        m->regs[reg] = restored_word(m, s->address + 4 * word, constant(m, s->load_values[word]));
+        word++;
+    }
+    m->regs[13] = emit(m, IR_OP_ADD, 32, 0, sp, constant(m, bytes));
+    return NULL;
+}
+
+static Value with_predicate(Value value, Value pred) {
+    value.offsets |= pred.offsets;
+    value.live.predicate |= pred.live.data | pred.live.predicate;
+    value.live.address |= pred.live.address;
+    return value;
+}
+
+static void remember_word(Model *m, uint32_t address, uint32_t word, Value value, Value pred,
+                          bool stack, bool executes) {
+    if (!m->written_bytes)
+        m->written_bytes = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+    for (unsigned i = 0; i < 4; i++) {
+        gpointer key = GUINT_TO_POINTER(address + i);
+        StoredByte *byte = g_hash_table_lookup(m->written_bytes, key);
+        if (!byte) {
+            byte = g_new0(StoredByte, 1);
+            g_hash_table_insert(m->written_bytes, key, byte);
+        }
+        Value selected = {.live = byte->live, .offsets = byte->offsets};
+        if (executes) {
+            byte->known = true;
+            byte->written_here = true;
+            byte->external_data = value.external_data;
+            byte->byte = word >> (8 * i);
+            byte->spill = stack && value.offsets ? value.id : 0;
+            byte->lane = i;
+            selected = value;
+        }
+        selected = with_predicate(selected, pred);
+        byte->live = selected.live;
+        byte->offsets = selected.offsets;
+    }
+}
+
+static const char *observe_push(Model *m, const ArmBranchStep *s, unsigned list, uint32_t next, uint8_t next_nzcv) {
+    unsigned count = __builtin_popcount(list), bytes = count * 4;
+    if (!s->has_store || s->push_count != count || s->load_size || s->load_count) return "incomplete_stack_push";
+    if (!s->has_store_base || (s->store_base & 3) || s->store_base < bytes ||
+        s->address != s->store_base - bytes) return "stack_push_address";
+    if ((uint64_t)s->address < (uint64_t)m->trace->address + m->trace->length &&
+        m->trace->address < s->store_base) return "stack_push_overlaps_stdin";
+    if (next != s->pc + s->size || s->nzcv != next_nzcv) return "stack_push_successor";
+    Value sp = m->regs[13];
+    if (sp.offsets) return "input_dependent_stack_address";
+    if (!guard(m, emit(m, IR_OP_EQ, 1, 0, sp, constant(m, s->store_base)))) return "stack_push_guard";
+    unsigned word = 0;
+    for (unsigned regno = 0; regno < G_N_ELEMENTS(m->regs); regno++) {
+        if (!(list & (1u << regno))) continue;
+        Value reg = m->regs[regno];
+        uint32_t concrete = s->store_words[word];
+        if (!guard(m, emit(m, IR_OP_EQ, 1, 0, reg, constant(m, concrete)))) return "stack_push_guard";
+        remember_word(m, s->address + 4*word, concrete, reg, (Value){0}, true, true);
+        word++;
+    }
+    m->regs[13] = emit(m, IR_OP_SUB, 32, 0, sp, constant(m, bytes));
+    return NULL;
+}
+
+/* Stdio updates a pointer at a fixed address. SP-relative stores can also
+ * spill a register derived from the input; save its expression for a refill. */
+static const char *observe_store(Model *m, const ArmBranchStep *s, uint8_t next_nzcv,
+                                 ThumbWordStore store, Value pred, bool executes) {
+    if (s->has_store != executes || s->load_count || s->load_size) return "missing_or_mixed_store";
+    bool stack = store.rn == 13;
+    if ((!executes || stack) && !s->has_store_base) return "missing_store_base";
+    uint32_t disp = store.displacement;
+    uint32_t address = executes ? s->address : s->store_base + disp;
+    if (s->has_store_base && address != s->store_base + disp) return "store_address_mismatch";
+    uint64_t end = (uint64_t)address + 4;
+    if (end > (UINT64_C(1) << 32) ||
+        ((uint64_t)address < (uint64_t)m->trace->address + m->trace->length && m->trace->address < end))
+        return "store_range";
+    if (s->nzcv != next_nzcv) return "store_changed_flags";
+    Value base = m->regs[store.rn], value = m->regs[store.rt];
+    if (base.offsets || (!stack && executes && (pred.id ? (value.live.data | value.live.address) : value.offsets)))
+        return "input_dependent_store";
+    Value effective = emit(m, IR_OP_ADD, 32, 0, base, constant(m, disp));
+    if (!guard(m, emit(m, IR_OP_EQ, 1, 0, effective, constant(m, address))) ||
+        (executes && !guard(m, emit(m, IR_OP_EQ, 1, 0, value, constant(m, s->store_value)))))
+        return "store_guard";
+    if (!executes && !pred.offsets) return NULL;
+    remember_word(m, address, s->store_value, value, pred, stack, executes);
+    return NULL;
+}
+
+/* A first read can also bind the value left by a skipped store. */
+static const char *check_readback(Model *m, const ArmBranchStep *s) {
+    if (!m->written_bytes || !s->load_count) return NULL;
+    unsigned size = s->load_size, bytes = size * s->load_count;
+    if ((size != 1 && size != 4 && size != 8) || (size == 8 && s->load_count != 1) ||
+        s->load_count > THUMB_POP_MAX_WORDS || (uint64_t)s->address + bytes > (UINT64_C(1) << 32))
+        return "store_readback_mismatch";
+    IrValueId spill = 0;
+    unsigned lanes = 0;
+    for (unsigned i = 0; i < bytes; i++) {
+        unsigned lane = i % 4;
+        if (lane == 0) { spill = 0; lanes = 0; }
+        StoredByte *entry = g_hash_table_lookup(m->written_bytes, GUINT_TO_POINTER(s->address + i));
+        uint32_t word = s->load_values[size == 1 ? i : i / 4];
+        unsigned byte = size == 1 ? word : (word >> (8 * (i % 4))) & 255;
+        if (entry) {
+            if (entry->known && entry->byte != byte) return "store_readback_mismatch";
+            entry->byte = byte;
+            entry->known = true;
+            if (entry->spill) {
+                if (size == 1 || entry->lane != lane || (spill && entry->spill != spill))
+                    return "partial_stack_spill";
+                spill = entry->spill;
+                lanes++;
+            }
+        }
+        /* There are only word-level source labels on the register. A partial
+         * refill cannot attribute a subset of its original input bytes. */
+        if (lane == 3 && lanes && lanes != 4) return "partial_stack_spill";
+    }
     return NULL;
 }
 
@@ -170,6 +483,14 @@ static const char *register_write(Model *m, const cs_insn *insn, int rd, Value *
     if ((insn->id == ARM_INS_MOV || insn->id == ARM_INS_MOVW) && a->op_count == 2) {
         *out = operand(m, op + 1);
         return out->id ? NULL : "move_operand";
+    }
+    if (m->observation && m->itstate && insn->id == ARM_INS_AND && insn->size == 4 &&
+        !a->update_flags && a->op_count == 3 && op[1].type == ARM_OP_REG &&
+        op[2].type == ARM_OP_IMM && op[2].imm == 1) {
+        Value source = operand(m, op + 1);
+        if (!source.id || rd >= 13 || index_of(op[1].reg) >= 13) return "and_operands";
+        *out = emit(m, IR_OP_AND, 32, 0, source, constant(m, 1));
+        return NULL;
     }
     if (insn->id == ARM_INS_MOVT && a->op_count == 2 && op[1].type == ARM_OP_IMM) {
         Value low = emit(m, IR_OP_AND, 32, 0, m->regs[rd], constant(m, 0xffff));
@@ -190,53 +511,155 @@ static const char *register_write(Model *m, const cs_insn *insn, int rd, Value *
     return "unsupported_instruction";
 }
 
-static const char *start_it(Model *m, const ArmBranchStep *s, uint32_t next, bool last) {
-    unsigned firstcond = (s->insn >> 4) & 15;
-    if (m->itstate || firstcond > 1 || s->load_size || last || next != s->pc + 2)
+static bool guard_nzcv(Model *m, Value n, Value z, Value c, Value v, uint8_t nzcv) {
+    if (nzcv > 15) return false;
+    Value nz = emit(m, IR_OP_CONCAT, 2, 0, n, z);
+    Value cv = emit(m, IR_OP_CONCAT, 2, 0, c, v);
+    Value flags = emit(m, IR_OP_CONCAT, 4, 0, nz, cv);
+    Value snapshot = emit(m, IR_OP_CONST, 4, nzcv, (Value){0}, (Value){0});
+    return guard(m, emit(m, IR_OP_EQ, 1, 0, flags, snapshot));
+}
+
+static bool guard_cmp(Model *m, Value lhs, Value rhs, uint8_t nzcv) {
+    Value diff = emit(m, IR_OP_SUB, 32, 0, lhs, rhs);
+    Value n = emit(m, IR_OP_EXTRACT, 1, 31, diff, (Value){0});
+    Value z = emit(m, IR_OP_EQ, 1, 0, lhs, rhs);
+    Value c = emit(m, IR_OP_NOT, 1, 0, emit(m, IR_OP_ULT, 1, 0, lhs, rhs), (Value){0});
+    Value overflow = emit(m, IR_OP_AND, 32, 0, emit(m, IR_OP_XOR, 32, 0, lhs, rhs),
+                          emit(m, IR_OP_XOR, 32, 0, lhs, diff));
+    Value v = emit(m, IR_OP_EXTRACT, 1, 31, overflow, (Value){0});
+    return guard_nzcv(m, n, z, c, v, nzcv);
+}
+
+/* Adjacent IT condition codes are complements. The mask switches slots
+ * between them while the flag producer remains the same. */
+static bool it_base_taken(unsigned base, uint8_t nzcv) {
+    switch (base) {
+    case 0: return (nzcv & 4) != 0;                    /* EQ */
+    case 2: return (nzcv & 2) != 0;                    /* HS */
+    case 8: return (nzcv & 6) == 2;                    /* HI: C && !Z */
+    case 10: return !!(nzcv & 8) == !!(nzcv & 1);       /* GE: N == V */
+    case 12: return !(nzcv & 4) && !!(nzcv & 8) == !!(nzcv & 1); /* GT */
+    default: return false;
+    }
+}
+
+static const char *start_it(Model *m, const ArmBranchStep *s, uint32_t next, uint8_t next_nzcv, bool last) {
+    unsigned base = (s->insn >> 4) & 14;
+    if (m->itstate || s->load_size || last || next != s->pc + 2 || (base && !m->observation))
         return "unsupported_it_header";
-    m->it_equal = condition(m, ARM_CC_EQ);
-    if (!m->it_equal.id) return "unknown_it_flags";
+    arm_cc cc;
+    switch (base) {
+    case 0: cc = ARM_CC_EQ; break;
+    case 2: cc = ARM_CC_HS; break;
+    case 8: cc = ARM_CC_HI; break;
+    case 10: cc = ARM_CC_GE; break;
+    case 12: cc = ARM_CC_GT; break;
+    default: return "unsupported_it_header";
+    }
+    if (base >= 8 && s->nzcv != next_nzcv) return "it_header_changed_flags";
+    m->it_flag = condition(m, cc);
+    if (!m->it_flag.id) return "unknown_it_flags";
+    if (base && (!m->left.id || !m->right.id || !guard_cmp(m, m->left, m->right, s->nzcv)))
+        return "it_compare_flags";
     m->itstate = s->insn & 255;
-    m->it_zero = s->zero_flag;
+    m->it_flag_set = it_base_taken(base, s->nzcv);
     if (m->observation) {
         unsigned i = m->observation->count++;
         m->observation->predicates[i] = (ArmItPredicate){
-            .pc = s->pc, .compare_pc = m->compare_pc, .zero = s->zero_flag, .sources = m->it_equal.live};
-        m->predicate_ids[i] = m->it_equal.id;
+            .pc = s->pc, .compare_pc = m->compare_pc, .zero = (s->nzcv & 4) != 0,
+            .uses_carry = base == 2, .carry = (s->nzcv & 2) != 0, .sources = m->it_flag.live,
+            .base_condition = base, .base_taken = m->it_flag_set};
+        m->predicate_ids[i] = m->it_flag.id;
     }
     m->result.it_blocks++;
     return NULL;
 }
 
+static Value it_select(Model *m, Value pred, bool executed, Value written, Value old) {
+    if (written.id == old.id) return old;
+    Value live = executed ? written : old;
+    IrInstSpec select = {.op = IR_OP_ITE, .type = ir_type_bv(32),
+                         .args = {pred.id, written.id, old.id}, .origin = m->origin};
+    live = with_predicate(live, pred);
+    live.id = ir_emit_value(m->ir, m->block, select);
+    if (pred.offsets) live.offsets = pred.offsets | written.offsets | old.offsets;
+    return live;
+}
+
+static const char *it_memory(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                             Value pred, bool executed, uint8_t next_nzcv) {
+    unsigned form = s->insn & ~0x7ffu;
+    ThumbWordStore store;
+    bool is_store = tf_thumb_word_store(s, &store);
+    if (s->size != 2 || a->op_count != 2 || (!is_store && form != 0x6800 && form != 0x7800))
+        return "unsupported_it_slot";
+    if (s->nzcv != next_nzcv) return "it_memory_changed_flags";
+    if (is_store) return observe_store(m, s, next_nzcv, store, pred, executed);
+    unsigned width = form == 0x6800 ? 4 : 1;
+    if (s->has_store || s->load_count != (unsigned)executed ||
+        s->load_size != (executed ? width : 0)) return "it_memory_event_mismatch";
+    unsigned rd = s->insn & 7;
+    Value old = m->regs[rd];
+    if (!executed) {
+        /* No address is evaluated and no memory value is available. */
+        m->regs[rd] = with_predicate(old, pred);
+        return NULL;
+    }
+    const char *err = form == 0x6800 ? observe_word_load(m, a, s, false, next_nzcv) :
+                                      load_byte(m, &a->operands[1], s, rd, false);
+    if (!err) m->regs[rd] = it_select(m, pred, true, m->regs[rd], old);
+    return err;
+}
+
 static const char *it_slot(Model *m, const cs_insn *insn, const ArmBranchStep *s,
-                           uint32_t next, bool last) {
+                           uint32_t next, uint8_t next_nzcv, bool last) {
     const cs_arm *a = &insn->detail->arm;
-    if (last || next != s->pc + s->size || s->zero_flag != m->it_zero || s->load_size ||
+    bool flag_set = it_base_taken((m->itstate >> 4) & 14, s->nzcv);
+    if (last || next != s->pc + s->size || flag_set != m->it_flag_set ||
         a->writeback || a->cc != ARM_CC_AL || !a->op_count || a->operands[0].type != ARM_OP_REG)
         return "unsupported_it_slot";
-    /* In these narrow data-processing encodings the implicit flag update is
-     * disabled inside IT. An explicit wide S-bit is a different operation. */
-    if (a->update_flags && s->size != 2) return "unsupported_it_flags";
     int rd = index_of(a->operands[0].reg);
     if (rd < 0 || rd >= 13) return "unsupported_it_destination";
-    Value old = m->regs[rd], written = {0};
-    const char *err = register_write(m, insn, rd, &written);
-    if (err) return "unsupported_it_slot";
-    /* The low condition bit distinguishes EQ from NE in the current slot. */
-    bool eq = !(m->itstate & 16);
-    bool executed = eq == s->zero_flag;
-    Value pred = m->it_equal;
-    if (!eq) pred = emit(m, IR_OP_NOT, 1, 0, pred, (Value){0});
-    if (written.id != old.id) {
-        Value live = executed ? written : old;
-        IrInstSpec select = {.op = IR_OP_ITE, .type = ir_type_bv(32),
-                             .args = {pred.id, written.id, old.id}, .origin = m->origin};
-        ArmSources sources = live.live;
-        sources.predicate |= pred.live.data | pred.live.predicate;
-        sources.address |= pred.live.address;
-        m->regs[rd] = (Value){.id = ir_emit_value(m->ir, m->block, select),
-            .offsets = pred.offsets ? (pred.offsets | written.offsets | old.offsets) : live.offsets,
-            .live = sources};
+    /* Even conditions test the flag, odd conditions test its complement. */
+    bool positive = !(m->itstate & 16);
+    bool executed = positive == m->it_flag_set;
+    Value pred = m->it_flag;
+    if (!positive) pred = emit(m, IR_OP_NOT, 1, 0, pred, (Value){0});
+    if (m->observation && (insn->id == ARM_INS_LDR || insn->id == ARM_INS_LDRB || insn->id == ARM_INS_STR)) {
+        const char *err = it_memory(m, a, s, pred, executed, next_nzcv);
+        if (err) return err;
+    } else if (m->observation && insn->id == ARM_INS_STRB && s->size == 2 &&
+               (s->insn & 0xf800u) == 0x7000) {
+        /* The slow stdio path skips this STRB. An executed byte store needs a memory model. */
+        if (executed || s->has_store || s->load_count || s->load_size) return "unsupported_it_byte_store";
+        if (s->nzcv != next_nzcv) return "it_slot_changed_flags";
+    } else if (s->load_count || s->load_size || s->has_store) {
+        return "unsupported_it_slot";
+    } else if (m->observation && insn->id == ARM_INS_CMP) {
+        /* CMP (immediate) T1 carries an unmodified imm8. T2 uses
+         * ThumbExpandImm, which forbids replicated all-zero imm8 forms. */
+        bool narrow = s->size == 2 && (s->insn & 0xf800) == 0x2800;
+        if ((m->itstate & 7) || !a->update_flags || (!narrow && s->size != 4) ||
+            a->op_count != 2 || a->operands[1].type != ARM_OP_IMM ||
+            (!narrow && !a->operands[1].imm && ((s->insn >> 28) & 3))) return "unsupported_it_flags";
+        Value rhs = operand(m, a->operands + 1);
+        if (!rhs.id || !m->left.id || !m->right.id || !guard_cmp(m, m->left, m->right, s->nzcv))
+            return "it_compare_flags";
+        m->left = it_select(m, pred, executed, m->regs[rd], m->left);
+        m->right = it_select(m, pred, executed, rhs, m->right);
+        if (!guard_cmp(m, m->left, m->right, next_nzcv)) return "it_compare_flags";
+        if (executed) m->compare_pc = s->pc;
+    } else {
+        /* A narrow data-processing write suppresses its implicit flag update
+         * inside IT. Explicit wide flag writes need their own semantics. */
+        if (a->update_flags && s->size != 2) return "unsupported_it_flags";
+        unsigned base = (m->itstate >> 4) & 14;
+        if (m->observation && (insn->id == ARM_INS_AND || base >= 8) &&
+            s->nzcv != next_nzcv) return "it_slot_changed_flags";
+        Value written = {0};
+        if (register_write(m, insn, rd, &written)) return "unsupported_it_slot";
+        m->regs[rd] = it_select(m, pred, executed, written, m->regs[rd]);
     }
     m->result.it_slots++;
     m->result.it_executed += executed;
@@ -245,34 +668,187 @@ static const char *it_slot(Model *m, const cs_insn *insn, const ArmBranchStep *s
     return NULL;
 }
 
+/* ADDS (T1, imm3) writes the sum. CMN (immediate) writes only flags. */
+static const char *observe_add_flags(Model *m, const cs_arm *a, const ArmBranchStep *s, uint8_t next_nzcv,
+                                     bool cmn) {
+    Value lhs, rhs;
+    if (cmn) {
+        if (s->size != 4 || !a->update_flags || a->op_count != 2 || a->operands[0].type != ARM_OP_REG ||
+            a->operands[1].type != ARM_OP_IMM) return "unsupported_cmn_form";
+        lhs = operand(m, &a->operands[0]);
+        uint32_t imm = (uint32_t)a->operands[1].imm;
+        /* Replicating an all-zero imm8 is unpredictable in ThumbExpandImm. */
+        if (!lhs.id || a->operands[1].shift.type != ARM_SFT_INVALID || a->operands[1].subtracted ||
+            (!imm && ((s->insn >> 28) & 3))) return "unsupported_cmn_form";
+        rhs = constant(m, imm);
+    } else {
+        lhs = m->regs[(s->insn >> 3) & 7];
+        unsigned operand = (s->insn >> 6) & 7;
+        rhs = (s->insn & 0x400) ? constant(m, operand) : m->regs[operand];
+    }
+    if (next_nzcv > 15) return "invalid_nzcv";
+    Value sum = emit(m, IR_OP_ADD, 32, 0, lhs, rhs);
+    Value n = emit(m, IR_OP_EXTRACT, 1, 31, sum, (Value){0});
+    Value z = emit(m, IR_OP_EQ, 1, 0, sum, constant(m, 0));
+    Value c = emit(m, IR_OP_ULT, 1, 0, sum, lhs);
+    Value lhs_change = emit(m, IR_OP_XOR, 32, 0, lhs, sum);
+    Value rhs_change = emit(m, IR_OP_XOR, 32, 0, rhs, sum);
+    Value v = emit(m, IR_OP_EXTRACT, 1, 31, emit(m, IR_OP_AND, 32, 0, lhs_change, rhs_change), (Value){0});
+    if (!guard_nzcv(m, n, z, c, v, next_nzcv)) return cmn ? "cmn_flag_guard" : "adds_flag_guard";
+    m->left = m->right = (Value){0};
+    m->compare_pc = s->pc;
+    m->shift_negative = (Value){0};
+    if (cmn) {
+        m->result_zero = (Value){0};
+        m->cmn_hi = emit(m, IR_OP_AND, 1, 0, c, emit(m, IR_OP_NOT, 1, 0, z, (Value){0}));
+        ArmRegisterObservation *out = m->observation;
+        out->cmn[out->cmn_count++] = (ArmCmnFlags){.pc = s->pc, .nzcv = next_nzcv, .operand = lhs.live};
+    } else {
+        m->cmn_hi = (Value){0};
+        m->result_zero = z;
+        m->result_carry = c;
+        m->result_nzcv = next_nzcv;
+        m->regs[s->insn & 7] = sum;
+    }
+    return NULL;
+}
+
+static const char *observe_lsl_flags(Model *m, const ArmBranchStep *s, uint8_t next_nzcv) {
+    /* T1 LSL immediate, shift 1..31. V is preserved. */
+    unsigned shift = (s->insn >> 6) & 31;
+    Value source = m->regs[(s->insn >> 3) & 7];
+    Value result = emit(m, IR_OP_SHL, 32, 0, source, constant(m, shift));
+    Value n = emit(m, IR_OP_EXTRACT, 1, 31, result, (Value){0});
+    Value z = emit(m, IR_OP_EQ, 1, 0, result, constant(m, 0));
+    Value c = emit(m, IR_OP_EXTRACT, 1, 32-shift, source, (Value){0});
+    Value v = emit(m, IR_OP_CONST, 1, s->nzcv & 1, (Value){0}, (Value){0});
+    if (next_nzcv > 15 || !guard_nzcv(m, n, z, c, v, next_nzcv)) return "shift_flag_guard";
+    m->left = m->right = m->cmn_hi = (Value){0};
+    m->compare_pc = s->pc;
+    m->result_zero = z;
+    m->result_carry = c;
+    m->shift_negative = n;
+    m->result_nzcv = next_nzcv;
+    m->regs[s->insn & 7] = result;
+    return NULL;
+}
+
 static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
-                        uint32_t next, bool last) {
+                        uint32_t next, uint8_t next_nzcv, bool last) {
     const cs_arm *a = &insn->detail->arm;
     const cs_arm_op *op = a->operands;
-    bool literal = m->observation && insn->id == ARM_INS_LDR;
-    if (s->load_size && insn->id != ARM_INS_LDRB && !literal) return "unexpected_load";
-    if (insn->id == ARM_INS_B || insn->id == ARM_INS_CBZ || insn->id == ARM_INS_CBNZ)
+    bool scalar = m->observation && insn->id == ARM_INS_LDR;
+    bool pair = m->observation && insn->id == ARM_INS_LDRD;
+    unsigned list = m->observation && m->trace->thumb ? tf_thumb_pop_list(s) : 0;
+    unsigned push = m->observation && m->trace->thumb ? tf_thumb_push_list(s) : 0;
+    if (push) return observe_push(m, s, push, next, next_nzcv);
+    if (list) return observe_stack_pop(m, s, list, next, next_nzcv);
+    if (!pair && (s->load_count != (s->load_size != 0) ||
+        (s->load_size && insn->id != ARM_INS_LDRB && !scalar)))
+        return "unexpected_load";
+    if (insn->id == ARM_INS_B || insn->id == ARM_INS_CBZ || insn->id == ARM_INS_CBNZ) {
+        if (m->observation && insn->id == ARM_INS_B &&
+            (a->cc == ARM_CC_LS || a->cc == ARM_CC_LT || a->cc == ARM_CC_GE || a->cc == ARM_CC_GT) &&
+            m->left.id && m->right.id &&
+            (s->nzcv != next_nzcv || !guard_cmp(m, m->left, m->right, s->nzcv))) return "compare_branch_flags";
+        if (m->cmn_hi.id) {
+            const ArmRegisterObservation *out = m->observation;
+            if (s->nzcv != out->cmn[out->cmn_count - 1].nzcv || next_nzcv != s->nzcv)
+                return "cmn_branch_flags_mismatch";
+        }
         return branch(m, insn, next, last);
+    }
     if (last) return "selected_pc_is_not_conditional_branch";
     if ((a->writeback && !(m->observation && insn->id == ARM_INS_LDRB)) || a->cc != ARM_CC_AL)
         return "unsupported_side_effect";
-    if (a->update_flags && insn->id != ARM_INS_CMP) {
+    bool cmn = m->observation && insn->id == ARM_INS_CMN;
+    bool adds = m->observation && s->size == 2 && (s->insn & ~0x5ffu) == 0x1800;
+    /* Check S=0 in the encoding. Capstone 5 also reports a flags update
+     * for this non-flag-setting Thumb ADC when the last operand is shifted. */
+    bool adc = m->observation && s->size == 4 && insn->id == ARM_INS_ADC &&
+               (s->insn & 0x8000fff0u) == 0xeb40;
+    bool lsls = m->observation && insn->id == ARM_INS_LSL && a->update_flags && s->size == 2 &&
+                s->insn < 0x800 && (s->insn & 0x7c0);
+    if (a->update_flags && insn->id != ARM_INS_CMP && !cmn && !adds && !lsls && !adc) {
         if (!m->observation || (insn->id != ARM_INS_MOV && insn->id != ARM_INS_ADD &&
                                 insn->id != ARM_INS_SUB)) return "unsupported_side_effect";
         /* A fresh CMP is required before consuming flags after these writes. */
-        m->left = m->right = (Value){0};
+        m->left = m->right = m->cmn_hi = m->result_zero = m->shift_negative = (Value){0};
         m->compare_pc = 0;
     }
-    if (insn->id == ARM_INS_BX && a->op_count == 1) {
+    bool blx_reg = m->observation && m->trace->thumb && insn->id == ARM_INS_BLX &&
+                   s->size == 2 && (s->insn & 0xff87u) == 0x4780;
+    if ((insn->id == ARM_INS_BX || blx_reg) && a->op_count == 1) {
+        if (blx_reg && (op->type != ARM_OP_REG || op->reg == ARM_REG_SP || op->reg == ARM_REG_PC))
+            return "unsupported_indirect_call";
         Value address = operand(m, op);
         if (!address.id || address.offsets) return "indirect_target_unknown";
         /* The runtime checks the successor's CPSR.T before admitting it.
          * BX consumes bit zero for the ISA; callbacks report the aligned PC. */
         uint32_t tagged_next = next | (uint32_t)m->trace->thumb;
-        return guard(m, emit(m, IR_OP_EQ, 1, 0, address, constant(m, tagged_next))) ? NULL : "return_guard";
+        if (!guard(m, emit(m, IR_OP_EQ, 1, 0, address, constant(m, tagged_next)))) return "return_guard";
+        if (blx_reg) {
+            if (((s->pc | next) & 1u) || s->nzcv != next_nzcv) return "indirect_call_successor";
+            m->regs[14] = constant(m, (s->pc + s->size) | 1u);
+        }
+        return NULL;
+    }
+    if (m->observation && insn->id == ARM_INS_BL) {
+        if (s->size != 4 || (s->pc & 1) || a->op_count != 1 || op->type != ARM_OP_IMM)
+            return "unsupported_direct_call";
+        if ((uint32_t)op->imm != next) return "direct_call_target_mismatch";
+        if (s->nzcv != next_nzcv) return "direct_call_changed_flags";
+        /* Capstone resolves the displacement at this PC. LR names the next
+         * halfword with bit zero set for a return to Thumb. */
+        m->regs[14] = constant(m, (s->pc + 4u) | 1u);
+        return NULL;
     }
     if (next != s->pc + s->size) return "nonsequential_instruction";
+    /* MVN.W (unshifted) and LSR.W (immediate) both leave NZCV intact.
+     * The LSR alias may be printed as MOV.W with a shifted source. */
+    if (m->observation && s->size == 4) {
+        unsigned first = s->insn & 0xffff, second = s->insn >> 16;
+        bool invert_reg = first == 0xea6f && !(second & 0xf0f0);
+        bool lsr = first == 0xea4f && (second & 0x8030) == 0x0010;
+        if (invert_reg || lsr) {
+            unsigned rd = (second >> 8) & 15, rm = second & 15;
+            if (rd >= 13 || rm >= 13) return "unsupported_shift_register";
+            if (s->nzcv != next_nzcv) return "register_changed_flags";
+            unsigned shift = ((second >> 10) & 28) | ((second >> 6) & 3);
+            Value src = m->regs[rm];
+            if (invert_reg) m->regs[rd] = emit(m, IR_OP_NOT, 32, 0, src, (Value){0});
+            else if (shift) m->regs[rd] = emit(m, IR_OP_LSHR, 32, 0, src, constant(m, shift));
+            else m->regs[rd] = constant(m, 0); /* imm5 = 0 encodes LSR #32. */
+            return NULL;
+        }
+    }
+    if (adc) {
+        if (a->op_count != 3 || op[2].shift.type != ARM_SFT_ASR || !op[2].shift.value ||
+            op[2].shift.value > 32 || op[2].subtracted) return "unsupported_adc_operands";
+        unsigned rd = (s->insn >> 24) & 15, rn = s->insn & 15, rm = (s->insn >> 16) & 15;
+        if (rd >= 13 || rn >= 13 || rm >= 13) return "unsupported_adc_operands";
+        if (!m->result_zero.id || !m->result_carry.id) return "unknown_adc_carry";
+        if (s->nzcv != next_nzcv) return "adc_changed_flags";
+        Value shifted = emit(m, IR_OP_ASHR, 32, 0, m->regs[rm], constant(m, op[2].shift.value));
+        Value sum = emit(m, IR_OP_ADD, 32, 0, m->regs[rn], shifted);
+        Value carry = emit(m, IR_OP_ZEXT, 32, 0, m->result_carry, (Value){0});
+        m->regs[rd] = emit(m, IR_OP_ADD, 32, 0, sum, carry);
+        return NULL;
+    }
+    if (m->observation && m->trace->thumb && s->size == 2 && (s->insn & ~0x3fu) == 0xb2c0) {
+        if (s->nzcv != next_nzcv) return "register_changed_flags";
+        Value source = m->regs[(s->insn >> 3) & 7];
+        Value low = emit(m, IR_OP_EXTRACT, 8, 0, source, (Value){0});
+        m->regs[s->insn & 7] = emit(m, IR_OP_ZEXT, 32, 0, low, (Value){0});
+        return NULL;
+    }
+    if (lsls) return observe_lsl_flags(m, s, next_nzcv);
+    ThumbWordStore store;
+    if (m->observation && insn->id == ARM_INS_STR && tf_thumb_word_store(s, &store))
+        return observe_store(m, s, next_nzcv, store, (Value){0}, true);
+    if (cmn || adds) return observe_add_flags(m, a, s, next_nzcv, cmn);
     if (insn->id == ARM_INS_CMP && a->op_count == 2) {
+        m->cmn_hi = m->result_zero = m->shift_negative = (Value){0};
         m->left = operand(m, op);
         m->right = operand(m, op + 1);
         m->compare_pc = s->pc;
@@ -280,8 +856,28 @@ static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
     }
     int rd = a->op_count && op[0].type == ARM_OP_REG ? index_of(op[0].reg) : -1;
     if (rd < 0) return "unsupported_instruction";
+    if (m->observation && insn->id == ARM_INS_ADD && insn->size == 2 && a->op_count == 2 &&
+        rd < 13 && op[1].type == ARM_OP_REG && op[1].reg == ARM_REG_PC && !a->update_flags) {
+        if (s->nzcv != next_nzcv) return "register_changed_flags";
+        m->regs[rd] = emit(m, IR_OP_ADD, 32, 0, m->regs[rd], constant(m, s->pc + 4u));
+        return NULL;
+    }
+    if (m->observation && insn->id == ARM_INS_ORR && insn->size == 4 && !a->update_flags &&
+        a->op_count == 3 && op[2].type == ARM_OP_REG && op[2].shift.type == ARM_SFT_LSL &&
+        op[2].shift.value > 0 && op[2].shift.value < 32 && !op[2].subtracted) {
+        if (s->nzcv != next_nzcv) return "register_changed_flags";
+        Value left = operand(m, op + 1);
+        int rm = index_of(op[2].reg);
+        if (op[1].type != ARM_OP_REG || !left.id || rm < 0 || rm == 13 || rd == 13 || op[1].reg == ARM_REG_SP)
+            return "or_shift_operands";
+        Value shifted = emit(m, IR_OP_SHL, 32, 0, m->regs[rm], constant(m, op[2].shift.value));
+        m->regs[rd] = emit(m, IR_OP_OR, 32, 0, left, shifted);
+        return NULL;
+    }
     if (insn->id == ARM_INS_LDRB && a->op_count == 2) return load_byte(m, op + 1, s, rd, a->writeback);
-    if (literal && a->op_count == 2) return load_literal(m, op + 1, s, rd);
+    if (scalar && a->op_count == 2 && op[1].type == ARM_OP_MEM && op[1].mem.base == ARM_REG_PC)
+        return load_literal(m, op + 1, s, rd);
+    if (scalar || pair) return observe_word_load(m, a, s, pair, next_nzcv);
     return register_write(m, insn, rd, &m->regs[rd]);
 }
 
@@ -326,7 +922,7 @@ static void invert(Model *m) {
 static IrBits stdin_value(void *user, IrBindingKind kind, uint64_t key, uint8_t width) {
     const ArmBranchTrace *t = user;
     if (kind == IR_BIND_INPUT && width == 8 && key > 0 && key <= t->length)
-        return ir_bits_known(t->bytes[key - 1], 8);
+        return ir_bits_known(tf_arm_read_bytes(t)[key - 1], 8);
     return ir_bits_unknown(IR_REASON_UNBOUND_INPUT);
 }
 
@@ -341,13 +937,15 @@ static void observe_registers(Model *m) {
     if (!eval) return;
     if (ir_eval_run(eval).status != IR_EVAL_FRAGMENT_END) goto done;
     for (unsigned i = 0; i < out->count; i++) {
-        IrBits z = ir_eval_value(eval, m->predicate_ids[i]).bits;
-        if (!ir_bits_complete(z, 1) || z.value != out->predicates[i].zero) goto done;
+        IrBits flag = ir_eval_value(eval, m->predicate_ids[i]).bits;
+        const ArmItPredicate *p = &out->predicates[i];
+        if (!ir_bits_complete(flag, 1) || flag.value != p->base_taken) goto done;
     }
     for (unsigned i = 0; i < G_N_ELEMENTS(m->regs); i++) {
         IrBits value = ir_eval_value(eval, m->regs[i].id).bits;
         if (!ir_bits_complete(value, 32) || value.value != m->trace->final[i]) goto done;
         out->registers[i] = m->regs[i].live;
+        if (m->regs[i].external_data) out->external_data |= (uint16_t)(1u << i);
     }
     m->result.status = "observed_registers";
     m->result.reason = "concrete_prefix_verified";
@@ -357,8 +955,16 @@ done:
 
 static ArmBranchResult run_model(const ArmBranchTrace *t, ArmRegisterObservation *observation) {
     Model m = {.trace = t, .observation = observation, .result = {.status = "unsupported", .reason = "incomplete_trace"}};
-    if (observation) observation->count = 0;
-    if (!t->count || t->count > ARM_BRANCH_STEPS || !t->length || t->length > ARM_BRANCH_BYTES)
+    if (observation) {
+        observation->count = observation->cmn_count = 0;
+        observation->external_data = 0;
+        observation->source_map.count = 0;
+    }
+    unsigned limit = t->read_snapshot ? ARM_OBSERVE_STREAM_BYTES : ARM_BRANCH_BYTES;
+    if (!t->count || t->count > tf_arm_trace_limit(observation != NULL) || !t->length || t->length > limit ||
+        t->stream_offset > limit - t->length || t->prior_map.count > ARM_BRANCH_BYTES ||
+        (uint64_t)t->address + t->length > (UINT64_C(1) << 32) ||
+        ((t->read_snapshot || t->stream_offset || t->retained) && !(observation && t->mark_window_inputs)))
         return m.result;
     csh handle;
     if (cs_open(CS_ARCH_ARM, t->thumb ? CS_MODE_THUMB : CS_MODE_ARM, &handle) != CS_ERR_OK)
@@ -369,7 +975,25 @@ static ArmBranchResult run_model(const ArmBranchTrace *t, ArmRegisterObservation
         !(insn = cs_malloc(handle))) goto done;
     m.block = ir_block_add(m.ir);
     if (!ir_module_set_entry(m.ir, m.block)) goto done;
-    for (unsigned i = 0; i < G_N_ELEMENTS(m.regs); i++) m.regs[i] = constant(&m, t->initial[i]);
+    for (unsigned i = 0; i < G_N_ELEMENTS(m.regs); i++) {
+        m.regs[i] = constant(&m, t->initial[i]);
+        m.regs[i].external_data = t->mark_window_inputs;
+        if (t->retained & (1u << i)) {
+            ArmSources prior = t->prior_sources[i];
+            if (t->read_snapshot) {
+                if (!import_offsets(&m, prior.data, &prior.data) ||
+                    !import_offsets(&m, prior.predicate, &prior.predicate) ||
+                    !import_offsets(&m, prior.address, &prior.address)) {
+                    m.result.reason = "invalid_refill_source"; goto done;
+                }
+            } else if (all_sources(prior) >> t->stream_offset) {
+                m.result.reason = "invalid_refill_source"; goto done;
+            }
+            m.regs[i].live = prior;
+            m.regs[i].offsets = all_sources(prior);
+            m.regs[i].external_data = (t->external_at_refill & (1u << i)) != 0;
+        }
+    }
     for (unsigned i = 0; i < t->count; i++) {
         const ArmBranchStep *s = &t->steps[i];
         uint32_t le = GUINT32_TO_LE(s->insn);
@@ -381,25 +1005,39 @@ static ArmBranchResult run_model(const ArmBranchTrace *t, ArmRegisterObservation
         bool at_end = i + 1 == t->count;
         bool last = at_end && !observation;
         uint32_t next = at_end ? t->successor : t->steps[i+1].pc;
+        uint8_t next_nzcv = at_end ? t->final_nzcv : t->steps[i+1].nzcv;
         /* Decode slots outside Capstone's implicit IT state. The symbolic
          * predicate covers both executions, including a skipped narrow write. */
         bool is_it = t->thumb && size == 2 && (s->insn & 0xff00) == 0xbf00 && (s->insn & 15);
-        const char *err;
-        if (is_it) {
-            err = start_it(&m, s, next, last);
+        const char *err = check_readback(&m, s);
+        if (err) { m.result.reason = err; goto done; }
+        if (m.result_zero.id && m.result_nzcv != s->nzcv) {
+            err = m.shift_negative.id ? "shift_flags_mismatch" : "adds_flags_mismatch";
+        } else if (s->push_count && !tf_thumb_push_list(s)) {
+            err = "unexpected_stack_push";
+        } else if (s->has_store && (!observation || !t->thumb || (!tf_thumb_word_store(s, NULL) && !tf_thumb_push_list(s)))) {
+            err = "unexpected_store";
+        } else if (with_stored_sources(&m, (Value){0}, s->pc, s->size).offsets) {
+            err = "input_dependent_instruction_bytes";
+        } else if (is_it) {
+            err = start_it(&m, s, next, next_nzcv, last);
         } else if ((size != 4 && !(t->thumb && size == 2)) ||
             !cs_disasm_iter(handle, &bytes, &size, &address, insn) || size || !insn->detail) {
             err = "decode_failed";
         } else {
-            err = m.itstate ? it_slot(&m, insn, s, next, last) : lift(&m, insn, s, next, last);
+            err = m.itstate ? it_slot(&m, insn, s, next, next_nzcv, last) : lift(&m, insn, s, next, next_nzcv, last);
         }
+        if (m.source_map_full) { m.result.reason = "window_source_limit"; goto done; }
         if (err || ir_module_status(m.ir) != IR_OK) {
             m.result.reason = err ? err : "ir_build_failed"; goto done;
         }
     }
-    if (observation) observe_registers(&m);
+    if (m.result_zero.id && m.result_nzcv != t->final_nzcv)
+        m.result.reason = m.shift_negative.id ? "shift_flags_mismatch" : "adds_flags_mismatch";
+    else if (observation) observe_registers(&m);
     else invert(&m);
 done:
+    if (m.written_bytes) g_hash_table_destroy(m.written_bytes);
     if (insn) cs_free(insn, 1);
     cs_close(&handle);
     ir_module_destroy(m.ir);
