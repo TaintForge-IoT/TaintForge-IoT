@@ -341,11 +341,13 @@ def verify_budget_grant(run, grant):
             "received_bytes": usage["received_bytes"], "limit_bytes": 12}
 
 
-def run_case(root, name, qemu, plugin, observer, *, runner_factory=None):
+def run_case(root, name, qemu, plugin, observer, *, runner_factory=None, tcp_port=None):
     root.mkdir()
     remote = "192.0.2.10" if name == "udp" else "127.0.0.1"
     transport = {"udp": 1, "dns_udp": 2, "dns_tcp": 3}.get(name, 0)
-    if name.startswith("dns_"):
+    if name == "tcp" and tcp_port is not None:
+        port = tcp_port
+    elif name.startswith("dns_"):
         port = 53
     else:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM if transport == 1 else socket.SOCK_STREAM) as sock:
@@ -427,7 +429,10 @@ def main():
     parser.add_argument("--observer", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--case", choices=CASES, action="append", dest="cases")
+    parser.add_argument("--tcp-port", type=int, help="fix the ELF's port for a repeatable --case tcp")
     args = parser.parse_args()
+    if args.tcp_port is not None and (args.cases != ["tcp"] or not 1 <= args.tcp_port <= 65535):
+        parser.error("--tcp-port requires one --case tcp and a port in 1..65535")
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     report = {"schema_version": 1, "status": "blocked", "scope": "native_phase1_retirement_capsule_network",
@@ -444,7 +449,7 @@ def main():
         report.update(status="failed", runtime_sha256=identities, plugin_api=6)
         for name in args.cases or CASES:
             try:
-                case = run_case(out / name, name, qemu, plugin, observer)
+                case = run_case(out / name, name, qemu, plugin, observer, tcp_port=args.tcp_port)
             except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
                 case = {"case": name, "status": "failed", "error": f"{type(exc).__name__}: {exc}"}
             report["cases"].append(case)

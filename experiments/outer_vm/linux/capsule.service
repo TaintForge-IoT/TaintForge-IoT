@@ -1,0 +1,15 @@
+[Unit]
+Description=TaintForge offline Linux acceptance
+Requires=basic.target
+After=basic.target
+SuccessAction=poweroff
+FailureAction=poweroff
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/tf
+Environment=PYTHONPATH=/opt/tf PYTHONDONTWRITEBYTECODE=1 LC_ALL=C
+ExecStart=/usr/bin/python3 -B /opt/tf/experiments/outer_vm/linux/guest.py
+StandardOutput=journal+console
+StandardError=inherit
+TimeoutStartSec=infinity
