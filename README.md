@@ -78,6 +78,29 @@ python3 -m experiments.hybrid_prefix_v1.run --mode hybrid --out "$run_dir/hybrid
 
 On success, `$run_dir/hybrid/acceptance.json` reports `passed_fixed_fixture_live_hybrid`. The warm campaign runs Phase 1 once. The taint and symbolic analyses use additional executions. [Hybrid demo and result files](experiments/hybrid_prefix_v1/README.md)
 
+### Observe a fork during a Phase 2 attempt
+
+The offline `--fork-case` profile follows one private fork of a static Linux/i386 ELF. It pairs the analyzer's parent and child records with per-PID kernel I/O and terminal records. The child must read the specified stdin, then write the exact response, and both processes must exit normally with status zero for `child_stdio` to succeed. The parent may exit first.
+
+After configuring QEMU and its matching plugin as above, this builds the included test ELF and makes one attempt. The host needs Linux namespaces, `sudo`, GNU binutils and `strace` with `--kill-on-exit` and `--trace-fds` support.
+
+```bash
+(
+  set -e
+  case_dir="$(mktemp -d)"
+  as --32 -o "$case_dir/fork.o" tests/phase2_fork_stdio.S
+  ld -m elf_i386 -static -o "$case_dir/fork.elf" "$case_dir/fork.o"
+  printf '%s\n' '{"stdin_base64":"UElORwo=","expected_stdout_base64":"UE9ORwo="}' > "$case_dir/case.json"
+  sudo -v
+  python3 -B -m scripts.run_unified_pipeline run --binary "$case_dir/fork.elf" \
+    --qemu "${TF_QEMU_I386:-$TF_WARM_QEMU}" --plugin "$TF_PHASE1_PLUGIN" --network none \
+    --fork-case "$case_dir/case.json" --out "$case_dir/out" --max-iterations 1 --max-steps 1
+  jq '.execution.process_family' "$case_dir/out/unified_report.json"
+)
+```
+
+The two base64 fields each hold 1–4096 bytes. The report binds the executable and input hashes to the attempt, identifies the reader and writer, and gives each process's PID, parent relationship, return code and signal. A complete observation can describe a failed target. Missing or conflicting evidence, or an expired deadline, yields `incomplete` with a reason. The profile covers one parent and one child using ordinary `read(0, …)` and `write(1, …)` in a fresh cold attempt.
+
 ## Next steps
 
 - Harden host isolation and verify cleanup after interrupted runs.

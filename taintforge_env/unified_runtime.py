@@ -286,7 +286,13 @@ def prepare_attempt(context, temporary: Path) -> dict:
     analysis = Phase1Run(runtime, context.session.session_id, context.attempt_contract.attempt_id,
                          "phase1-" + context.attempt_contract.attempt_id, temporary / "logs" / "phase1",
                          require_flags=receipt is not None, flags_receipt=receipt)
-    argument = analysis.plugin_argument(extra=tuple(options))
+    fork_case = template_runtime.get("fork_case")
+    if fork_case is not None:
+        from .fork_observation import prepare_stdio
+        from unpacker.unpack import CAPTURE_EXTRAS
+        prepare_stdio(temporary, fork_case)
+        options = [*CAPTURE_EXTRAS, "tf-follow-fork=on"]
+    argument = analysis.plugin_argument(ir=fork_case is None, extra=tuple(options))
     parts = argument.split(",")
     parts[0] = GUEST_TOOL_DIR + "/" + manifest["plugin"]
     # Only path-valued options produced by the Phase 1 API are relocated.
@@ -304,6 +310,8 @@ def prepare_attempt(context, temporary: Path) -> dict:
                "control_channel_protection": "unverified", "process_checkpoint": False,
                "execution_model": ("rebuilt_elf_one_qemu_process_per_attempt" if "rebuilt_input" in template_runtime
                                    else "original_elf_one_qemu_process_per_attempt")}
+    if fork_case is not None:
+        binding["execution_model"] = "one_private_guest_fork_per_attempt"
     if "network_observer" in manifest:
         from .network_observer import plugin_argument
         (temporary / "logs/network_endpoints").mkdir(mode=0o700)
@@ -456,11 +464,18 @@ mount -o remount,bind,ro {quote(str(tool_mount))}
         setup += observer_setup
         cleanup = observer_cleanup + "\n" + cleanup
         observer_argument = " -plugin " + quote(binding["network_observer"]["plugin_argument"])
+    tracer = stdin = ""
+    if "fork_case" in runtime:
+        from .fork_observation import tracing_command
+        tracer, stdin = tracing_command(context.run_dir)
+        # strace resolves traced file descriptors in this private PID namespace.
+        setup += 'mount -t proc proc /proc\n'
+        setup += 'readlink /proc/self/ns/pid > ' + quote(str(context.run_dir / 'logs/fork/namespace')) + '\n'
     execution = f"""timeout --signal=TERM --kill-after=2s "$TIMEOUT_SECONDS" \\
-    env -i PATH=/usr/bin:/bin HOME=/ LANG=C LC_ALL=C \\
+    {tracer}env -i PATH=/usr/bin:/bin HOME=/ LANG=C LC_ALL=C \\
     "$CHROOT" "$ROOTFS" {GUEST_TOOL_DIR}/bin/loader --inhibit-cache \\
     --library-path {GUEST_TOOL_DIR}/lib "$QEMU_GUEST" -L / -strace \\
-    -plugin {quote(binding['plugin_argument'])}{observer_argument} {guest_env} "$GUEST_BINARY" \\
+    -plugin {quote(binding['plugin_argument'])}{observer_argument} {guest_env} "$GUEST_BINARY"{stdin} \\
     2> >(tee "$QEMU_TRACE" >&2)"""
     if (temporary / "config/capsule_binding.json").is_file():
         from .execution_capsule import sandbox_fragments as capsule_fragments

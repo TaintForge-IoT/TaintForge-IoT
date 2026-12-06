@@ -59,6 +59,38 @@ def read_json(path: Path, maximum: int = 64 * 1024 * 1024) -> dict[str, Any]:
     return _parse(path.read_text(encoding="utf-8"))
 
 
+def iter_phase1_events(lines, identity, *, final=True):
+    """Validate identities and order while reading a live or archived Phase 1 stream."""
+    started = False
+    last_kind = None
+    for sequence, line in enumerate(lines, 1):
+        if len(line) > 32768:
+            raise Phase1RuntimeError("oversized Phase 1 event")
+        if not line.endswith("\n"):
+            if final:
+                raise Phase1RuntimeError("truncated Phase 1 event stream")
+            break
+        item = _parse(line)
+        for key, value in identity.items():
+            if item.get(key) != value:
+                raise Phase1RuntimeError(f"Phase 1 {key} mismatch")
+        if (item.get("schema_version") != 1 or type(item.get("event_seq")) is not int
+                or item["event_seq"] != sequence or item.get("event_id") != f"{identity['analysis_instance_id']}:{sequence}"):
+            raise Phase1RuntimeError("Phase 1 event ordering or identity mismatch")
+        if last_kind == "analysis_finished":
+            raise Phase1RuntimeError("Phase 1 event follows terminal event")
+        last_kind = item.get("event_type")
+        if not started:
+            if last_kind != "analysis_started":
+                raise Phase1RuntimeError("Phase 1 did not report runtime capabilities")
+            started = True
+        yield item
+    if not started:
+        raise Phase1RuntimeError("Phase 1 did not report runtime capabilities")
+    if final and last_kind != "analysis_finished":
+        raise Phase1RuntimeError("Phase 1 event stream did not finish")
+
+
 @dataclass(frozen=True)
 class Phase1Runtime:
     plugin: Path
@@ -195,27 +227,9 @@ class Phase1Run:
     def events(self, *, final: bool = True) -> list[dict[str, Any]]:
         path = self.paths["events"]
         _regular(path, 256 * 1024 * 1024)
-        result: list[dict[str, Any]] = []
+        identity = {key: getattr(self, key) for key in ("session_id", "attempt_id", "analysis_instance_id")}
         with path.open("r", encoding="utf-8") as stream:
-            for sequence, line in enumerate(stream, 1):
-                if len(line) > 32768:
-                    raise Phase1RuntimeError("oversized Phase 1 event")
-                if not line.endswith("\n"):
-                    if final:
-                        raise Phase1RuntimeError("truncated Phase 1 event stream")
-                    break
-                item = _parse(line)
-                self._identity(item)
-                if item.get("schema_version") != 1 or type(item.get("event_seq")) is not int or item["event_seq"] != sequence or item.get("event_id") != f"{self.analysis_instance_id}:{sequence}":
-                    raise Phase1RuntimeError("Phase 1 event ordering or identity mismatch")
-                if result and result[-1].get("event_type") == "analysis_finished":
-                    raise Phase1RuntimeError("Phase 1 event follows terminal event")
-                result.append(item)
-        if not result or result[0].get("event_type") != "analysis_started":
-            raise Phase1RuntimeError("Phase 1 did not report runtime capabilities")
-        if final and result[-1].get("event_type") != "analysis_finished":
-            raise Phase1RuntimeError("Phase 1 event stream did not finish")
-        return result
+            return list(iter_phase1_events(stream, identity, final=final))
 
     def verify(self, *, require_protected_channel: bool = False,
                recorded_directory: Path | None = None) -> dict[str, Any]:

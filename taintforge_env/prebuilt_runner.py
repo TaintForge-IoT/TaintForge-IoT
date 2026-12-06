@@ -390,7 +390,12 @@ class PrebuiltRootfsRunner:
             # filesystem observation and Phase 1 verification independent of the
             # parser, and of network log finalization failures.
             finalization = AttemptFinalization(context)
-            finalization.run("execution", lambda: self._save_execution(context, guest_exit_code))
+            family = finalization.run("execution", lambda: self._save_execution(context, guest_exit_code))
+            if family is not None:
+                if family["status"] == "complete":
+                    finalization.update("process_family", "completed")
+                else:
+                    finalization.fail("process_family", PrebuiltRunnerError(family["reason"]))
             self._update_claim(context,claim,RunnerStage.POSTPROCESSING,malware_started=True,guest_exit_code=guest_exit_code)
             if network_backend is not None:
                 finalization.run("network_cleanup", lambda: network_backend.cleanup(finalize_logs=True))
@@ -928,7 +933,7 @@ exit "$status"
         if error is not None:
             raise error
 
-    def _save_execution(self,context: PreparedRunContext,guest_exit_code: int) -> None:
+    def _save_execution(self,context: PreparedRunContext,guest_exit_code: int) -> dict | None:
         # Persist the observed wrapper result before any expensive log processing.
         execution = {
             "schema_version": 1,
@@ -942,6 +947,10 @@ exit "$status"
             "trace_backend": context.execution_plan.trace_backend.value,
             "target_arch": context.execution_plan.target.arch,
         }
+        runtime = _load_json_object(context.template_runtime_path, "template runtime")
+        if "fork_case" in runtime:
+            from .fork_observation import collect
+            execution["process_family"] = collect(context, runtime["fork_case"], guest_exit_code)
         guard_path = context.run_dir / "config/network_guard_result.json"
         if guard_path.is_file():
             guard = _load_json_object(guard_path, "network guest guard result")
@@ -949,6 +958,7 @@ exit "$status"
             execution["exit_code_source"] = ("sandbox_wrapper" if
                 (context.run_dir / "logs/guest_exit_code").is_file() else "network_guard_command")
         _atomic_write_json(context.run_dir / "config" / "prebuilt_execution.json",execution)
+        return execution.get("process_family")
 
     def _parse_logs(self, context: PreparedRunContext) -> None:
         if context.execution_plan.trace_backend == TraceBackend.QEMU_STRACE:
@@ -1128,7 +1138,8 @@ exit "$status"
     def _check_host_dependencies(self, context: PreparedRunContext) -> None:
         host_chroot()
         required = ("sudo","unshare","bash","mount","umount","ip","hostname","timeout","tee")
-        if context.execution_plan.backend == ExecutionBackendKind.NATIVE:
+        if (context.execution_plan.backend == ExecutionBackendKind.NATIVE or
+                "fork_case" in _load_json_object(context.template_runtime_path, "template runtime")):
             required = (*required, "strace")
         if self.config.network_mode in {"controlled", "replay", "record"}:
             required = (*required, "iptables")

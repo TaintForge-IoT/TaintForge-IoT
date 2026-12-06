@@ -27,6 +27,14 @@ def prepare(args) -> dict:
     out = selected_out.parent.resolve() / selected_out.name
     if out.exists() or out.is_symlink():
         raise ValueError(f"output directory already exists; use resume or a new --out: {out}")
+    fork_case = None
+    if getattr(args, "fork_case", None) is not None:
+        from taintforge_env.fork_observation import read_case
+        if args.capsule_probe or args.capsule_lifecycle or args.capsule_phase1_retirement or args.retire_phase1:
+            raise ValueError("--fork-case is a cold execution profile")
+        if args.network != "none" or args.target_spec or args.phase1_option:
+            raise ValueError("--fork-case binds its own target, Phase 1 options and offline sandbox")
+        fork_case = read_case(args.fork_case)
     if args.network != "none" and args.network_policy is None:
         raise ValueError("--network-policy is required for controlled, record and replay")
     if (args.network == "replay") != (args.replay_store is not None):
@@ -179,7 +187,7 @@ def prepare(args) -> dict:
         stage = Path(staging)
         launch = _prepare_files(
             args, stage, out, selected, binary, capsule_config, policy, dns_server,
-            bundle_options=bundle_options, repair_policy_path=repair_option,
+            bundle_options=bundle_options, repair_policy_path=repair_option, fork_case=fork_case,
         )
         # Publish the complete tree in one Linux operation, even if a competing
         # run or an unrelated empty directory appeared after the initial check.
@@ -192,7 +200,7 @@ def prepare(args) -> dict:
 
 
 def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, dns_server, *,
-                   bundle_options, repair_policy_path):
+                   bundle_options, repair_policy_path, fork_case=None):
     qemu, plugin = Path(selected["qemu"]["path"]), Path(selected["plugin"])
     capsule_build = None
     if capsule_config is not None:
@@ -227,7 +235,9 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
     guest = "/bin/sample.elf"
     guest_runtime = provision_guest(binary, rootfs, sysroot=args.sysroot.expanduser(),
                                      binary_guest_path=guest, library_dirs=args.library_dir, extra_libraries=args.extra_library)
-    if args.retire_phase1:
+    if fork_case and (not guest_runtime["target"]["static"] or guest_runtime["target"]["file_type_id"] != 2):
+        raise ValueError("--fork-case requires a static i386 ET_EXEC")
+    if args.retire_phase1 or (fork_case and rebuilt is None):
         # Keep a stable original input for every fresh attempt and later resume.
         # The caller may move the source after preparation; captured memory is
         # never used as the next executable.
@@ -275,6 +285,12 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
                "network_mode": args.network, "allow_internet": False,
                "phase1": {"bundle_path": published(bundle_path), "bundle_sha256": bundle["bundle_sha256"],
                           "options": args.phase1_option}}
+    target_spec = args.target_spec.expanduser().resolve() if args.target_spec else None
+    if fork_case:
+        from taintforge_env.fork_observation import TARGET
+        runtime["fork_case"] = fork_case
+        target_spec = config / "fork_goal.json"
+        write_json(target_spec, TARGET)
     if rebuilt is not None:
         runtime["rebuilt_input"] = rebuilt
     if capsule_config is not None:
@@ -283,7 +299,7 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
     launch = {"schema_version": 1, "session_dir": str(out / "session"), "template_run_dir": published(template),
               "project_root": str(PROJECT_ROOT), "snapshot_store": str(out / "snapshots"), "seed_rootfs": published(rootfs),
               "binary_path": published(binary), "network_mode": args.network,
-              "target_spec_path": str(args.target_spec.expanduser().resolve()) if args.target_spec else None,
+              "target_spec_path": published(target_spec) if target_spec else None,
               "replay_store_path": str(args.replay_store.expanduser().resolve()) if args.replay_store else None,
               "network_repair_policy_path": str(repair_policy_path.absolute()) if repair_policy_path else None,
               "timeout_seconds": args.timeout, "max_iterations": args.max_iterations}
@@ -336,6 +352,8 @@ def run_session(out: Path, launch: dict, *, max_steps: int, initialize_only=Fals
         launch_source = "unavailable"
     report = {"schema_version": 1, **result_data, "execution_model": "one_qemu_process_per_attempt",
               "launch_source": launch_source, "memory_isolation": "not_implemented", "fuzzing_ready": False}
+    if runtime.get("fork_case"):
+        report["execution_model"] = "one_private_guest_fork_per_attempt"
     if rebuilt is not None:
         report["rebuilt_input"] = rebuilt
     index = result_data["last_iteration_index"]
@@ -374,7 +392,7 @@ def parser():
     run = commands.add_parser("run", help="prepare a fresh environment and run the selected ELF")
     run.add_argument("--binary", type=Path)
     run.add_argument("--rebuilt-from", type=Path, metavar="UNPACK_DIR",
-                     help="use the verified rebuilt.elf from a completed unpacker.unpack run")
+                     help="cold-start the verified i386 ELF from unpacker.unpack, including a selected parent or child capture")
     run.add_argument("--retire-phase1", action="store_true",
         help="M3: static i386 input, current heuristic verdict, independent observer and fresh repair attempts")
     run.add_argument("--retirement-selection-delay", type=int, default=16)
@@ -419,6 +437,8 @@ def parser():
     run.add_argument("--network-policy", type=Path)
     run.add_argument("--replay-store", type=Path)
     run.add_argument("--dns-server", help="guest IPv4 resolver; defaults to first DNS endpoint in policy")
+    run.add_argument("--fork-case", type=Path, metavar="JSON",
+                     help="observe one i386 guest fork, with stdin_base64 and expected_stdout_base64")
     run.add_argument("--target-spec", type=Path)
     run.add_argument("--timeout", type=int, default=60)
     run.add_argument("--max-iterations", type=int, default=5)

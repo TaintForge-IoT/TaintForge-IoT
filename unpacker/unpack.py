@@ -182,6 +182,12 @@ def validate_capture(run):
     return report, regions, verification
 
 
+def private_fork_transition(fork):
+    return (type(fork.get('syscall_nr')) is int and type(fork.get('clone_flags')) is int and
+            ((fork['syscall_nr'] == 2 and fork['clone_flags'] == 0) or
+             (fork['syscall_nr'] == 120 and (fork['clone_flags'] & ~0x01200000) == 17)))
+
+
 def select_fork_capture(parent, captured_process, receipt_path):
     parent_events, parent_check = _validate_stream(parent, follow_fork=True)
     streams = [('parent', parent, parent_events, parent_check)]
@@ -200,9 +206,7 @@ def select_fork_capture(parent, captured_process, receipt_path):
                 and all(type(fork.get(k)) is int and fork[k] > 0
                         for k in ('parent_pid', 'child_pid', 'fork_trace_seq'))
                 and fork['parent_pid'] == captured_process['root_pid'] and fork['parent_pid'] != fork['child_pid']
-                and type(fork.get('syscall_nr')) is int and type(fork.get('clone_flags')) is int
-                and ((fork['syscall_nr'] == 2 and fork['clone_flags'] == 0) or
-                     (fork['syscall_nr'] == 120 and (fork['clone_flags'] & ~0x01200000) == 17))
+                and private_fork_transition(fork)
                 and fork['fork_trace_seq'] == births[0]['trace_seq'] == forks[0]['trace_seq']
                 and not any(e['event_type'] == 'process_fork' for e in child_events)
                 and any(e['event_type'] == 'runtime_observation' and
@@ -567,6 +571,10 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                            elf_flags=reconstruction['elf_flags'], bss_bytes=reconstruction['bss_bytes'],
                            output_limit_bytes=arm_image.OUTPUT_LIMIT)
         if family is not None:
+            family['artifact_sha256'] = dict(packed=packed_sha256, rebuilt=artifact_hashes['rebuilt'],
+                report=reconstruction['report_sha256'], dump=reconstruction['dump_sha256'],
+                comparisons=file_digest(output / 'comparisons.json'), cases=file_digest(output / 'cases.json'))
+            save(output / 'process-capture.json', family)
             summary['process_capture'] = family
             summary['comparison_fields'].append('process_exits')
         save(output / 'summary.json', summary)
