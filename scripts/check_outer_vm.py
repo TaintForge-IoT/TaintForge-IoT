@@ -66,7 +66,7 @@ def command(qemu, accel, private):
             "-qmp", "stdio"]
 
 
-def controller(channel, args, errors, qmp_endpoint):
+def controller(channel, args, errors, qmp_endpoint, *, command_timeout=START_SECONDS + 5):
     """Own QEMU and enforce the deadline even if the guest stops responding."""
     owner = os.getpid()
     with errors.open("xb") as log, subprocess.Popen(
@@ -75,7 +75,7 @@ def controller(channel, args, errors, qmp_endpoint):
         qmp_endpoint.close()
         try:
             channel.send(str(vm.pid).encode())
-            channel.settimeout(START_SECONDS + 5)
+            channel.settimeout(command_timeout)
             action = channel.recv(32)
             if action == b"deadline":
                 try:
@@ -87,8 +87,16 @@ def controller(channel, args, errors, qmp_endpoint):
                     raise RuntimeError("guest exited before its deadline")
             elif action != b"finish":
                 raise RuntimeError("test supervisor disconnected")
-            returncode = vm.wait(4)
-            channel.send(json.dumps({"qemu_returncode": returncode}).encode())
+            escalated = False
+            try:
+                returncode = vm.wait(4)
+            except subprocess.TimeoutExpired:
+                if action != b"deadline":
+                    raise
+                vm.kill()
+                escalated = True
+                returncode = vm.wait(4)
+            channel.send(json.dumps({"qemu_returncode": returncode, "escalated": escalated}).encode())
         finally:
             if vm.poll() is None:
                 vm.kill()
@@ -118,7 +126,7 @@ class Monitor:
                 return message["return"]
 
 
-def inspect_machine(qmp, accel, disk):
+def inspect_machine(qmp, accel, disk, *, console_device="isa-debugcon"):
     enabled = qmp.run("query-kvm")["enabled"]
     require(enabled is (accel == "kvm"), "accelerator differs from request")
     drives = [b["inserted"] for b in qmp.run("query-block") if "inserted" in b]
@@ -128,7 +136,7 @@ def inspect_machine(qmp, accel, disk):
     network = qmp.run("human-monitor-command", {"command-line": "info network"})
     tree = qmp.run("human-monitor-command", {"command-line": "info qtree"})
     require(not network.strip(), "network backend present in offline VM")
-    require("isa-debugcon" in tree and not any(s in tree.lower() for s in
+    require(console_device in tree and not any(s in tree.lower() for s in
             ("virtio-9p", "vhost-user-fs", "virtio-fs", "ivshmem", "vfio", "usb-redir")), "unexpected shared device")
     return {"kvm_enabled": enabled, "attached_disks": 1, "network_backends": 0, "shared_filesystems": 0}
 

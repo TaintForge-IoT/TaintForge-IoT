@@ -17,7 +17,51 @@ Each of the four boots gets a fresh 1 MiB raw disk. The guest checks that sector
 | controller_loss | The supervisor sends SIGKILL to the controller. The orphaned QEMU exits with SIGKILL and the supervisor reaps it. |
 | cold_restart | After both abnormal exits a fresh disk boots, passes the zero-sector test, and is removed again. |
 
-The result directory must be new. Inspect `report.json` for each exit status, disk reset and removal. Use `--accel tcg` for a software-emulated functional run. Only a successful KVM run sets `kvm_fixture_verified=true`. The probe runs the built-in BIOS program. Running TaintForge inside a Linux guest and evaluating isolation for untrusted input are separate milestones.
+The result directory must be new. Inspect `report.json` for each exit status, disk reset and removal. Use `--accel tcg` for a software-emulated functional run. Only a successful KVM run sets `kvm_fixture_verified=true`. The probe runs the built-in BIOS program. The Linux guest acceptance below exercises one fixed Phase 2 input.
+
+## Linux guest with the NET-6 TCP capsule
+
+From the repository root on x86-64 Arch Linux, run
+
+```sh
+python3 -B scripts/check_outer_linux.py --accel kvm
+```
+
+The command creates a new directory under `workdir/` and prints its path. It needs Python 3.11 or later, Git, read/write access to `/dev/kvm`, and the host tools from `qemu-system-x86`, `libarchive`, `e2fsprogs` (with tar import in `mke2fs`), `kmod`, `zstd`, `tar`, `util-linux` and `coreutils`. Both boots use 2304 MiB RAM and three vCPUs. Allow 8 GiB of free space for the cache, guest tree and sparse disks. Use `--accel tcg` to select software emulation explicitly. `--out` accepts a new report directory and `--cache` selects the package cache.
+
+**Image recipe.** The host fetches the Arch Linux Archive snapshot of 2026-06-19. Every archive in `linux/packages.lock` has its repository, package name, version, filename and SHA-256. Cached files undergo the same digest check. The guest boots Linux LTS 6.18.35 with pinned SeaBIOS and the Linux boot ROM. Its userspace contains the matching kernel modules, systemd, iproute2, iptables, GNU binutils, the guest compiler, QEMU linux-user 11.0.1 and the selected project files. All VM network operations occur on guest loopback and on the namespace/veth pair created by NET-6. [Arch Linux Archive](https://archive.archlinux.org/repos/2026/06/19/)
+
+`linux/build_image.py` extracts the packages into a private tree, runs `depmod`, and builds a small BusyBox initramfs with the virtio and ext4 drivers. It imports the tree into a sparse 6 GiB ext4 disk with guest ownership. `linux/build_plugins.sh` builds the Phase 1 plugin and the endpoint observer with the repository API 6 header. The builder first tries the guest compiler in a private, offline chroot. If that attempt fails, it keeps the diagnostic in `plugin-build.log`, removes partial plugin output and lets each guest build both plugins on its own disk before NET-6 starts. `build.json` records the build mode, host build exit status (null if the command could not start), checkout commit, source hashes, tool versions and hashes of the image files. Each `guest.json` records where the plugins were built and their actual hashes, which must agree across both boots. The guest uses util-linux 2.42.2 for NET-6 process-group cleanup. The ext4 filesystem receives a new identity on each image build.
+
+**Two cold boots.** For each boot, QEMU starts paused with a private writable copy of the base. The host checks its full SHA-256 before launch and queries QMP for the accelerator, single raw disk, network backends, PCI network adapters and shared filesystem devices. The guest requires an unused work directory, only `lo` in its initial network namespace, and no shared filesystem mounts before and after the test. Its service runs `scripts.run_network_capsule_e2e --case tcp --tcp-port 4444`. Fixing the port pins the i386 ELF compiled by the original acceptance to SHA-256 `8628f715831b9ae4cb0f51b93128659bb745ceabd4311739e2f562233476a2eb`. The client checks `READY\n`, `OK\n` and `interval=30\n` in order, then writes `NET6_OK\n`.
+
+**Results.** Each run must produce one observed Phase 1 execution, verified retirement, one correlated network attempt, a clean capsule process tree and a removed namespace/veth. The host waits for a guest-initiated poweroff and reaps QEMU. It reads the native receipt and exact stdout from ext4 with read-only `debugfs`, then removes the disk. `first/` and `cold_restart/` retain `guest.json`, `fixture.stdout`, the external QEMU command, stderr and boot console. The top-level `report.json` binds each receipt to a fresh boot nonce and verifies different kernel boot IDs and capsule lifecycle nonces, the same ELF, matching initial disk digests, and the unchanged base. Both boots must pass for exit code 0. A KVM preflight failure returns 2. A failed boot or build returns 1.
+
+## Linux recovery and three-phase acceptance
+
+Run the following command from the repository root on x86-64 Arch Linux.
+
+```sh
+python3 -B scripts/check_outer_linux.py --accel kvm --profile lifecycle
+```
+
+The runner boots five private copies of one immutable ext4 image in order. Each boot has three vCPUs, one writable virtio disk, a serial console, no network adapter and no host directory shares. The pipeline guest gets 4 GiB RAM. Each other guest gets 2304 MiB. Allow about 12 GiB free for the build, cache and disposable disks. The guest has no external package downloads. The host can reuse a verified cache via `--cache`.
+
+| Boot | What must happen |
+| --- | --- |
+| `guest_timeout` | Linux records its boot ID and host nonce on disk, syncs, announces readiness over serial and triggers a SysRq kernel panic with automatic restart disabled. After observing the panic, the supervisor arms the controller's one-second host watchdog. The controller terminates QEMU and waits for it, escalating to SIGKILL if needed. |
+| `first` | A new disk and boot ID run the existing internal TCP responder and client. The host reads the client's exact `NET6_OK\n` from ext4 after guest poweroff. |
+| `controller_loss` | Once Linux announces readiness, the supervisor sends SIGKILL to the actual controller via its pidfd. The kernel's parent-death signal kills QEMU. The supervisor adopts QEMU as a subreaper and checks both exit statuses with waitpid. |
+| `cold_restart` | Another fresh disk repeats the original TCP acceptance, checks cleanup of the inner capsule and powers off cleanly. |
+| `pipeline` | The existing `scripts.verify_afl_phase2_e2e` builds one fixed harmless i386 ELF, runs Phase 1 once and verifies its retirement. AFL++ drives the warm checkpoint and the existing Phase 2 analysis handles each child. |
+
+The file-input pipeline fixture is `experiments/afl_file/guest.S`, SHA-256 of the resulting stripped ELF `3a184c787b92cb468c96a3209f8387a89b3f8956de2178a72940828f60087710`. The two recovery boots use the TCP fixture documented above. For the pipeline, the host checks the ELF bytes and the campaign's executable hash, the number of submitted and finished child cases, a Phase 2 result during AFL execution, growth of the seed queue, actual AFL statistics and successful service cleanup.
+
+The extra Arch inputs are pinned in `linux/pipeline.lock`. The builder verifies the SHA-256 of upstream QEMU 11.0.1, applies the project's warm ABI patch and builds the i386 linux-user target with downloads disabled. It installs the pinned AFL++ executable from the Arch package. If the private build chroot is unavailable, the pipeline service builds warm QEMU on its own disk from the verified archive. The mode and selected binaries' hashes appear in `build.json` and the guest receipt. Only the lifecycle profile needs these extra inputs.
+
+Each scenario records its initial disk hash, kernel boot ID, QMP device inventory, QEMU's exit status, who reaped it, and removal of the writable disk and its directory. Fault runs retain the disk and serial markers in `fault.json` and `console.log`. The pipeline run exports `acceptance.json`, `campaign.json` and AFL's `fuzzer_stats`. Open the top-level `report.json` for the overall verdict. A successful KVM run sets `kvm_verified=true`. Software-mode lifecycle runs use an instruction-counted guest clock for guest-side time limits. Host watchdogs use real monotonic time on both accelerators.
+
+The controller-loss case leaves the outer supervisor alive to reap children and delete the disk. Killing the supervisor itself or cutting power to the host is outside this test. The three-phase result covers the bundled file-input fixture in the AFL profile. It does not certify arbitrary untrusted inputs or a DTA/DSE campaign.
 
 ## NET-9 disk budget
 
