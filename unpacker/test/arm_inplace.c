@@ -29,10 +29,18 @@ static gint compare_ranges(gconstpointer a, gconstpointer b) {
     return (left->start > right->start) - (left->start < right->start);
 }
 
+static const TfElfLoad *section_load(const TfElfImage *layout, TfArmRange range) {
+    for (size_t i = 0; i < layout->load_count; i++) {
+        const TfElfLoad *load = &layout->loads[i];
+        if (inside((TfArmRange){load->address, load->address + load->memory_size}, range))
+            return load;
+    }
+    return NULL;
+}
+
 static bool restore_loads(TfArmInplace *out, const Elf32_Shdr *sections, unsigned shnum,
                           uint32_t pc, unsigned width, Elf32_Phdr *text, Elf32_Phdr *data) {
     uint64_t file_end = 0, memory_end = 0, first_bss = UINT64_MAX;
-    uint64_t data_offset = GUINT32_FROM_LE(data->p_offset);
     bool writable = false;
     g_autoptr(GArray) allocated = g_array_new(false, false, sizeof(TfArmRange));
     for (unsigned i = 0; i < shnum; i++) {
@@ -41,23 +49,26 @@ static bool restore_loads(TfArmInplace *out, const Elf32_Shdr *sections, unsigne
         uint64_t start = GUINT32_FROM_LE(s->sh_addr), size = GUINT32_FROM_LE(s->sh_size);
         TfArmRange range = {start, start + size};
         if (!(flags & SHF_ALLOC) || !size) continue;
-        bool in_text = inside(out->text, range);
-        if (!in_text && !inside(out->data, range)) return false;
-        uint64_t relative = start - (in_text ? out->text.start : out->data.start);
-        uint64_t offset = (in_text ? 0 : data_offset) + relative;
-        if (type != SHT_NOBITS && (GUINT32_FROM_LE(s->sh_offset) != offset ||
-            relative + size > GUINT32_FROM_LE(in_text ? text->p_filesz : data->p_filesz))) return false;
+        const TfElfLoad *load = section_load(&out->layout, range);
+        if (!load || ((flags & SHF_WRITE) && !(load->flags & PF_W)) ||
+            ((flags & SHF_EXECINSTR) && !(load->flags & PF_X))) return false;
+        bool in_text = load->address == out->text.start;
+        uint64_t relative = start - load->address;
+        uint64_t offset = load->file_offset + relative;
+        if (type != SHT_NOBITS && (offset < out->header_size ||
+            GUINT32_FROM_LE(s->sh_offset) != offset || relative + size > load->file_size)) return false;
         /* TLS NOBITS occupies per-thread storage and may overlap ordinary
          * linked sections at the same virtual address. */
         if (type == SHT_NOBITS && (flags & SHF_TLS) && !in_text) continue;
         g_array_append_val(allocated, range);
         if (in_text) {
-            if (start < out->text.start + out->header_size || (flags & SHF_WRITE) || type == SHT_NOBITS)
-                return false;
+            if ((flags & SHF_WRITE) || type == SHT_NOBITS) return false;
             if (flags & SHF_EXECINSTR) {
                 if (type != SHT_PROGBITS) return false;
                 g_array_append_val(out->code_sections, range);
             }
+        } else if (load->address != out->data.start) {
+            continue;
         } else if (flags & SHF_EXECINSTR) {
             if (out->stub.end || type != SHT_PROGBITS || (flags & SHF_WRITE) ||
                 !inside(range, (TfArmRange){pc, (uint64_t)pc + width})) return false;
@@ -75,7 +86,8 @@ static bool restore_loads(TfArmInplace *out, const Elf32_Shdr *sections, unsigne
             return false;
     }
     uint64_t packed_bss = GUINT32_FROM_LE(data->p_memsz) - GUINT32_FROM_LE(data->p_filesz);
-    if (!out->code_sections->len || !writable || !packed_bss || file_end != first_bss ||
+    if (!out->code_sections->len || !writable || !packed_bss ||
+        first_bss == UINT64_MAX || file_end > first_bss ||
         memory_end - file_end != packed_bss || memory_end > out->stub.start ||
         file_end <= out->data.start) return false;
 
@@ -116,22 +128,27 @@ static bool plan(int fd, uint64_t disk_size, uint32_t pc, unsigned width, TfArmI
         uint64_t off = GUINT32_FROM_LE(ph.p_offset), va = GUINT32_FROM_LE(ph.p_vaddr);
         uint64_t filesz = GUINT32_FROM_LE(ph.p_filesz), memsz = GUINT32_FROM_LE(ph.p_memsz);
         uint32_t flags = GUINT32_FROM_LE(ph.p_flags);
-        if (!filesz || off + filesz > disk_size || va + memsz > (UINT64_C(1) << 32)) return false;
-        if (!off && !text_pos && (flags | PF_W) == (PF_R | PF_W | PF_X) && memsz == filesz) {
-            text = ph;
-            text_pos = pos;
-            out->text = (TfArmRange){va, va + filesz};
-        } else if (off && !data_pos && flags == (PF_R | PF_W | PF_X) && pc >= va && pc < va + filesz) {
+        if (off + filesz > disk_size || va + memsz > (UINT64_C(1) << 32)) return false;
+        if (!off && filesz >= header_size) {
+            if (out->header_load.end) return false;
+            out->header_load = (TfArmRange){va, va + filesz};
+        }
+        if (!(flags & PF_X)) continue;
+        if (inside((TfArmRange){va, va + filesz}, (TfArmRange){pc, (uint64_t)pc + width})) {
+            if (!off || data_pos || flags != (PF_R | PF_W | PF_X)) return false;
             data = ph;
             data_pos = pos;
             out->data = (TfArmRange){va, va + memsz};
         } else {
-            return false;
+            if (text_pos || !filesz || memsz != filesz ||
+                (flags | PF_W) != (PF_R | PF_W | PF_X)) return false;
+            text = ph;
+            text_pos = pos;
+            out->text = (TfArmRange){va, va + filesz};
         }
     }
-    TfElfImage checked;
-    if (!text_pos || !data_pos || out->text.end > out->data.start ||
-        !tf_elf_arm_payload(out->packed_header, out->text.start, entry, width, &checked))
+    if (!out->header_load.end || !text_pos || !data_pos || out->text.end > out->data.start ||
+        !tf_elf_arm_payload(out->packed_header, out->header_load.start, entry, width, &out->layout))
         return false;
 
     Elf32_Shdr *sections = g_try_new(Elf32_Shdr, shnum);

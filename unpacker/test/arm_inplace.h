@@ -9,7 +9,8 @@ typedef struct {
 } TfArmRange;
 
 typedef struct {
-    TfArmRange text, data, stub;
+    TfArmRange header_load, text, data, stub;
+    TfElfImage layout;
     GArray *code_sections;
     size_t header_size;
     uint8_t packed_header[TF_ELF_I386_PAGE_SIZE], rebuilt_header[TF_ELF_I386_PAGE_SIZE];

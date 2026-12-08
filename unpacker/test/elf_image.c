@@ -160,9 +160,11 @@ static bool static_elf32(const uint8_t *page, uint64_t base, uint64_t entry, uns
         const uint64_t filesz = number(ph + 16, 4, false), memsz = number(ph + 20, 4, false);
         const uint32_t flags = (uint32_t)number(ph + 24, 4, false);
         const uint64_t align = number(ph + 28, 4, false);
+        /* Fixed qemu-arm mappings use the guest page offset even when p_align is larger. */
         if (filesz > memsz || offset + filesz > limit || addr + memsz > limit ||
             flags & ~(PF_R | PF_W | PF_X) || addr % page_size != offset % page_size ||
-            (align > 1 && ((align & (align - 1)) || addr % align != offset % align)))
+            (align > 1 && ((align & (align - 1)) ||
+                           (machine != EM_ARM && addr % align != offset % align))))
             return false;
         if (!memsz)
             continue;

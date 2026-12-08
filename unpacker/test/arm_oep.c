@@ -109,7 +109,9 @@ static void init_inplace(uint32_t pc, unsigned width) {
     g_autofree char *path = (char *)qemu_plugin_path_to_binary();
     if (!tf_arm_inplace_read(path, pc, width, &inplace)) return;
     size_t size = inplace.text.end - inplace.text.start;
-    if (size > (uint64_t)MAX_SHADOW_PAGES * PAGE || !(initial_text = g_try_malloc(size))) {
+    if (!qemu_plugin_read_memory_vaddr(inplace.header_load.start, buffer, inplace.header_size) ||
+        buffer->len != inplace.header_size || memcmp(buffer->data, inplace.packed_header, inplace.header_size) ||
+        size > (uint64_t)MAX_SHADOW_PAGES * PAGE || !(initial_text = g_try_malloc(size))) {
         discard_inplace();
         return;
     }
@@ -122,17 +124,18 @@ static void init_inplace(uint32_t pc, unsigned width) {
         memcpy(initial_text + pos, buffer->data, take);
         pos += take;
     }
-    if (memcmp(initial_text, inplace.packed_header, inplace.header_size)) {
-        discard_inplace();
-        return;
-    }
     text_history = (Mapping){.base = inplace.text.start, .end = inplace.text.end, .pages = new_history()};
 }
 
 static void invalidate_inplace(uint64_t start, uint64_t end) {
-    if (text_history.pages && ((start < inplace.text.end && inplace.text.start < end) ||
-                               (start < inplace.data.end && inplace.data.start < end)))
-        discard_inplace();
+    if (!text_history.pages) return;
+    for (size_t i = 0; i < inplace.layout.load_count; i++) {
+        const TfElfLoad *load = &inplace.layout.loads[i];
+        if (start < load->address + load->memory_size && load->address < end) {
+            discard_inplace();
+            return;
+        }
+    }
 }
 
 static Mapping *mapping_at(uint64_t address) {
@@ -228,9 +231,9 @@ static const char *capture_image(const Candidate *candidate) {
     bool found = false;
     uint32_t entry = candidate->pc | ((candidate->cpsr & 32) != 0);
     if (candidate->rewritten.end) {
-        if (!tf_elf_arm_payload(inplace.rebuilt_header, inplace.text.start, entry, candidate->size, &layout) ||
-            !qemu_plugin_read_memory_vaddr(inplace.text.start, buffer, MIN(PAGE, inplace.text.end - inplace.text.start)) ||
-            buffer->len != MIN(PAGE, inplace.text.end - inplace.text.start) ||
+        size_t take = MIN(PAGE, inplace.header_load.end - inplace.header_load.start);
+        if (!tf_elf_arm_payload(inplace.rebuilt_header, inplace.header_load.start, entry, candidate->size, &layout) ||
+            !qemu_plugin_read_memory_vaddr(inplace.header_load.start, buffer, take) || buffer->len != take ||
             memcmp(buffer->data, inplace.packed_header, inplace.header_size)) return "inplace_header_changed";
         memcpy(header_page, buffer->data, buffer->len);
         found = true;

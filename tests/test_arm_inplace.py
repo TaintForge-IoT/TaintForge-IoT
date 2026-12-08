@@ -26,6 +26,27 @@ SECTIONS {
 }
 """
 
+SPLIT_LOADS = """
+ENTRY(_start)
+PHDRS {
+  header PT_LOAD FILEHDR PHDRS FLAGS(4); code PT_LOAD FLAGS(7);
+  kept PT_LOAD FLAGS(6); data PT_LOAD FLAGS(7);
+}
+SECTIONS {
+  . = 0x12000 + SIZEOF_HEADERS;
+  .ro (READONLY) : { LONG(0x12345678) } :header
+  . = 0x18000;
+  .one : { *(.body) } :code
+  . = 0x21000;
+  .keep : { LONG(0x87654321) } :kept
+  . = 0x26000;
+  .two : { *(.data) } :data
+  .zero ALIGN(16) (NOLOAD) : { *(.bss) } :data
+  . = ALIGN(0x1000);
+  .three : { *(.stage) } :data
+}
+"""
+
 
 class ArmInplaceTests(unittest.TestCase):
     @classmethod
@@ -42,9 +63,9 @@ class ArmInplaceTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.work = Path(temp.name)
-        (self.work / "layout.ld").write_text(SCRIPT)
 
-    def guest(self, mode=0, scenario=0, *, remove_sections=False, invalid_extent=False):
+    def guest(self, mode=0, scenario=0, *, remove_sections=False, invalid_extent=False, split=False):
+        (self.work / "layout.ld").write_text(SPLIT_LOADS if split else SCRIPT)
         source = Path(__file__).with_name("arm_inplace.S")
         subprocess.run([self.assembler, "--defsym", f"mode={mode}", "--defsym", f"scenario={scenario}",
                         "-o", "guest.o", source], cwd=self.work, check=True)
@@ -56,10 +77,13 @@ class ArmInplaceTests(unittest.TestCase):
         entsize, count = struct.unpack_from("<HH", data, 42)
         loads = [pos for pos in range(phoff, phoff + entsize * count, entsize)
                  if struct.unpack_from("<I", data, pos)[0] == 1]
-        self.assertEqual(len(loads), 2)
-        # Keep the pre-existing eight zero-fill bytes at the end of the expanded LOAD.
-        filesz, = struct.unpack_from("<I", data, loads[1] + 16)
-        struct.pack_into("<I", data, loads[1] + 20, filesz + (9 if invalid_extent else 8))
+        self.assertEqual(len(loads), 4 if split else 2)
+        if split:
+            struct.pack_into("<I", data, loads[0] + 28, 0x10000)
+        # The split fixture aligns its eight-byte BSS twelve bytes past initialized data.
+        tail = 20 if split else 8
+        filesz, = struct.unpack_from("<I", data, loads[-1] + 16)
+        struct.pack_into("<I", data, loads[-1] + 20, filesz + tail + int(invalid_extent))
         if remove_sections:
             data[32:36] = bytes(4)
             data[46:52] = bytes(6)
@@ -99,6 +123,50 @@ class ArmInplaceTests(unittest.TestCase):
                 event, image = self.observe(self.guest(scenario=scenario))
                 self.assertEqual((event["status"], event["selected_oep"]), ("no_candidate", None))
                 self.assertFalse(image.exists())
+
+    def test_separate_header_and_preserved_load(self):
+        packed = self.guest(split=True)
+        original_layout = ElfImage(packed)
+        event, path = self.observe(packed)
+        self.assertEqual((event["status"], event["image_status"]), ("selected", "rebuilt"))
+        rebuilt = ElfImage(path)
+        self.assertEqual(len(check_entry(event, rebuilt)), 4)
+        self.assertEqual((rebuilt.target.entry_point, event["verified_store_bytes"]), (0x18004, 16))
+        self.assertEqual([s.flags for s in rebuilt.segments], [4, 5, 6, 6])
+        for i in (0, 2):
+            self.assertEqual(rebuilt.segments[i], original_layout.segments[i])
+        kept = rebuilt.segments[2]
+        self.assertEqual(rebuilt.data[kept.offset:kept.offset + kept.file_size], struct.pack("<I", 0x87654321))
+        self.assertEqual((rebuilt.segments[3].file_size, rebuilt.segments[3].memory_size, event["bss_bytes"]),
+                         (4, 24, 20))
+        self.assertEqual(subprocess.run([self.qemu, path], timeout=10).returncode, 42)
+
+    def test_split_load_partial_rewrite_and_bad_tail(self):
+        for kwargs in ({"scenario": 1}, {"invalid_extent": True}):
+            with self.subTest(kwargs=kwargs):
+                event, path = self.observe(self.guest(split=True, **kwargs))
+                self.assertEqual((event["status"], event["selected_oep"]), ("no_candidate", None))
+                self.assertFalse(path.exists())
+
+    def test_split_load_rejects_bad_metadata(self):
+        for field in ("alignment", "section_offset"):
+            with self.subTest(field=field):
+                guest = self.guest(split=True)
+                data = bytearray(guest.read_bytes())
+                if field == "alignment":
+                    phoff, = struct.unpack_from("<I", data, 28)
+                    struct.pack_into("<I", data, phoff + 28, 0x3000)
+                else:
+                    shoff, = struct.unpack_from("<I", data, 32)
+                    size, count = struct.unpack_from("<HH", data, 46)
+                    kept = next(p for p in range(shoff, shoff + count * size, size)
+                                if struct.unpack_from("<I", data, p + 12)[0] == 0x21000)
+                    offset, = struct.unpack_from("<I", data, kept + 16)
+                    struct.pack_into("<I", data, kept + 16, offset + 1)
+                guest.write_bytes(data)
+                event, path = self.observe(guest)
+                self.assertEqual((event["status"], event["selected_oep"]), ("no_candidate", None))
+                self.assertFalse(path.exists())
 
     def test_missing_sections_and_inconsistent_load(self):
         for kwargs in ({"remove_sections": True}, {"invalid_extent": True}):

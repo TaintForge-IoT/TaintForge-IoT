@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -10,6 +11,32 @@ import unittest
 from taintforge_env.elf_runtime import DependencyResolver, ElfImage, ElfRuntimeError, in_sysroot, provision_guest
 from taintforge_env.elf_target import ElfTargetError
 from tests.elf_fixture import write_elf
+
+
+class LoadAlignmentTests(unittest.TestCase):
+    def image(self, *, arch="arm", pie=False, address=0x08048000, align=0x10000,
+              filesz=4, memsz=4, extra=0):
+        with tempfile.TemporaryDirectory() as name:
+            path = write_elf(Path(name) / "guest", arch=arch, pie=pie)
+            data = bytearray(path.read_bytes())
+            struct.pack_into("<I", data, 28, len(data))
+            struct.pack_into("<H", data, 44, 2)
+            data.extend(struct.pack("<8I", 1, 0, address, address, filesz, memsz, 5, align))
+            interp = b"/ld.so\0" if extra == 3 else b""
+            data.extend(struct.pack("<8I", extra, len(data) + 32, 0, 0, len(interp), len(interp), 4, 1))
+            path.write_bytes(data + interp)
+            return ElfImage(path)
+
+    def test_arm_static_page_congruence(self):
+        load = self.image().segments[0]
+        self.assertEqual((load.offset, load.address, load.alignment), (0, 0x08048000, 0x10000))
+        for kwargs in ({"arch": "i386"}, {"pie": True}, {"extra": 2}, {"extra": 3},
+                       {"address": 0x08048004}, {"align": 0x3000}, {"filesz": 5},
+                       {"address": 0xfffff000, "memsz": 0x1001}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ElfRuntimeError):
+                self.image(**kwargs)
+        with self.assertRaisesRegex(ElfRuntimeError, "file bounds"):
+            self.image(filesz=4096, memsz=4096)
 
 
 @unittest.skipUnless(platform.machine() == "x86_64" and shutil.which("gcc") and shutil.which("ld"), "x86-64 ELF toolchain required")

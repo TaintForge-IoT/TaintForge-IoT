@@ -50,9 +50,19 @@ class ElfImage:
                 kind, flags, offset, address, _, file_size, memory_size, alignment = struct.unpack_from(self.order + "II6Q", self.data, at)
             if offset + file_size > len(self.data):
                 raise ElfRuntimeError(f"ELF segment exceeds file bounds: {self.path}")
-            if kind == 1 and (file_size > memory_size or (alignment > 1 and (alignment & (alignment - 1) or offset % alignment != address % alignment))):
-                raise ElfRuntimeError("invalid PT_LOAD extent or alignment")
             self.segments.append(Segment(kind, flags, offset, address, file_size, memory_size, alignment))
+
+        # qemu-arm maps fixed-address static ELF32 loads at 4 KiB guest-page offsets.
+        arm_exec = (self.target.arch == "arm" and self.word == 4 and self.order == "<"
+                    and self.target.file_type_id == 2 and not any(s.kind in (2, 3) for s in self.segments))
+        for s in self.segments:
+            if s.kind != 1:
+                continue
+            modulus = 4096 if arm_exec else max(1, s.alignment)
+            if (s.file_size > s.memory_size or s.alignment & (s.alignment - 1)
+                    or s.address % modulus != s.offset % modulus
+                    or (arm_exec and s.address + s.memory_size > (1 << 32))):
+                raise ElfRuntimeError("invalid PT_LOAD extent or alignment")
 
     def offset_for(self, address: int, size: int) -> int:
         matches = {s.offset + address - s.address for s in self.segments
