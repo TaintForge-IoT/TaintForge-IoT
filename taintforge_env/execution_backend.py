@@ -157,32 +157,43 @@ class ExecutionBackendResolver:
                 f"rootfs: {target.interpreter}"
             )
 
-        if "phase1" in runtime:
+        cold_arm = "arm_cold" in runtime
+        if "phase1" in runtime or cold_arm:
             from .elf_runtime import in_sysroot
             from .unified_runtime import verify_bundle
             try:
-                config = runtime["phase1"]
+                config = runtime["arm_cold" if cold_arm else "phase1"]
                 if not isinstance(config, dict) or not isinstance(config.get("bundle_path"), str) or not isinstance(config.get("bundle_sha256"), str):
-                    raise ExecutionBackendError("phase1 requires a bound analyzer runtime bundle")
+                    raise ExecutionBackendError("expected a bound runtime bundle")
                 bundle = Path(config["bundle_path"])
                 if not bundle.is_absolute() or bundle.resolve() != bundle:
                     raise ExecutionBackendError("analyzer bundle path must be absolute and canonical")
-                manifest = verify_bundle(bundle, config["bundle_sha256"])
-                if target.arch != "i386" or manifest["host_arch"] != self.host_arch:
-                    raise ExecutionBackendError("Phase 1 v1 requires an i386 guest and a matching host analyzer bundle")
+                if cold_arm:
+                    from . import arm_cold
+                    manifest = arm_cold.verify_bundle(bundle, config["bundle_sha256"])
+                    rebuilt = runtime.get("rebuilt_input", {})
+                    if ("phase1" in runtime or runtime.get("network_mode") != "none" or target.arch != "arm"
+                            or rebuilt.get("architecture") != "arm" or rebuilt.get("rebuilt_sha256") != target.sha256):
+                        raise ExecutionBackendError("ARM cold execution requires the verified rebuilt ELF and offline profile")
+                else:
+                    manifest = verify_bundle(bundle, config["bundle_sha256"])
+                    if target.arch != "i386":
+                        raise ExecutionBackendError("Phase 1 v1 requires an i386 guest")
+                if manifest["host_arch"] != self.host_arch:
+                    raise ExecutionBackendError("emulator bundle host architecture differs")
                 if _sha256_file(in_sysroot(root, guest_binary)) != target.sha256:
                     raise ExecutionBackendError("guest launch ELF differs from the bound original binary")
                 if (root / _RESERVED_INTERNAL_DIR.lstrip("/")).exists() or (root / _RESERVED_INTERNAL_DIR.lstrip("/")).is_symlink():
                     raise ExecutionBackendError("execution rootfs contains reserved runner path /__taintforge")
                 qemu = bundle / manifest["qemu"]
-                return ExecutionPlan(backend=ExecutionBackendKind.QEMU_PLUGIN,
+                return ExecutionPlan(backend=ExecutionBackendKind.QEMU_USER if cold_arm else ExecutionBackendKind.QEMU_PLUGIN,
                     trace_backend=TraceBackend.QEMU_STRACE, host_arch=self.host_arch,
                     target=target, guest_binary=guest_binary, guest_interpreter=target.interpreter,
-                    qemu_binary_name="qemu-i386", qemu_host_path=str(qemu),
-                    qemu_host_sha256=_sha256_file(qemu), qemu_guest_path="/__taintforge/bin/qemu-i386",
+                    qemu_binary_name=qemu.name, qemu_host_path=str(qemu),
+                    qemu_host_sha256=_sha256_file(qemu), qemu_guest_path="/__taintforge/" + manifest["qemu"],
                     analyzer_bundle_path=str(bundle), analyzer_bundle_sha256=manifest["bundle_sha256"])
             except (OSError, ValueError, RuntimeError) as exc:
-                raise ExecutionBackendError(f"invalid Phase 1 execution backend: {exc}") from exc
+                raise ExecutionBackendError(f"invalid emulator execution backend: {exc}") from exc
 
         native_compatible = _native_compatible(
             self.host_arch,

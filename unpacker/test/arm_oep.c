@@ -53,6 +53,10 @@ typedef struct {
     TfArmRange rewritten;
     uint32_t changed;
     uint8_t before[4];
+    bool sectionless;
+    unsigned successor_size;
+    TfArmRange changed_range;
+    char rewritten_sha256[65];
 } Candidate;
 
 static GArray *maps;
@@ -98,10 +102,12 @@ static GHashTable *new_history(void) {
 static TfArmInplace inplace;
 static Mapping text_history;
 static uint8_t *initial_text;
+static TfArmRange text_writes;
 
 static void discard_inplace(void) {
     g_clear_pointer(&text_history.pages, g_hash_table_unref);
     g_clear_pointer(&initial_text, g_free);
+    text_writes = (TfArmRange){0};
     g_clear_pointer(&inplace.code_sections, g_array_unref);
 }
 
@@ -213,6 +219,11 @@ static void store(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, void 
         if (!m || !m->pages) continue;
         Store *s = byte_at(m, addr + i, true);
         if (!s) return;
+        if (m == &text_history && inplace.sectionless) {
+            uint64_t address = addr + i;
+            if (!text_writes.end || address < text_writes.start) text_writes.start = address;
+            text_writes.end = MAX(text_writes.end, address + 1);
+        }
         unsigned b = big ? size - 1 - i : i;
         *s = (Store){seq, GPOINTER_TO_UINT(data), (uint8_t)((b < 8 ? lo : hi) >> (8 * (b % 8)))};
     }
@@ -231,6 +242,8 @@ static const char *capture_image(const Candidate *candidate) {
     bool found = false;
     uint32_t entry = candidate->pc | ((candidate->cpsr & 32) != 0);
     if (candidate->rewritten.end) {
+        /* When section headers are absent, rebuilt_header still holds the
+         * packed program headers. Capture their live bytes at the handoff. */
         size_t take = MIN(PAGE, inplace.header_load.end - inplace.header_load.start);
         if (!tf_elf_arm_payload(inplace.rebuilt_header, inplace.header_load.start, entry, candidate->size, &layout) ||
             !qemu_plugin_read_memory_vaddr(inplace.header_load.start, buffer, take) || buffer->len != take ||
@@ -334,18 +347,27 @@ static const char *publish_image(void) {
     return status;
 }
 
-/* Verify the complete executable section while still stopped before its
- * first instruction. A write to a neighbouring byte or a same-value rewrite
- * at entry is insufficient, even when the subsequent branch looks right. */
+/* Stop before the target instruction. With no section table, verify every
+ * byte between the first and last observed text store, including unchanged
+ * edge bytes. A hole or an intervening producer invalidates that span. */
 static bool verify_rewrite(Candidate *c) {
-    for (guint i = 0; i < inplace.code_sections->len; i++) {
-        TfArmRange r = g_array_index(inplace.code_sections, TfArmRange, i);
-        if (r.start <= c->pc && (uint64_t)c->pc + c->size <= r.end) {
-            if (c->rewritten.end) return false;
-            c->rewritten = r;
+    if (inplace.sectionless) {
+        if (text_writes.start < text_history.base + inplace.header_size ||
+            c->pc < text_writes.start || (uint64_t)c->pc + c->size > text_writes.end)
+            return false;
+        c->sectionless = true;
+        c->rewritten = text_writes;
+    } else {
+        for (guint i = 0; i < inplace.code_sections->len; i++) {
+            TfArmRange r = g_array_index(inplace.code_sections, TfArmRange, i);
+            if (r.start <= c->pc && (uint64_t)c->pc + c->size <= r.end) {
+                if (c->rewritten.end) return false;
+                c->rewritten = r;
+            }
         }
+        if (!c->rewritten.end) return false;
     }
-    if (!c->rewritten.end) return false;
+    g_autoptr(GChecksum) digest = c->sectionless ? g_checksum_new(G_CHECKSUM_SHA256) : NULL;
     c->producer = (Stage){.base = inplace.stub.start, .end = inplace.stub.end};
     memcpy(c->before, initial_text + (c->pc - text_history.base), c->size);
     for (uint64_t addr = c->rewritten.start; addr < c->rewritten.end;) {
@@ -356,12 +378,18 @@ static bool verify_rewrite(Candidate *c) {
             const Store *s = &stores[i];
             if (!s->seq || s->seq >= seq || s->writer < inplace.stub.start ||
                 s->writer >= inplace.stub.end || s->value != buffer->data[i]) return false;
-            c->changed += s->value != initial_text[addr + i - text_history.base];
+            if (s->value != initial_text[addr + i - text_history.base]) {
+                if (!c->changed) c->changed_range.start = addr + i;
+                c->changed_range.end = addr + i + 1;
+                c->changed++;
+            }
             if (addr + i >= c->pc && addr + i < (uint64_t)c->pc + c->size)
                 c->bytes[addr + i - c->pc] = *s;
         }
+        if (digest) g_checksum_update(digest, buffer->data, n);
         addr += n;
     }
+    if (digest) g_strlcpy(c->rewritten_sha256, g_checksum_get_string(digest), sizeof(c->rewritten_sha256));
     for (unsigned i = 0; i < c->size; i++)
         if (c->bytes[i].value != c->before[i]) return true;
     return false;
@@ -402,6 +430,18 @@ static void consider(uint32_t pc, unsigned size, bool original_mapping) {
     }
 }
 
+static bool sectionless_successor(const Candidate *c, uint32_t pc, unsigned size) {
+    if (!text_history.pages || pc == c->pc || pc < c->rewritten.start ||
+        (uint64_t)pc + size > c->rewritten.end ||
+        !qemu_plugin_read_memory_vaddr(pc, buffer, size) || buffer->len != size) return false;
+    for (unsigned i = 0; i < size; i++) {
+        const Store *store = byte_at(&text_history, (uint64_t)pc + i, false);
+        if (!store || !store->seq || store->seq >= c->seq || store->writer < c->producer.base ||
+            store->writer >= c->producer.end || store->value != buffer->data[i]) return false;
+    }
+    return true;
+}
+
 static void exec_insn(unsigned cpu, void *data) {
     if (cpu || g_atomic_int_get(&phase) != TRACKING) return;
     uint32_t tag = GPOINTER_TO_UINT(data), pc = tag & ~1u;
@@ -414,8 +454,12 @@ static void exec_insn(unsigned cpu, void *data) {
     if (selected.size && !selected.saw_successor) {
         selected.saw_successor = true;
         selected.successor = pc;
-        if (selected.rewritten.end && (pc < selected.rewritten.start || pc >= selected.rewritten.end))
+        selected.successor_size = size;
+        if (selected.sectionless) {
+            if (!sectionless_successor(&selected, pc, size)) ambiguous = true;
+        } else if (selected.rewritten.end && (pc < selected.rewritten.start || pc >= selected.rewritten.end)) {
             ambiguous = true;
+        }
     }
     if (unmap_seq && pc != next_pc) {
         handoffs++;
@@ -425,6 +469,8 @@ static void exec_insn(unsigned cpu, void *data) {
     if (text_history.pages && prev_pc >= inplace.stub.start && prev_pc < inplace.stub.end &&
         (pc < inplace.stub.start || pc >= inplace.stub.end)) {
         handoffs++;
+        if (selected.sectionless && pc != selected.pc && pc >= text_history.base && pc < text_history.end)
+            ambiguous = true;
         if (pc != next_pc) consider(pc, size, true);
         if (!selected.rewritten.end) discard_inplace();
     }
@@ -496,7 +542,7 @@ static void syscall_in(qemu_plugin_id_t id, unsigned cpu, int64_t n, uint64_t a,
     /* The exit observer used by --follow-fork accounts for processes only. */
     if (fork_channel < 0 && thread_clone(n, a)) {
         if (state != TRACKING) return;
-        if (!cpu && selected.saw_successor && !ambiguous && (!image_path || image_bytes)) {
+        if (!cpu && selected.saw_successor && !ambiguous && (!image_path || image_bytes || selected.sectionless)) {
             g_atomic_int_compare_and_exchange(&phase, TRACKING, THREAD_PENDING);
             return;
         }
@@ -658,6 +704,10 @@ static void syscall_out(qemu_plugin_id_t id, unsigned cpu, int64_t n, int64_t re
 static void finish(qemu_plugin_id_t id, void *data) {
     (void)id; (void)data;
     if (getpid() != owner) return;
+    /* Concurrent exit_group calls can each enter QEMU's user-mode atexit
+     * callback. Both must wait for the same completed image and report. */
+    static gsize finished;
+    if (!g_once_init_enter(&finished)) return;
     int state = g_atomic_int_get(&phase);
     bool incomplete = state == UNSUPPORTED || state == THREAD_PENDING || g_atomic_int_get(&pending_clone3);
     const char *status = incomplete ? "unsupported_profile" :
@@ -675,12 +725,17 @@ static void finish(qemu_plugin_id_t id, void *data) {
                 c->pc | thumb, c->pc, thumb ? "thumb" : "arm", c->cpsr, c->branch, c->seq,
                 c->successor, c->producer.base, c->producer.end);
         if (c->rewritten.end) {
-            fprintf(report, ",\"backing\":\"initial_elf_text\",\"rewritten_range\":[\"0x%" PRIx64
+            fprintf(report, ",\"backing\":\"%s\",\"rewritten_range\":[\"0x%" PRIx64
                     "\",\"0x%" PRIx64 "\"],\"verified_store_bytes\":%" PRIu64
-                    ",\"changed_bytes\":%u,\"entry_before\":\"", c->rewritten.start, c->rewritten.end,
+                    ",\"changed_bytes\":%u,\"entry_before\":\"", c->sectionless ? "initial_elf_write_span" : "initial_elf_text",
+                    c->rewritten.start, c->rewritten.end,
                     c->rewritten.end - c->rewritten.start, c->changed);
             for (unsigned i = 0; i < c->size; i++) fprintf(report, "%02x", c->before[i]);
             fputc('"', report);
+            if (c->sectionless)
+                fprintf(report, ",\"changed_range\":[\"0x%" PRIx64 "\",\"0x%" PRIx64
+                        "\"],\"rewritten_sha256\":\"%s\",\"successor_size\":%u",
+                        c->changed_range.start, c->changed_range.end, c->rewritten_sha256, c->successor_size);
         } else {
             fprintf(report, ",\"unmap_seq\":%" PRIu64 ",\"retired_range\":[\"0x%" PRIx64
                     "\",\"0x%" PRIx64 "\"],\"writer_unmap_seq\":%" PRIu64 ",\"backing\":\"%s\"",
@@ -702,9 +757,11 @@ static void finish(qemu_plugin_id_t id, void *data) {
         if (strcmp(status, "selected")) image_status = "no_selected_oep";
         else if (image_bytes) image_status = publish_image();
         fprintf(report, ",\"image_status\":\"%s\"", image_status);
-        if (strcmp(image_status, "rebuilt") == 0)
+        if (strcmp(image_status, "rebuilt") == 0) {
             fprintf(report, ",\"image_size\":%zu,\"load_count\":%zu,\"bss_bytes\":%zu",
                     image_size, image_loads, image_bss);
+            if (selected.sectionless) fputs(",\"layout_source\":\"packed_program_headers\"", report);
+        }
         g_free(image_bytes);
         g_free(image_path);
     }
@@ -720,6 +777,7 @@ static void finish(qemu_plugin_id_t id, void *data) {
     g_hash_table_unref(fds);
     g_byte_array_unref(buffer);
     g_free(report_path);
+    g_once_init_leave(&finished, 1);
 }
 
 int tf_arm_oep_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, char **argv) {

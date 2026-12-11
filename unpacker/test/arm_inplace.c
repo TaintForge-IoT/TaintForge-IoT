@@ -107,12 +107,15 @@ static bool plan(int fd, uint64_t disk_size, uint32_t pc, unsigned width, TfArmI
     uint32_t entry = GUINT32_FROM_LE(eh.e_entry);
     uint64_t phoff = GUINT32_FROM_LE(eh.e_phoff), shoff = GUINT32_FROM_LE(eh.e_shoff);
     unsigned phnum = GUINT16_FROM_LE(eh.e_phnum), shnum = GUINT16_FROM_LE(eh.e_shnum);
+    unsigned shentsize = GUINT16_FROM_LE(eh.e_shentsize);
+    bool sectionless = !shoff && !shnum && eh.e_shstrndx == 0 &&
+                       (!shentsize || shentsize == sizeof(Elf32_Shdr));
     uint64_t header_size = phoff + phnum * sizeof(Elf32_Phdr);
     if ((entry & ~1u) != pc || !phnum || phoff < sizeof(eh) ||
         GUINT16_FROM_LE(eh.e_phentsize) != sizeof(Elf32_Phdr) ||
-        header_size > sizeof(out->packed_header) || !shnum || shnum > 4096 ||
-        GUINT16_FROM_LE(eh.e_shentsize) != sizeof(Elf32_Shdr) || shoff < header_size ||
-        shoff + shnum * sizeof(Elf32_Shdr) > disk_size ||
+        header_size > sizeof(out->packed_header) ||
+        (!sectionless && (!shnum || shnum > 4096 || shentsize != sizeof(Elf32_Shdr) ||
+                          shoff < header_size || shoff + shnum * sizeof(Elf32_Shdr) > disk_size)) ||
         !read_at(fd, 0, out->packed_header, header_size) ||
         memcmp(out->packed_header, &eh, sizeof(eh))) return false;
     out->header_size = header_size;
@@ -151,6 +154,12 @@ static bool plan(int fd, uint64_t disk_size, uint32_t pc, unsigned width, TfArmI
         !tf_elf_arm_payload(out->packed_header, out->header_load.start, entry, width, &out->layout))
         return false;
 
+    if (sectionless) {
+        if (out->layout.load_count != 2 || out->header_load.start != out->text.start) return false;
+        out->sectionless = true;
+        out->stub = (TfArmRange){out->data.start, out->data.start + GUINT32_FROM_LE(data.p_filesz)};
+        return true;
+    }
     Elf32_Shdr *sections = g_try_new(Elf32_Shdr, shnum);
     if (!sections) return false;
     bool ok = read_at(fd, shoff, sections, shnum * sizeof(*sections)) &&

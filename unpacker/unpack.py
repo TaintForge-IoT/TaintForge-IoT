@@ -42,6 +42,7 @@ except ImportError:
 
 STATUS = 'PASS_WITH_OBSERVED_IMAGE_AND_SELECTED_CASE_EQUIVALENCE'
 ARM_STATUS = 'PASS_WITH_ARM32_IMAGE_AND_SELECTED_CASE_EQUIVALENCE'
+ARM_PACKED_LAYOUT_STATUS = 'PASS_WITH_ARM32_PACKED_LAYOUT_AND_SELECTED_CASE_EQUIVALENCE'
 FORK_STATUS = 'PASS_WITH_PROCESS_SCOPED_IMAGE_AND_SELECTED_CASE_EQUIVALENCE'
 MAX_INPUT_ELF = 16 * 1024**2
 CAPTURE_EXTRAS = ('tf-capture=entry', 'tf-max-capture-bytes=67108864',
@@ -404,13 +405,21 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             entry_fields = dict(architecture='arm', isa=report['isa'], entry=int(report['selected_oep'], 16),
                                 runtime_pc=int(report['runtime_pc'], 16), capture_trace_seq=report['exec_seq'],
                                 observed_capture_bytes=reconstruction['observed_bytes'])
-            inplace = report.get('backing') == 'initial_elf_text'
-            if inplace:
-                scope = dict(scope, reconstruction_scope='Static ARM32 ELF with observed load bytes and PT_LOAD '
-                             'extents and permissions inferred from the packed ELF section table.')
+            status = ARM_STATUS
+            backing = report.get('backing')
+            if backing in ('initial_elf_text', 'initial_elf_write_span'):
                 entry_fields.update(rewritten_range=report['rewritten_range'],
                                     verified_store_bytes=report['verified_store_bytes'])
+            if backing == 'initial_elf_text':
+                scope = dict(scope, reconstruction_scope='Static ARM32 ELF with observed load bytes and PT_LOAD '
+                             'extents and permissions inferred from the packed ELF section table.')
+            elif backing == 'initial_elf_write_span':
+                status = ARM_PACKED_LAYOUT_STATUS
+                entry_fields['layout_source'] = reconstruction['layout_source']
+                scope = dict(scope, reconstruction_scope='Static ARM32 ELF with the packed program headers '
+                             'and PT_LOAD bytes observed at the selected entry.')
         else:
+            status = FORK_STATUS if follow_fork else STATUS
             token = uuid.uuid4().hex
             run = Phase1Run(runtime, 'unpack-' + token, 'attempt-1', 'analysis-' + token,
                             output / 'capture')
@@ -558,7 +567,6 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                 and file_digest(runtime.plugin) == runtime.plugin_sha256
                 and file_digest(runtime.manifest) == runtime.manifest_sha256,
                 'IDENTITY_CHANGED', 'Selected host runtime changed during execution')
-        status = ARM_STATUS if arm else (FORK_STATUS if follow_fork else STATUS)
         summary = dict(schema_version=1, status=status, errors=[], **scope,
             packed_sha256=packed_sha256, rebuilt_sha256=artifact_hashes['rebuilt'], guest_argv0=argv0,
             **entry_fields, capture_case_id=cases[0]['id'],
@@ -576,7 +584,7 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             fresh_process_per_execution=True,
             scope='Observed selected candidate image and equivalence on the supplied finite case set under the selected trusted QEMU/plugin. No formal OEP theorem is established.')
         if arm:
-            summary.update(observed_program_headers_preserved=not inplace,
+            summary.update(observed_program_headers_preserved=backing != 'initial_elf_text',
                            original_program_headers_recovered=True if oracle is not None else None,
                            elf_flags=reconstruction['elf_flags'], bss_bytes=reconstruction['bss_bytes'],
                            output_limit_bytes=arm_image.OUTPUT_LIMIT)

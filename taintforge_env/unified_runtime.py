@@ -198,7 +198,7 @@ def build_bundle(destination: Path, *, qemu: Path, plugin: Path, capsule_probe: 
     return verify_bundle(destination, manifest["bundle_sha256"])
 
 
-def verify_bundle(directory: Path, expected: str | None = None) -> dict:
+def verified_inventory(directory: Path, expected: str | None, kind: str) -> tuple[dict, set]:
     if directory.is_symlink() or not directory.is_dir():
         raise UnifiedRuntimeError("analyzer runtime bundle must be a regular directory")
     manifest_path = directory / "bundle.json"
@@ -209,7 +209,7 @@ def verify_bundle(directory: Path, expected: str | None = None) -> dict:
         raise UnifiedRuntimeError("invalid analyzer bundle manifest object")
     unsigned = {key: value for key, value in manifest.items() if key != "bundle_sha256"}
     digest = canonical_hash(unsigned)
-    if manifest.get("schema_version") != 1 or manifest.get("kind") != "phase1-qemu-bundle" or manifest.get("bundle_sha256") != digest or (expected is not None and expected != digest):
+    if manifest.get("schema_version") != 1 or manifest.get("kind") != kind or manifest.get("bundle_sha256") != digest or (expected is not None and expected != digest):
         raise UnifiedRuntimeError("analyzer runtime bundle identity mismatch")
     files = manifest.get("files")
     if not isinstance(files, list) or not 1 <= len(files) <= 260:
@@ -236,6 +236,11 @@ def verify_bundle(directory: Path, expected: str | None = None) -> dict:
             actual.add(path.relative_to(directory).as_posix())
     if actual != names | {"bundle.json"}:
         raise UnifiedRuntimeError("analyzer bundle contains unbound files")
+    return manifest, names
+
+
+def verify_bundle(directory: Path, expected: str | None = None) -> dict:
+    manifest, names = verified_inventory(directory, expected, "phase1-qemu-bundle")
     if manifest.get("qemu") != "bin/qemu-i386" or manifest.get("loader") != "bin/loader" or manifest.get("target_arch") != "i386":
         raise UnifiedRuntimeError("unsupported analyzer runtime profile")
     for role in ("qemu", "loader", "plugin"):

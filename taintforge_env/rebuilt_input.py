@@ -1,5 +1,7 @@
 """Import a completed unpack run as the executable for environment synthesis."""
 from contextlib import ExitStack, contextmanager
+import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -9,9 +11,11 @@ import stat
 import tempfile
 
 from unpacker.mvp.ct_elf import MAX_BYTES
-from unpacker.unpack import FORK_STATUS, MAX_INPUT_ELF, STATUS, private_fork_transition
-from unpacker.unpack_process import compare_results, validate_cases
+from unpacker import arm_image
+from unpacker.unpack import ARM_PACKED_LAYOUT_STATUS, ARM_STATUS, FORK_STATUS, MAX_INPUT_ELF, STATUS, private_fork_transition
+from unpacker.unpack_process import check_expected, compare_results, validate_cases
 
+from .elf_runtime import ElfImage
 from .elf_target import inspect_elf_target
 from .phase1_runtime import iter_phase1_events
 
@@ -264,16 +268,84 @@ def _verify_fork_replays(root_fd, index, runs, selection):
             if name == "rebuilt" and set(exits) != {"parent"}:
                 raise ValueError("cold rebuilt replay requires one root process")
             case = f"runs/case-{index:03d}/{name}/{repeat}"
-            saved = _json(root_fd, case + "/result.json")
-            if row != saved:
-                raise ValueError(f"comparison differs from the saved {name} replay")
-            for channel in ("stdout", "stderr"):
-                size = row[channel + "_bytes"]
-                if _digest(root_fd, f"{case}/{channel}", size, expected_size=size) != row[channel + "_sha256"]:
-                    raise ValueError(f"{name} replay {channel} differs from its saved bytes")
+            _verify_saved_run(root_fd, case, row)
 
 
-def _install_image(root_fd, destination, summary, rebuild):
+def _verify_saved_run(root_fd, case, row):
+    if row != _json(root_fd, case + "/result.json"):
+        raise ValueError(f"comparison differs from the saved replay: {case}")
+    for channel in ("stdout", "stderr"):
+        size = row[channel + "_bytes"]
+        if _digest(root_fd, f"{case}/{channel}", size, expected_size=size) != row[channel + "_sha256"]:
+            raise ValueError(f"{case} replay {channel} differs from its saved bytes")
+
+
+def _arm_replays(root_fd, index, runs, case, argv0):
+    stdin = base64.b64decode(case["stdin_base64"], validate=True)
+    for name, group in runs.items():
+        for repeat, row in enumerate(group):
+            directory = f"runs/case-{index:03d}/{name}/{repeat}"
+            _verify_saved_run(root_fd, directory, row)
+            command = _json(root_fd, directory + "/command.json", limit=16 * 1024**2)
+            args = command.get("argv")
+            if (not isinstance(args, list) or len(args) != 4 + len(case["argv"])
+                    or not isinstance(args[3], str) or args[1] != "-0" or not isinstance(args[2], str) or not args[2]
+                    or "\0" in args[2] or len(os.fsencode(args[2])) > 4096
+                    or Path(args[3]).name != name + ".elf" or args[4:] != case["argv"]
+                    or command.get("case") != case or (argv0 is not None and args[2] != argv0)):
+                raise ValueError("ARM replay command differs from its input case")
+            argv0 = args[2]
+            if _digest(root_fd, directory + "/stdin.bin", len(stdin), expected_size=len(stdin)) != hashlib.sha256(stdin).hexdigest():
+                raise ValueError("ARM replay stdin differs from its input case")
+            if set(row["output_files"]) != set(case["output_files"]):
+                raise ValueError("ARM replay output file set differs from its input case")
+            for filename, item in row["output_files"].items():
+                if item["present"]:
+                    if _digest(root_fd, directory + "/" + filename, item["bytes"], expected_size=item["bytes"]) != item["sha256"]:
+                        raise ValueError("ARM replay output file differs from its saved bytes")
+                elif _exists(root_fd, directory + "/" + filename):
+                    raise ValueError("unexpected file in saved ARM replay")
+            check_expected(case, row, name)
+    return argv0
+
+
+def _check_arm_image(root_fd, binary, summary, rebuild, report, verification):
+    budget = summary.get("capture_budget_bytes")
+    if type(budget) is not int or not 1 <= budget <= 64 * 1024**2:
+        raise ValueError("invalid ARM capture budget")
+    image = ElfImage(binary)
+    def input_copy(name):
+        snapshot = binary.with_name(name + ".elf")
+        with _artifact(root_fd, f"inputs/{name}.elf", MAX_INPUT_ELF) as (source, size), snapshot.open("xb") as out:
+            for chunk in _chunks(source, size):
+                out.write(chunk)
+        if inspect_elf_target(snapshot).sha256 != summary[name + "_sha256"]:
+            raise ValueError(f"{name} input changed during ARM import")
+        return snapshot
+
+    packed = input_copy("packed")
+    verified, metadata = arm_image.capture_metadata(report, image, packed, budget)
+    has_original = "original" in summary["compared_artifacts"]
+    if (summary.get("optional_original_compared") is not has_original
+            or summary.get("original_program_headers_recovered") is not (True if has_original else None)):
+        raise ValueError("ARM reference claim differs from the compared inputs")
+    if has_original:
+        original = input_copy("original")
+        arm_image.check_reference(report, original)
+        arm_image.check_image(binary, original, report)
+    packed_layout = report.get("backing") == "initial_elf_write_span"
+    if (verified != verification or metadata != rebuild or report.get("image_status") != "rebuilt"
+            or (summary["status"] == ARM_PACKED_LAYOUT_STATUS) != packed_layout
+            or summary.get("layout_source") != metadata.get("layout_source")
+            or summary.get("runtime_pc") != int(report["runtime_pc"], 16)
+            or summary.get("capture_trace_seq") != report["exec_seq"]
+            or summary.get("observed_capture_bytes") != metadata["observed_bytes"]
+            or summary.get("isa") != report["isa"] or summary.get("architecture") != "arm"):
+        raise ValueError("ARM capture, reconstructed layout or ISA differs from its receipts")
+    return image.target
+
+
+def _install_image(root_fd, destination, summary, rebuild, *, arm_capture=None):
     destination = destination.absolute()
     with ExitStack() as stack:
         output_fd = stack.enter_context(_artifact_directory(None, destination.anchor))
@@ -283,16 +355,29 @@ def _install_image(root_fd, destination, summary, rebuild):
         # validation so a competing import or a failed write cannot publish part of an ELF.
         with tempfile.TemporaryDirectory(dir=f"/proc/self/fd/{output_fd}", prefix=".tf-rebuilt-") as tmp:
             binary = Path(tmp) / "rebuilt.elf"
-            with _artifact(root_fd, "rebuilt.elf", MAX_BYTES) as (source, size), binary.open("xb") as snapshot:
+            limit = 64 * 1024**2 if arm_capture is not None else MAX_BYTES
+            with _artifact(root_fd, "rebuilt.elf", limit) as (source, size), binary.open("xb") as snapshot:
                 for chunk in _chunks(source, size):
                     snapshot.write(chunk)
-            target = inspect_elf_target(binary)
-            if (target.sha256 != summary["rebuilt_sha256"] or target.arch != "i386" or target.elf_class != 32
-                    or target.endianness != "little" or not target.static or target.file_type_id != 2
-                    or rebuild.get("entry") != hex(target.entry_point) or summary.get("entry") != target.entry_point
-                    or rebuild.get("elf_bytes") != size or summary.get("reconstructed_elf_bytes") != size):
-                raise ValueError("rebuilt ELF identity, entry, size or static i386 profile differs from the receipts")
+            if arm_capture is not None:
+                try:
+                    target = _check_arm_image(root_fd, binary, summary, rebuild, *arm_capture)
+                except (KeyError, IndexError, TypeError, OverflowError) as exc:
+                    raise ValueError("malformed ARM capture metadata") from exc
+            else:
+                target = inspect_elf_target(binary)
+                if (target.arch != "i386" or target.elf_class != 32 or target.endianness != "little"
+                        or not target.static or target.file_type_id != 2 or rebuild.get("entry") != hex(target.entry_point)
+                        or rebuild.get("elf_bytes") != size):
+                    raise ValueError("rebuilt ELF differs from the static i386 profile")
+            if (target.sha256 != summary["rebuilt_sha256"] or summary.get("entry") != target.entry_point
+                    or summary.get("reconstructed_elf_bytes") != size):
+                raise ValueError("rebuilt ELF identity, entry or size differs from the receipts")
             binary.chmod(0o555)
+            # Removing the temporary hard link changes the published inode's ctime.
+            # Hold the directory lock through TemporaryDirectory cleanup so a concurrent
+            # import can verify the existing file with the same strict change checks.
+            fcntl.flock(output_fd, fcntl.LOCK_EX)
             try:
                 os.link(binary, destination.name, dst_dir_fd=output_fd)
             except FileExistsError:
@@ -301,19 +386,22 @@ def _install_image(root_fd, destination, summary, rebuild):
     return target
 
 
-def import_rebuilt(directory: Path, destination: Path) -> dict:
+def import_rebuilt(directory: Path, destination: Path, *, case_id=None) -> dict:
     with _artifact_directory(None, directory.expanduser().resolve(strict=True)) as root_fd:
-        return _import_rebuilt(root_fd, destination)
+        return _import_rebuilt(root_fd, destination, case_id)
 
 
-def _import_rebuilt(root_fd, destination):
+def _import_rebuilt(root_fd, destination, case_id):
     digests = {}
     summary, rebuild, comparisons = (
         _json(root_fd, name + ".json", digests=digests) for name in ("summary", "rebuild", "comparisons"))
     if (not isinstance(summary, dict) or type(summary.get("schema_version")) is not int
-            or summary["schema_version"] != 1 or summary.get("status") not in (STATUS, FORK_STATUS) or summary.get("all_selected_cases_match") is not True):
+            or summary["schema_version"] != 1 or summary.get("status") not in (STATUS, FORK_STATUS, ARM_STATUS, ARM_PACKED_LAYOUT_STATUS) or summary.get("all_selected_cases_match") is not True):
         raise ValueError("a completed unpack run with matching selected cases is required")
-    if not isinstance(rebuild, dict) or rebuild.get("status") != "REBUILT_IMAGE":
+    arm = summary["status"] in (ARM_STATUS, ARM_PACKED_LAYOUT_STATUS)
+    if case_id is not None and not arm:
+        raise ValueError("--rebuilt-case requires an ARM32 unpack run")
+    if not isinstance(rebuild, dict) or (not arm and rebuild.get("status") != "REBUILT_IMAGE"):
         raise ValueError("missing successful reconstruction receipt")
     rebuilt_hash = summary.get("rebuilt_sha256")
     if not isinstance(rebuilt_hash, str) or re.fullmatch(r"[0-9a-f]{64}", rebuilt_hash) is None or rebuild.get("elf_sha256") != rebuilt_hash:
@@ -323,8 +411,8 @@ def _import_rebuilt(root_fd, destination):
         raise ValueError("packed input identity differs from the unpack summary")
 
     selection = None
+    cases = validate_cases(_json(root_fd, "cases.json", digests=digests)) if arm or summary["status"] == FORK_STATUS else None
     if summary["status"] == FORK_STATUS:
-        cases = validate_cases(_json(root_fd, "cases.json", digests=digests))
         selection = _fork_capture(root_fd, summary, rebuild, digests)
     elif "process_capture" in summary or _exists(root_fd, "process-capture.json"):
         raise ValueError("ordinary unpack status conflicts with a process capture")
@@ -336,12 +424,14 @@ def _import_rebuilt(root_fd, destination):
             or not 1 <= len(comparisons) <= 64 or summary.get("cases") != len(comparisons)
             or summary.get("guest_executions") != len(comparisons) * len(artifacts) * 2):
         raise ValueError("incomplete unpack comparisons")
-    if selection and len(cases) != len(comparisons):
+    if cases is not None and len(cases) != len(comparisons):
         raise ValueError("unpack case list and comparison count disagree")
-    if selection and "original" in artifacts:
+    if (selection or arm) and "original" in artifacts:
         if _digest(root_fd, "inputs/original.elf", MAX_INPUT_ELF) != summary.get("original_sha256"):
             raise ValueError("original comparison ELF differs from the unpack summary")
     case_ids = set()
+    argv0 = summary.get("guest_argv0")
+    selected_case = None
     for index, row in enumerate(comparisons):
         if not isinstance(row, dict) or row.get("matched") is not True or not isinstance(row.get("id"), str) or row["id"] in case_ids:
             raise ValueError("invalid or duplicated comparison case")
@@ -351,13 +441,37 @@ def _import_rebuilt(root_fd, destination):
                 or any(not isinstance(group, list) or len(group) != 2 for group in runs.values())
                 or not compare_results([item for group in runs.values() for item in group])):
             raise ValueError("cold execution results differ or are incomplete")
-        if selection:
+        if cases is not None:
             if row["id"] != cases[index]["id"] or (index == 0 and row["id"] != summary.get("capture_case_id")):
                 raise ValueError("comparison differs from the recorded case")
+        if selection:
             _verify_fork_replays(root_fd, index, runs, selection)
         elif any("process_exits" in item for group in runs.values() for item in group):
             raise ValueError("ordinary unpack status conflicts with process-aware replays")
 
+        if arm:
+            argv0 = _arm_replays(root_fd, index, runs, cases[index], argv0)
+            if (case_id is None and index == 0) or row["id"] == case_id:
+                observed = runs["rebuilt"][0]
+                selected_case = {"case": cases[index], "argv0": argv0, "expected": {
+                    key: observed[key] for key in ("returncode", "stdout_sha256", "stderr_sha256", "output_files")}}
+
+    if arm:
+        if selected_case is None:
+            raise ValueError(f"unknown ARM replay case: {case_id}")
+        report = _json(root_fd, "capture/arm-oep.json", digests=digests, limit=65536)
+        verification = _json(root_fd, "capture-verification.json", digests=digests, limit=65536)
+        if not isinstance(report, dict) or not isinstance(verification, dict):
+            raise ValueError("invalid ARM capture evidence")
+        target = _install_image(root_fd, destination, summary, rebuild, arm_capture=(report, verification))
+        return {"source": "rebuilt_elf", "architecture": "arm", "packed_sha256": packed_hash,
+                "rebuilt_sha256": rebuilt_hash, "entry": target.entry_point, "isa": report["isa"],
+                "unpack_status": summary["status"], "cases": len(cases), "receipt_sha256": digests,
+                "capture_backing": report.get("backing"),
+                "layout_source": rebuild.get("layout_source") or (
+                    "packed_section_table" if report.get("backing") == "initial_elf_text" else "observed_program_headers"),
+                "original_program_headers_verified": "original" in artifacts,
+                "replay": selected_case}
     capture_dir = selection["selected_directory"] if selection else "capture"
     if not selection and _digest(root_fd, "capture/unpacked.json", 4 * 1024**2) != rebuild.get("report_sha256"):
         raise ValueError("unpack capture changed: unpacked.json")

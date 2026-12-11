@@ -390,6 +390,11 @@ class PrebuiltRootfsRunner:
             # filesystem observation and Phase 1 verification independent of the
             # parser, and of network log finalization failures.
             finalization = AttemptFinalization(context)
+            # ARM output-file hashes come from the privileged post-run snapshot.
+            arm_replay = (context.execution_plan.backend == ExecutionBackendKind.QEMU_USER
+                          and context.execution_plan.analyzer_bundle_path is not None)
+            if arm_replay:
+                finalization.run("filesystem", lambda: self._capture_observation(context, "after"))
             family = finalization.run("execution", lambda: self._save_execution(context, guest_exit_code))
             if family is not None:
                 if family["status"] == "complete":
@@ -410,7 +415,8 @@ class PrebuiltRootfsRunner:
                     finalization.run("network_runtime", check_network_runtime)
             else:
                 finalization.update("network_cleanup", "not_applicable")
-            finalization.run("filesystem", lambda: self._capture_observation(context, "after"))
+            if not arm_replay:
+                finalization.run("filesystem", lambda: self._capture_observation(context, "after"))
             if (context.run_dir / "config/capsule_binding.json").is_file():
                 from .execution_capsule import finish_attempt as finish_capsule
                 finalization.run("capsule", lambda: finish_capsule(context, guest_exit_code))
@@ -431,10 +437,13 @@ class PrebuiltRootfsRunner:
             self._validate_final_artifacts(context)
 
             goal_reached, goal_reason = self._resolve_goal(target_evaluation)
+            timed_out = guest_exit_code == 124
+            if context.execution_plan.backend == ExecutionBackendKind.QEMU_USER and context.execution_plan.analyzer_bundle_path:
+                timed_out = _load_json_object(context.run_dir / "config/prebuilt_execution.json", "ARM execution")["timed_out"]
 
             self._update_claim(context,claim,RunnerStage.COMPLETING,guest_exit_code=guest_exit_code,target_reached=(target_evaluation.reached if target_evaluation is not None else False),target_goal_id=(target_evaluation.goal_id if target_evaluation is not None else None))
 
-            completed = self.controller.complete_iteration(iteration_index=self.config.iteration_index,artifacts_dir=context.run_dir,goal_reached=goal_reached,goal_reason=goal_reason,guest_exit_code=guest_exit_code,timed_out=guest_exit_code == 124,stage_transitions=phase1_transitions)
+            completed = self.controller.complete_iteration(iteration_index=self.config.iteration_index,artifacts_dir=context.run_dir,goal_reached=goal_reached,goal_reason=goal_reason,guest_exit_code=guest_exit_code,timed_out=timed_out,stage_transitions=phase1_transitions)
 
             if completed.attempt_result is None:
                 raise PrebuiltRunnerError("completed iteration did not persist an attempt result")
@@ -446,7 +455,7 @@ class PrebuiltRootfsRunner:
                 iteration_index=self.config.iteration_index,
                 run_dir=context.run_dir,
                 guest_exit_code=guest_exit_code,
-                timed_out=guest_exit_code == 124,
+                timed_out=timed_out,
                 stop_reason=completed.stop_reason,
                 progress=completed.progress,
                 claim_path=context.claim_path,
@@ -754,6 +763,9 @@ class PrebuiltRootfsRunner:
         if context.execution_plan.backend == ExecutionBackendKind.QEMU_PLUGIN:
             from .unified_runtime import sandbox_fragments
             qemu_setup, qemu_cleanup, execution = sandbox_fragments(context, temporary_run_dir)
+        elif context.execution_plan.backend == ExecutionBackendKind.QEMU_USER and context.execution_plan.analyzer_bundle_path:
+            from .arm_cold import sandbox_fragments
+            qemu_setup, qemu_cleanup, execution = sandbox_fragments(context, temporary_run_dir)
         elif context.execution_plan.backend == ExecutionBackendKind.QEMU_USER:
             qemu_host = shlex.quote(str(context.execution_plan.qemu_host_path))
             qemu_guest = shlex.quote(str(context.execution_plan.qemu_guest_path))
@@ -951,6 +963,10 @@ exit "$status"
         if "fork_case" in runtime:
             from .fork_observation import collect
             execution["process_family"] = collect(context, runtime["fork_case"], guest_exit_code)
+        if "arm_cold" in runtime:
+            from .arm_cold import observe
+            execution["arm_cold"] = observe(context, runtime["rebuilt_input"], guest_exit_code)
+            execution.update(stdout="logs/arm-stdout", stderr="logs/arm-stderr", timed_out=execution["arm_cold"]["timed_out"])
         guard_path = context.run_dir / "config/network_guard_result.json"
         if guard_path.is_file():
             guard = _load_json_object(guard_path, "network guest guard result")

@@ -5,11 +5,12 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
 from taintforge_env.elf_runtime import ElfImage
-from unpacker.arm_image import check_entry
+from unpacker.arm_image import check_entry, check_packed_layout
 
 
 SCRIPT = """
@@ -23,6 +24,7 @@ SECTIONS {
   .zero (NOLOAD) : { *(.bss) } :data
   . = ALIGN(0x1000);
   .three : { *(.stage) } :data
+  __packed_end = .;
 }
 """
 
@@ -85,6 +87,10 @@ class ArmInplaceTests(unittest.TestCase):
         filesz, = struct.unpack_from("<I", data, loads[-1] + 16)
         struct.pack_into("<I", data, loads[-1] + 20, filesz + tail + int(invalid_extent))
         if remove_sections:
+            last = max(struct.unpack_from("<I", data, pos + 4)[0] + struct.unpack_from("<I", data, pos + 16)[0]
+                       for pos in loads)
+            self.assertLessEqual(last, struct.unpack_from("<I", data, 32)[0])
+            del data[last:]
             data[32:36] = bytes(4)
             data[46:52] = bytes(6)
         packed.write_bytes(data)
@@ -99,7 +105,7 @@ class ArmInplaceTests(unittest.TestCase):
         if budget is not None:
             options += f",tf-max-capture-bytes={budget}"
         run = subprocess.run([self.qemu, "-plugin", options, packed], cwd=self.work,
-                             timeout=10, capture_output=True)
+                             input=b"", timeout=10, capture_output=True)
         self.assertEqual(run.returncode, 42, run.stderr)
         return json.loads(report.read_bytes()), image
 
@@ -168,12 +174,124 @@ class ArmInplaceTests(unittest.TestCase):
                 self.assertEqual((event["status"], event["selected_oep"]), ("no_candidate", None))
                 self.assertFalse(path.exists())
 
-    def test_missing_sections_and_inconsistent_load(self):
-        for kwargs in ({"remove_sections": True}, {"invalid_extent": True}):
-            with self.subTest(kwargs=kwargs):
-                event, image = self.observe(self.guest(**kwargs))
-                self.assertEqual(event["status"], "no_candidate")
+    def test_sectionless_split_loads(self):
+        event, image = self.observe(self.guest(split=True, remove_sections=True))
+        self.assertEqual((event["status"], event["selected_oep"]), ("no_candidate", None))
+        self.assertFalse(image.exists())
+
+    def test_inconsistent_load(self):
+        event, image = self.observe(self.guest(invalid_extent=True))
+        self.assertEqual(event["status"], "no_candidate")
+        self.assertFalse(image.exists())
+
+    def test_sectionless_arm_thumb16_and_thumb32(self):
+        for mode, isa, width in ((0, "arm", 4), (1, "thumb", 2), (2, "thumb", 4)):
+            with self.subTest(mode=mode):
+                _, path = self.observe(self.guest(mode))
+                reference = ElfImage(path)
+                packed = self.guest(mode, remove_sections=True)
+                event, image = self.observe(packed)
+                self.assertEqual((event["status"], event["image_status"]), ("selected", "rebuilt"))
+                self.assertEqual((event["backing"], event["isa"]), ("initial_elf_write_span", isa))
+                self.assertEqual(len(check_entry(event, reference)), width)
+                self.assertEqual(event["verified_store_bytes"], 16 if mode == 0 else 12)
+                rebuilt = ElfImage(image)
+                check_packed_layout(event, ElfImage(packed), rebuilt)
+                self.assertEqual(rebuilt.target.entry_point, reference.target.entry_point)
+                self.assertEqual(subprocess.run([self.qemu, image], timeout=10).returncode, 42)
+
+    def test_sectionless_handoff_controls(self):
+        controls = ((2, "no_candidate"), (4, "ambiguous"), (5, "no_candidate"),
+                    (6, "ambiguous"), (7, "no_candidate"))
+        for scenario, expected in controls:
+            with self.subTest(scenario=scenario):
+                event, image = self.observe(self.guest(scenario=scenario, remove_sections=True))
+                self.assertEqual((event["status"], event["selected_oep"]), (expected, None))
                 self.assertFalse(image.exists())
+
+    def test_sectionless_unwritten_prefix_is_excluded(self):
+        complete, _ = self.observe(self.guest(remove_sections=True))
+        event, image = self.observe(self.guest(scenario=1, remove_sections=True))
+        self.assertEqual(event["selected_oep"], complete["selected_oep"])
+        self.assertEqual(event["rewritten_range"][0], event["runtime_pc"])
+        self.assertEqual(event["verified_store_bytes"], complete["verified_store_bytes"] - 4)
+        self.assertTrue(image.is_file())
+
+    def test_sectionless_entry_before_thread_creation(self):
+        packed = self.guest(scenario=8, remove_sections=True)
+        for _ in range(12):
+            event, image = self.observe(packed)
+            self.assertEqual((event["status"], event["image_status"]), ("selected", "rebuilt"))
+            self.assertEqual(event["handoff_scope"], "before_first_thread_clone")
+            self.assertGreater(event["first_thread_clone_seq"], event["exec_seq"])
+            self.assertTrue(image.is_file())
+
+    def test_sectionless_header_fields(self):
+        for offset, value, status in ((46, 40, "selected"), (46, 2, "no_candidate"),
+                                      (48, 1, "no_candidate"), (50, 1, "no_candidate")):
+            with self.subTest(offset=offset, value=value):
+                packed = self.guest(remove_sections=True)
+                raw = bytearray(packed.read_bytes())
+                struct.pack_into("<H", raw, offset, value)
+                packed.write_bytes(raw)
+                event, image = self.observe(packed)
+                self.assertEqual(event["status"], status)
+                self.assertEqual(image.exists(), status == "selected")
+                if image.exists():
+                    check_packed_layout(event, ElfImage(packed), ElfImage(image))
+
+    def test_sectionless_snapshot_limits(self):
+        for scenario, budget, reason in ((10, None, "nonzero_bss"), (0, 32, "image_budget")):
+            with self.subTest(reason=reason):
+                event, image = self.observe(self.guest(scenario=scenario, remove_sections=True), budget=budget)
+                self.assertEqual((event["status"], event["image_status"]), ("selected", reason))
+                self.assertFalse(image.exists())
+
+    def test_sectionless_packed_phdr_verification(self):
+        packed = self.guest(remove_sections=True)
+        event, path = self.observe(packed)
+        original = ElfImage(packed)
+        raw = bytearray(path.read_bytes())
+        raw[original.phoff + 12] ^= 1  # p_paddr is absent from the Python Segment type.
+        path.write_bytes(raw)
+        with self.assertRaisesRegex(ValueError, "program headers"):
+            check_packed_layout(event, original, ElfImage(path))
+
+    def test_sectionless_live_data_and_register_dependency(self):
+        root = Path(__file__).resolve().parents[1]
+        cases = self.work / "cases.json"
+        cases.write_text(json.dumps([{"id": "empty"}, {"id": "one-zero", "stdin_base64": "AA=="},
+                                     {"id": "one-ff", "stdin_base64": "/w=="}]))
+        for scenario in (9, 11):
+            with self.subTest(scenario=scenario):
+                packed = self.guest(scenario=scenario, remove_sections=True)
+                output = self.work / f"case-{scenario}"
+                command = [sys.executable, "-B", "-m", "unpacker.unpack", packed,
+                           "--qemu", self.qemu, "--plugin", Path(os.environ["TF_PHASE1_PLUGIN"]).resolve(),
+                           "--cases", cases, "--output", output]
+                run = subprocess.run(command, cwd=root, capture_output=True, timeout=30)
+                result = json.loads((output / "summary.json").read_bytes())
+                if scenario == 11:
+                    self.assertEqual((run.returncode, result["reason"]), (1, "SELECTED_CASE_MISMATCH"))
+                    continue
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertEqual(result["status"], "PASS_WITH_ARM32_PACKED_LAYOUT_AND_SELECTED_CASE_EQUIVALENCE")
+                self.assertEqual(result["layout_source"], "packed_program_headers")
+                self.assertIsNone(result["original_program_headers_recovered"])
+                self.assertTrue(result["observed_program_headers_preserved"])
+                for i, expected in enumerate((b"", b"Z", b"\xa5")):
+                    for role in ("packed", "rebuilt"):
+                        self.assertEqual((output / "runs" / f"case-{i:03d}" / role / "0/stdout").read_bytes(), expected)
+
+    def test_sectionless_evidence_matches_reference(self):
+        _, path = self.observe(self.guest())
+        reference = ElfImage(path)
+        event, _ = self.observe(self.guest(remove_sections=True))
+        check_entry(event, reference)
+        for change in ({"rewritten_sha256": "0" * 64}, {"successor_pc": event["runtime_pc"]},
+                       {"successor_size": 0}, {"changed_range": [event["successor_pc"], event["rewritten_range"][1]]}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                check_entry(dict(event, **change), reference)
 
     def test_competing_handoffs(self):
         event, image = self.observe(self.guest(scenario=4))

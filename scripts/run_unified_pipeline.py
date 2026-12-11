@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run an original or reconstructed i386 ELF in an instrumented Phase 2 attempt."""
+"""Run an i386 analysis or cold-start a verified ARM32 rebuilt ELF in Phase 2."""
 from __future__ import annotations
 
 import argparse
@@ -142,8 +142,9 @@ def prepare(args) -> dict:
             preflight()
     elif args.capsule_case is not None:
         raise ValueError("--capsule-case requires --capsule-probe")
-    selected = check_runtime_inputs(PROJECT_ROOT, qemu=args.qemu, plugin=args.plugin)
-    qemu, plugin = Path(selected["qemu"]["path"]), Path(selected["plugin"])
+    if getattr(args, "rebuilt_case", None) is not None and not args.rebuilt_from:
+        raise ValueError("--rebuilt-case requires --rebuilt-from")
+    selected = None if args.rebuilt_from else check_runtime_inputs(PROJECT_ROOT, qemu=args.qemu, plugin=args.plugin)
     if receipt is not None:
         from taintforge_env.capsule_strict import read_receipt
         read_receipt(receipt, selected['qemu']['sha256'])
@@ -154,6 +155,7 @@ def prepare(args) -> dict:
         validate_observer(observer_option)
     binary = args.binary.expanduser().resolve(strict=True) if args.binary else None
     if capsule_config is not None:
+        qemu, plugin = Path(selected["qemu"]["path"]), Path(selected["plugin"])
         from experiments.execution_capsule_probe import controller as probe
         loaded = probe.load_phase1(PROJECT_ROOT, plugin, qemu)
         if args.capsule_phase1_retirement or args.retire_phase1:
@@ -201,7 +203,6 @@ def prepare(args) -> dict:
 
 def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, dns_server, *,
                    bundle_options, repair_policy_path, fork_case=None):
-    qemu, plugin = Path(selected["qemu"]["path"]), Path(selected["plugin"])
     capsule_build = None
     if capsule_config is not None:
         if args.retire_phase1:
@@ -225,7 +226,12 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
     if args.rebuilt_from:
         from taintforge_env.rebuilt_input import import_rebuilt
         binary = stage / "input/rebuilt.elf"
-        rebuilt = import_rebuilt(args.rebuilt_from, binary)
+        rebuilt = import_rebuilt(args.rebuilt_from, binary, case_id=getattr(args, "rebuilt_case", None))
+    cold_arm = rebuilt is not None and rebuilt.get("architecture") == "arm"
+    if cold_arm and (args.network != "none" or fork_case or args.plugin or args.phase1_option or bundle_options):
+        raise ValueError("ARM cold replay uses --network none and an ARM emulator without Phase 1 options")
+    if not cold_arm and selected is None:
+        selected = check_runtime_inputs(PROJECT_ROOT, qemu=args.qemu, plugin=args.plugin)
     template = stage / "template"
     rootfs = template / "rootfs"
     for name in ("proc", "dev", "tmp", "bin", "etc", "var/tmp", "run", "root"):
@@ -246,11 +252,17 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
         copy_file(rootfs / guest.lstrip("/"), saved_input,
                   expected=guest_runtime["target"]["sha256"], executable=True)
         binary = saved_input
-    if guest_runtime["target"]["arch"] != "i386":
+    if not cold_arm and guest_runtime["target"]["arch"] != "i386":
         raise ValueError("the Phase 1 v1 integration profile supports Linux i386 ELF only")
     config = template / "config"
-    bundle_path = config / "analyzer_runtime"
-    bundle = build_bundle(bundle_path, qemu=qemu, plugin=plugin, capsule_probe=capsule_build, **bundle_options)
+    if cold_arm:
+        from taintforge_env import arm_cold
+        bundle_path = config / "arm_runtime"
+        bundle = arm_cold.build_bundle(bundle_path, args.qemu)
+    else:
+        bundle_path = config / "analyzer_runtime"
+        qemu, plugin = Path(selected["qemu"]["path"]), Path(selected["plugin"])
+        bundle = build_bundle(bundle_path, qemu=qemu, plugin=plugin, capsule_probe=capsule_build, **bundle_options)
     if capsule_config is not None:
         bundled_qemu = next(item for item in bundle["files"] if item["path"] == bundle["qemu"])
         if bundled_qemu["sha256"] != selected["qemu"]["sha256"]:
@@ -278,14 +290,21 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
     (rootfs / "etc/nsswitch.conf").write_text("hosts: files dns\n")
     (rootfs / "etc/hosts").write_text("127.0.0.1 localhost\n")
     # Bind paths in the final session tree, including a retained rebuilt executable.
-    runtime = {"schema_version": 1, "arch": "i386", "rootfs": published(rootfs),
+    runtime = {"schema_version": 1, "arch": guest_runtime["target"]["arch"], "rootfs": published(rootfs),
                "host_binary": published(binary), "host_binary_path": published(binary),
                "guest_binary": guest, "guest_binary_path": guest, "qemu_required": True,
                "guest_library_path": guest_runtime["library_path"],
-               "network_mode": args.network, "allow_internet": False,
-               "phase1": {"bundle_path": published(bundle_path), "bundle_sha256": bundle["bundle_sha256"],
-                          "options": args.phase1_option}}
+               "network_mode": args.network, "allow_internet": False}
+    binding = {"bundle_path": published(bundle_path), "bundle_sha256": bundle["bundle_sha256"]}
+    if cold_arm:
+        arm_cold.seed_files(rootfs, rebuilt["replay"]["case"])
+        runtime["arm_cold"] = binding
+    else:
+        runtime["phase1"] = dict(binding, options=args.phase1_option)
     target_spec = args.target_spec.expanduser().resolve() if args.target_spec else None
+    if cold_arm and target_spec is None:
+        target_spec = config / "arm_cold_goal.json"
+        write_json(target_spec, arm_cold.TARGET)
     if fork_case:
         from taintforge_env.fork_observation import TARGET
         runtime["fork_case"] = fork_case
@@ -355,13 +374,18 @@ def run_session(out: Path, launch: dict, *, max_steps: int, initialize_only=Fals
     if runtime.get("fork_case"):
         report["execution_model"] = "one_private_guest_fork_per_attempt"
     if rebuilt is not None:
-        report["rebuilt_input"] = rebuilt
+        report["rebuilt_input"] = {key: value for key, value in rebuilt.items() if key != "replay"}
+        if "arm_cold" in runtime:
+            report["rebuilt_input"]["case_id"] = rebuilt["replay"]["case"]["id"]
+            report["rebuilt_input"]["guest_argv0"] = rebuilt["replay"]["argv0"]
     index = result_data["last_iteration_index"]
     if isinstance(index, int) and index >= 0:
         directory = session_dir / f"iterations/{index:04d}/run"
         for name, relative in (("phase1", "config/phase1_result.json"), ("execution", "config/prebuilt_execution.json"),
                                ("finalization", "config/finalization_status.json")):
             report[name] = _saved_result(directory / relative)
+        if "arm_cold" in runtime:
+            report["phase1"] = {"status": "imported", "unpack_status": rebuilt["unpack_status"]}
         if (directory / "config/capsule_binding.json").is_file():
             report["capsule"] = _saved_result(directory / "config/capsule_result.json")
             if 'analysis_quality' in report['capsule']:
@@ -373,7 +397,10 @@ def run_session(out: Path, launch: dict, *, max_steps: int, initialize_only=Fals
         binding = _saved_result(session_dir / "synthesis_loop.json")
         report["error"] = error or binding.get("last_error")
     write_json(out / "unified_report.json", report)
-    return report, 1 if report["outcome"] == LoopOutcome.INTERVENTION_REQUIRED else 0
+    failed = report["outcome"] == LoopOutcome.INTERVENTION_REQUIRED
+    if "arm_cold" in runtime and report["outcome"] == LoopOutcome.COMPLETED:
+        failed |= report.get("execution", {}).get("arm_cold", {}).get("matched") is not True
+    return report, int(failed)
 
 
 def _saved_result(path: Path) -> dict:
@@ -392,7 +419,8 @@ def parser():
     run = commands.add_parser("run", help="prepare a fresh environment and run the selected ELF")
     run.add_argument("--binary", type=Path)
     run.add_argument("--rebuilt-from", type=Path, metavar="UNPACK_DIR",
-                     help="cold-start the verified i386 ELF from unpacker.unpack, including a selected parent or child capture")
+                     help="cold-start a verified i386 or ARM32 ELF from unpacker.unpack")
+    run.add_argument("--rebuilt-case", help="ARM32 case ID from the unpack run (default: first case)")
     run.add_argument("--retire-phase1", action="store_true",
         help="M3: static i386 input, current heuristic verdict, independent observer and fresh repair attempts")
     run.add_argument("--retirement-selection-delay", type=int, default=16)
@@ -427,7 +455,7 @@ def parser():
     run.add_argument("--capsule-total-ms", type=int, default=30000)
     run.add_argument("--out", type=Path, required=True)
     run.add_argument("--plugin", type=Path, help="Phase 1 plugin; defaults to TAINTFORGE_QEMU_PLUGIN or build/libtaintforge_ir.so")
-    run.add_argument("--qemu", help="dynamic qemu-i386 path; defaults to PATH")
+    run.add_argument("--qemu", help="qemu-i386 for Phase 1, or qemu-arm / qemu-arm-static for an ARM cold replay")
     run.add_argument("--sysroot", type=Path, default=Path("/"), help="source of matching guest loader/libraries; never executed")
     run.add_argument("--library-dir", action="append", default=[], help="additional absolute search path inside --sysroot")
     run.add_argument("--repair-file", action="append", default=[], metavar="/GUEST/PATH=HOST_FILE",

@@ -1,4 +1,5 @@
 """Validate the ARM32 entry trace and the static ELF captured at that instruction."""
+import hashlib
 import os
 from pathlib import Path
 
@@ -28,7 +29,7 @@ def check_entry(report: dict, image: ElfImage) -> bytes:
     pc = int(report["runtime_pc"], 16)
     thumb = bool(int(report["cpsr"], 16) & 32)
     if (int(report["selected_oep"], 16) != entry or (pc | int(thumb)) != entry or
-            pc & 1 or report["isa"] != ("thumb" if thumb else "arm")):
+            pc & (1 if thumb else 3) or report["isa"] != ("thumb" if thumb else "arm")):
         raise ValueError("selected entry or instruction-set state differs from the ELF")
     evidence = report["entry_bytes"]
     size = len(evidence)
@@ -45,19 +46,35 @@ def check_entry(report: dict, image: ElfImage) -> bytes:
     if thumb and size != (4 if int.from_bytes(actual[:2], "little") >> 11 >= 29 else 2):
         raise ValueError("Thumb instruction width differs from the ELF")
     lo, hi = (int(x, 16) for x in report["writer_range"])
-    if report.get("backing") == "initial_elf_text":
+    backing = report.get("backing")
+    if backing in ("initial_elf_text", "initial_elf_write_span"):
         start, end = (int(x, 16) for x in report["rewritten_range"])
         before = bytes.fromhex(report["entry_before"])
         load = loads[0]
+        successor = int(report["successor_pc"], 16)
         if not (load.address <= start <= pc and pc + size <= end <= load.address + load.file_size and
                 0 <= lo <= int(report["branch_pc"], 16) < hi <= 2**32 and
-                all(hi <= s.address or s.address + s.memory_size <= lo for s in image.segments if s.kind == 1) and
-                start <= int(report["successor_pc"], 16) < end and
+                start <= successor < end and
                 report["verified_store_bytes"] == end - start and len(before) == size and before != actual and
                 sum(a != b for a, b in zip(before, actual)) <= report["changed_bytes"] <= end - start and
                 all(lo <= int(b["writer_pc"], 16) < hi and 0 < b["write_seq"] < report["exec_seq"]
                     for b in evidence)):
             raise ValueError("missing initial text rewrite or observed handoff evidence")
+        if backing == "initial_elf_text":
+            if any(lo < s.address + s.memory_size and s.address < hi for s in image.segments if s.kind == 1):
+                raise ValueError("entry stub overlaps an original LOAD")
+        else:
+            changed_lo, changed_hi = (int(x, 16) for x in report["changed_range"])
+            width = report["successor_size"]
+            if not (load.address + load.memory_size <= lo and
+                    successor != pc and successor % 2 == 0 and width in (2, 4) and successor + width <= end and
+                    start <= changed_lo < changed_hi <= end and report["changed_bytes"] <= changed_hi - changed_lo and
+                    all(changed_lo <= pc + i < changed_hi for i in range(size) if before[i] != actual[i])):
+                raise ValueError("inconsistent sectionless write or successor range")
+            span_offset = load.offset + start - load.address
+            span = memoryview(image.data)[span_offset:span_offset + (end - start)]
+            if hashlib.sha256(span).hexdigest() != report["rewritten_sha256"]:
+                raise ValueError("observed write span differs from the reference")
     elif not all(lo <= int(b["writer_pc"], 16) < hi and
                  0 < b["write_seq"] < report["writer_unmap_seq"] <= report["unmap_seq"] < report["exec_seq"]
                  for b in evidence):
@@ -70,6 +87,30 @@ def check_reference(report: dict, reference: Path) -> dict:
     actual = check_entry(report, image)
     return {"reference_sha256": image.target.sha256, "reference_entry": hex(image.target.entry_point),
             "instruction_hex": actual.hex(), "exact": True}
+
+
+def check_packed_layout(report: dict, packed: ElfImage, rebuilt: ElfImage) -> dict:
+    if (report.get("layout_source") != "packed_program_headers" or packed.header[6] or
+            packed.header[11] not in (0, 40) or any(packed.header[12:14])):
+        raise ValueError("expected a sectionless packed ELF layout")
+    expected = bytearray(packed.data[:packed.header_size])
+    expected[24:28] = int(report["selected_oep"], 16).to_bytes(4, "little")
+    expected[46:52] = bytes(6)
+    phdrs = slice(packed.phoff, packed.phoff + packed.phsize * packed.phnum)
+    table = packed.data[phdrs]
+    if rebuilt.data[:len(expected)] != expected or rebuilt.data[phdrs] != table:
+        raise ValueError("rebuilt ELF does not preserve the packed program headers")
+    start, end = (int(x, 16) for x in report["writer_range"])
+    packed_pc = packed.target.entry_point & ~1
+    if not any(s.kind == 1 and s.flags == 7 and s.address == start and s.address + s.file_size == end and
+               start <= packed_pc < end for s in packed.segments):
+        raise ValueError("writer range differs from the packed startup LOAD")
+    before = bytes.fromhex(report["entry_before"])
+    offset = packed.offset_for(int(report["runtime_pc"], 16), len(before))
+    if packed.data[offset:offset + len(before)] != before:
+        raise ValueError("initial entry bytes differ from the packed ELF")
+    return {"layout_source": "packed_program_headers", "packed_entry": hex(packed.target.entry_point),
+            "program_headers_sha256": hashlib.sha256(table).hexdigest()}
 
 
 def check_image(path: Path, reference: Path, detection: dict) -> dict:
@@ -143,6 +184,29 @@ def _select_process(report_path, image_path, result):
     return report, observed, family, paths
 
 
+def capture_metadata(report, image, packed, budget):
+    first = check_entry(report, image)
+    loads = [s for s in image.segments if s.kind == 1]
+    file_bytes = sum(s.file_size for s in loads)
+    memory_bytes = sum(s.memory_size for s in loads)
+    if (image.header[6] or any(image.header[11:14]) or report.get("load_count") != len(loads) or
+            report.get("image_size") != len(image.data) or memory_bytes > budget or
+            report.get("bss_bytes") != memory_bytes - file_bytes or
+            len(image.data) != max(s.offset + s.file_size for s in loads if s.file_size)):
+        raise UnpackError("INVALID_ARM_IMAGE", "Rebuilt ELF disagrees with the captured PT_LOAD extents")
+    verification = dict(isa=report["isa"], entry_bytes=first.hex(), runtime_pc=report["runtime_pc"],
+                        successor_pc=report["successor_pc"], write_before_execution=True)
+    reconstruction = dict(elf_sha256=image.target.sha256, elf_flags=hex(image.header[7]),
+                          load_count=len(loads), observed_bytes=memory_bytes, file_bytes=file_bytes,
+                          bss_bytes=memory_bytes - file_bytes)
+    if report.get("backing") == "initial_elf_write_span":
+        try:
+            reconstruction.update(check_packed_layout(report, ElfImage(packed), image))
+        except ValueError as exc:
+            raise UnpackError("INVALID_ARM_IMAGE", str(exc)) from exc
+    return verification, reconstruction
+
+
 def capture(packed, output, qemu, plugin, argv0, case, budget, *, follow_fork=False, **limits):
     directory = output / "capture"
     directory.mkdir()
@@ -178,21 +242,7 @@ def capture(packed, output, qemu, plugin, argv0, case, budget, *, follow_fork=Fa
         raise UnpackError("ARM_IMAGE_UNAVAILABLE", f"ARM capture status: {report.get('image_status')}")
     if observed.is_symlink() or not observed.is_file() or not 0 < observed.stat().st_size <= budget:
         raise UnpackError("INVALID_ARM_IMAGE", "Missing or oversized rebuilt ELF")
-    image = ElfImage(observed)
-    first = check_entry(report, image)
-    loads = [s for s in image.segments if s.kind == 1]
-    file_bytes = sum(s.file_size for s in loads)
-    memory_bytes = sum(s.memory_size for s in loads)
-    if (image.header[6] or any(image.header[11:14]) or report.get("load_count") != len(loads) or
-            report.get("image_size") != len(image.data) or memory_bytes > budget or
-            report.get("bss_bytes") != memory_bytes - file_bytes or
-            len(image.data) != max(s.offset + s.file_size for s in loads if s.file_size)):
-        raise UnpackError("INVALID_ARM_IMAGE", "Rebuilt ELF disagrees with the captured PT_LOAD extents")
-    verification = dict(isa=report["isa"], entry_bytes=first.hex(), runtime_pc=report["runtime_pc"],
-                        successor_pc=report["successor_pc"], write_before_execution=True)
-    reconstruction = dict(elf_sha256=image.target.sha256, elf_flags=hex(image.header[7]),
-                          load_count=len(loads), observed_bytes=memory_bytes, file_bytes=file_bytes,
-                          bss_bytes=memory_bytes - file_bytes)
+    verification, reconstruction = capture_metadata(report, ElfImage(observed), packed, budget)
     save(output / "capture-verification.json", verification)
     save(output / "rebuild.json", reconstruction)
     if follow_fork:
