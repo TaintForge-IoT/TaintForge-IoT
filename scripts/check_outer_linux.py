@@ -11,6 +11,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -18,6 +19,7 @@ sys.path.insert(0, str(PROJECT))
 from experiments.outer_vm.linux.build_image import build
 from experiments.outer_vm.linux.packages import sha
 from experiments.outer_vm.linux.lifecycle import FAULTS, await_fault, run_owned
+from experiments.outer_vm.linux.recovery import guarded, recover
 from scripts.check_outer_vm import inspect_machine, readable
 from taintforge_env.network_acceptance import require, write_json
 
@@ -55,7 +57,7 @@ def pci_network(devices):
     return names
 
 
-def boot(row, destination, disk, image, qemu, accel):
+def boot(row, destination, disk, image, qemu, accel, *, checkpoint=None, notice=None):
     job = row["case"] if row["case"] in (*FAULTS, "pipeline") else "tcp"
     virtual_clock = row["guest_clock"] == "icount"
     argv = command(qemu, accel, image, disk, row["nonce"], job, virtual_clock)
@@ -64,6 +66,8 @@ def boot(row, destination, disk, image, qemu, accel):
     deadline = 5400 if job == "pipeline" else DEADLINE
 
     def drive(monitor, vmfd):
+        if checkpoint:
+            checkpoint()
         require("QMP" in monitor.message(), "missing QMP greeting")
         monitor.run("qmp_capabilities")
         row["machine"] = inspect_machine(monitor, accel, disk, console_device="isa-serial")
@@ -73,6 +77,12 @@ def boot(row, destination, disk, image, qemu, accel):
         monitor.run("cont")
         if job in FAULTS:
             await_fault(row, destination / "console.log", vmfd)
+            if job == "supervisor_loss":
+                row.update(supervisor_pid=os.getpid(), disk_directory=disk.parent.name)
+                notice.send(json.dumps(row).encode())
+                if readable(vmfd, 30):
+                    raise RuntimeError("QEMU exited before supervisor loss")
+                raise TimeoutError("supervisor loss was not injected")
             return "deadline" if job == "guest_timeout" else "controller_loss"
         return "finish" if readable(vmfd, deadline) else "deadline"
 
@@ -197,19 +207,20 @@ def collect_case(row, destination, disk, recipe):
     row.update(validate_guest(data, row["nonce"], stdout))
 
 
-def run_case(row, out, image, qemu, accel, base_sha, recipe=None):
+def run_case(row, out, image, qemu, accel, base_sha, recipe=None, *, workspace=None, **boot_hooks):
     destination = out / row["case"]
     destination.mkdir()
-    scratch = tempfile.TemporaryDirectory(prefix="disk-", dir=image)
+    scratch = tempfile.TemporaryDirectory(prefix="disk-", dir=workspace or image)
     disk = Path(scratch.name) / "root.raw"
     try:
         with scratch:
             subprocess.run(["cp", "--reflink=auto", "--sparse=always", image / "base.raw", disk], check=True)
             disk.chmod(0o600)
+            row["disk_created"] = True
             row["initial_disk_sha256"] = sha(disk)
             require(row["initial_disk_sha256"] == base_sha, "unclean initial disk")
             row["guest_clock"] = "icount" if recipe is not None and accel == "tcg" else "default"
-            boot(row, destination, disk, image, qemu, accel)
+            boot(row, destination, disk, image, qemu, accel, **boot_hooks)
             collect_case(row, destination, disk, recipe)
     finally:
         row["private_disk_removed"] = not disk.exists()
@@ -229,68 +240,121 @@ def validate_repeat(runs, image_runtime):
             and a["fixture_sha256"] == b["fixture_sha256"], "cold boots or ELF identities differ")
 
 
+def supervisor_loss(row, out, image, qemu, accel, base_sha, recipe):
+    # The acceptance harness keeps a clean reference image. The process being
+    # killed owns its own registered workspace and its actual writable disk.
+    nested = image / "fault-run"
+    destination = out / row["case"]
+    initial = {"profile": "outer-linux-supervisor-loss", "status": "running", "stage": row["case"],
+               "accelerator": accel, "kvm_verified": False, "runs": [row.copy()]}
+
+    def execute(report, work, notice):
+        run_case(report["runs"][0], out, image, qemu, accel, base_sha, recipe, workspace=work, notice=notice)
+        raise RuntimeError("fault boot returned without supervisor loss")
+
+    def collect(work, report):
+        observed = report["runs"][0]
+        name = observed["disk_directory"]
+        require(name.startswith("disk-") and Path(name).name == name, "invalid registered disk location")
+        collect_case(observed, destination, work / name / "root.raw", recipe)
+
+    started = time.monotonic()
+    evidence = guarded(nested, initial, execute, after_loss=collect)
+    destination.mkdir(exist_ok=True)
+    write_json(destination / "interrupted.json", evidence)
+    require(evidence["status"] == "interrupted" and evidence["reason"] == "supervisor_lost"
+            and evidence["descendants_reaped"] and evidence["workspace_removed"]
+            and not evidence["forced_descendants"], f"incomplete supervisor recovery: {evidence.get('error', evidence['status'])}")
+    observed, = evidence["runs"]
+    require(observed["status"] == "interrupted" and observed["reaped_by"] == "guardian"
+            and observed["qemu_reaped"] and observed["private_disk_removed"] and observed["disk_directory_removed"]
+            and observed["initial_disk_sha256"] == base_sha and observed["nonce"] == row["nonce"]
+            and observed["qemu_returncode"] == observed["controller_returncode"]
+            == evidence["supervisor_returncode"] == -signal.SIGKILL, "unexpected supervisor-loss evidence")
+    require(recover(nested) == evidence, "second recovery changed the completed record")
+    row.update(observed, workload_status=observed["status"], supervisor_returncode=evidence["supervisor_returncode"],
+               elapsed_seconds=round(time.monotonic() - started, 2))
+
+
 def run(out, accel, cache, profile="tcp"):
     out = out.absolute()
-    out.mkdir(mode=0o700, parents=True, exist_ok=False)
-    pipeline = profile == "lifecycle"
-    name = "outer-linux-lifecycle-pipeline-v1" if pipeline else "outer-linux-capsule-tcp-v1"
-    report = {"profile": name, "accelerator": accel, "status": "blocked",
+    profiles = {"tcp": "outer-linux-capsule-tcp-v1", "lifecycle": "outer-linux-lifecycle-pipeline-v1",
+                "recovery": "outer-linux-supervisor-recovery-v1"}
+    report = {"profile": profiles[profile], "accelerator": accel, "status": "blocked",
               "stage": "preflight", "kvm_verified": False, "runs": [],
               "base_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=PROJECT, text=True).strip()}
-    try:
-        require(sys.platform == "linux" and platform.machine() == "x86_64", "Linux x86-64 host required")
-        if accel == "kvm":
-            with open("/dev/kvm", "rb+", buffering=0):
-                pass
-        for tool in ("qemu-system-x86_64", "bsdtar", "tar", "depmod", "modprobe", "zstd", "mke2fs", "debugfs", "cp"):
-            require(shutil.which(tool), f"missing host tool: {tool}")
-        qemu = shutil.which("qemu-system-x86_64")
-        report.update(qemu_version=subprocess.check_output([qemu, "--version"], text=True).splitlines()[0],
-                      qemu_sha256=sha(Path(qemu)), stage="build", status="running")
+
+    def execute(report, image, notice):
+        check_run(report, out, image, accel, cache, profile)
+    return guarded(out, report, execute)
+
+
+def check_run(report, out, image, accel, cache, profile):
+    def checkpoint():
         write_json(out / "report.json", report)
-        with tempfile.TemporaryDirectory(prefix="image-", dir=out) as tmp:
-            image = Path(tmp)
-            print("Building the pinned Linux guest", flush=True)
-            info = build(image, cache, out, pipeline=pipeline)
-            base_sha = info["images_sha256"]["base.raw"]
-            for name in (LIFECYCLE_CASES if pipeline else ("first", "cold_restart")):
-                row = {"case": name, "nonce": uuid.uuid4().hex, "status": "running", "qemu_reaped": False}
-                report["stage"] = name
-                report["runs"].append(row)
-                write_json(out / "report.json", report)
-                print(f"Booting {name} ({accel})", flush=True)
-                try:
-                    run_case(row, out, image, qemu, accel, base_sha, info.get("pipeline"))
-                    row["status"] = "passed"
-                except (OSError, ValueError, RuntimeError, KeyError, EOFError, subprocess.SubprocessError) as exc:
-                    row["status"] = "failed"
-                    row["error"] = f"{type(exc).__name__}: {exc}"
-                write_json(out / "report.json", report)
-            report["final_base_sha256"] = sha(image / "base.raw")
-            require(report["final_base_sha256"] == base_sha, "base disk changed")
-            require(all(r["status"] == "passed" and r["qemu_reaped"] and r["private_disk_removed"]
-                        and r["disk_directory_removed"] for r in report["runs"]), "one or more Linux scenarios failed")
-            validate_repeat([r for r in report["runs"] if r["case"] in ("first", "cold_restart")], info["runtime_sha256"])
-            require(len({r["boot_id"] for r in report["runs"]}) == len(report["runs"]), "reused Linux boot ID")
-        report.update(status="passed", kvm_verified=accel == "kvm", stage="completed")
-    except KeyboardInterrupt:
-        report.update(status="interrupted", error="interrupted by signal")
-    except (OSError, RuntimeError, ValueError, KeyError, subprocess.SubprocessError) as exc:
-        if report["status"] == "running":
-            report["status"] = "failed"
-        report["error"] = f"{type(exc).__name__}: {exc}"
-    finally:
-        write_json(out / "report.json", report)
-    return report
+
+    require(sys.platform == "linux" and platform.machine() == "x86_64", "Linux x86-64 host required")
+    if accel == "kvm":
+        with open("/dev/kvm", "rb+", buffering=0):
+            pass
+    for tool in ("qemu-system-x86_64", "bsdtar", "tar", "depmod", "modprobe", "zstd", "mke2fs", "debugfs", "cp"):
+        require(shutil.which(tool), f"missing host tool: {tool}")
+    qemu = shutil.which("qemu-system-x86_64")
+    report.update(qemu_version=subprocess.check_output([qemu, "--version"], text=True).splitlines()[0],
+                  qemu_sha256=sha(Path(qemu)), stage="build", status="running")
+    checkpoint()
+    print("Building the pinned Linux guest", flush=True)
+    pipeline = profile != "tcp"
+    info = build(image, cache, out, pipeline=pipeline)
+    base_sha = info["images_sha256"]["base.raw"]
+    cases = LIFECYCLE_CASES if pipeline else ("first", "cold_restart")
+    if profile == "recovery":
+        cases += ("supervisor_loss", "recovery_tcp")
+    for name in cases:
+        row = {"case": name, "nonce": uuid.uuid4().hex, "status": "running", "qemu_reaped": False}
+        report["stage"] = name
+        report["runs"].append(row)
+        checkpoint()
+        print(f"Booting {name} ({accel})", flush=True)
+        try:
+            if name == "supervisor_loss":
+                supervisor_loss(row, out, image, qemu, accel, base_sha, info.get("pipeline"))
+            else:
+                run_case(row, out, image, qemu, accel, base_sha, info.get("pipeline"), checkpoint=checkpoint)
+            row["status"] = "passed"
+        except (OSError, ValueError, RuntimeError, KeyError, EOFError, subprocess.SubprocessError) as exc:
+            row.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+        checkpoint()
+    report["final_base_sha256"] = sha(image / "base.raw")
+    require(report["final_base_sha256"] == base_sha, "base disk changed")
+    by_name = {r["case"]: r for r in report["runs"]}
+    require(all(r["status"] == "passed" and r["qemu_reaped"] and r["private_disk_removed"]
+                and r["disk_directory_removed"] for r in by_name.values()), "one or more Linux scenarios failed")
+    validate_repeat([by_name["first"], by_name["cold_restart"]], info["runtime_sha256"])
+    if profile == "recovery":
+        validate_repeat([by_name["cold_restart"], by_name["recovery_tcp"]], info["runtime_sha256"])
+    require(len({r["boot_id"] for r in by_name.values()}) == len(cases), "reused Linux boot ID")
+    report.update(status="passed", kvm_verified=accel == "kvm", stage="completed")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--profile", choices=("tcp", "lifecycle"), default="tcp")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--profile", choices=("tcp", "lifecycle", "recovery"), default="tcp")
+    action.add_argument("--recover", type=Path, help="finish cleanup of one previously registered result directory")
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
     parser.add_argument("--out", type=Path, help="new result directory; default: unique workdir/outer-linux-*")
     parser.add_argument("--cache", type=Path, default=Path.home() / ".cache/taintforge/outer-vm-packages")
     args = parser.parse_args()
+    if args.recover:
+        if args.out:
+            parser.error("--recover takes an existing directory and cannot use --out")
+        try:
+            result = recover(args.recover)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            parser.exit(1, str(exc) + "\n")
+        print(json.dumps(result, indent=2))
+        return 0
     out = args.out or PROJECT / "workdir" / ("outer-linux-" + uuid.uuid4().hex[:12])
     print("Results:", out.absolute(), flush=True)
 
