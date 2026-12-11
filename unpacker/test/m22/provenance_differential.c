@@ -42,9 +42,12 @@ static void check_union(ProvRegistry *registry, ProvRootSetId left, ProvRootSetI
     ProvRootSetView result = {0};
     assert(prov_root_set_get(registry, id, &result));
     uint32_t unique = 0;
+    bool intersects = false;
     for (uint32_t root = 1; root <= pool_size; root++) {
-        if (prov_root_set_contains(registry, left, root) ||
-            prov_root_set_contains(registry, right, root)) {
+        bool in_left = prov_root_set_contains(registry, left, root);
+        bool in_right = prov_root_set_contains(registry, right, root);
+        intersects |= in_left && in_right;
+        if (in_left || in_right) {
             if (unique < cap) {
                 assert(unique < result.count);
                 assert(result.roots[unique] == root);
@@ -52,6 +55,7 @@ static void check_union(ProvRegistry *registry, ProvRootSetId left, ProvRootSetI
             unique++;
         }
     }
+    assert(prov_root_sets_intersect(registry, left, right) == intersects);
     assert(result.count == (unique < cap ? unique : cap));
     assert(truncated == (unique > cap));
     bool cached_truncated = false;

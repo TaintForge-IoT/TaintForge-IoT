@@ -155,6 +155,7 @@ typedef struct {
     uint64_t root_set_payload_bytes;
     uint64_t resource_name_bytes;
     uint64_t union_scratch_bytes;
+    uint64_t union_operand_bytes;
     /* Requested live allocations only: excludes malloc overhead, QEMU and DTA. */
     uint64_t registry_accounted_bytes;
 } ProvRegistryStats;

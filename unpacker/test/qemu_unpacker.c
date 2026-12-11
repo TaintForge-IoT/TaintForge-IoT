@@ -642,10 +642,14 @@ static uint64_t g_stage_memfd_fd_epoch[64], g_stage_memfd_cursor[64];
 /* Per-file shadow pages contain only guest-STORE ownership, never observed
  * file values. Coordinates are file offsets. Syscall copy-ins erase ownership
  * instead of being promoted to a guest STORE. */
+enum {
+    STAGE_MEMFD_MAX_BYTES = 2 * 1024 * 1024,
+    STAGE_MEMFD_MAX_PAGES = STAGE_MEMFD_MAX_BYTES / TF_ELF_I386_PAGE_SIZE
+};
 typedef struct {
     bool valid, tail_dirty;
     uint64_t size, content_epoch;
-    page_t *store_pages[256];
+    page_t *store_pages[STAGE_MEMFD_MAX_PAGES];
 } StageMemfd;
 static StageMemfd g_stage_memfd_files[32];
 static DseMemfdBoundary g_memfd_boundary;
@@ -821,7 +825,8 @@ static void runtime_scale_snapshot(const char *stage, uint64_t instructions) {
             ",\"provenance_root_set_records_bytes\":%" PRIu64 ",\"provenance_label_records_bytes\":%" PRIu64
             ",\"provenance_index_bytes\":%" PRIu64 ",\"provenance_union_cache_bytes\":%" PRIu64
             ",\"provenance_root_set_payload_bytes\":%" PRIu64 ",\"provenance_resource_name_bytes\":%" PRIu64
-            ",\"provenance_union_scratch_bytes\":%" PRIu64 ",\"provenance_registry_accounted_bytes\":%" PRIu64
+            ",\"provenance_union_scratch_bytes\":%" PRIu64 ",\"provenance_union_operand_bytes\":%" PRIu64
+            ",\"provenance_registry_accounted_bytes\":%" PRIu64
             ",\"capture_fastpath\":%s,\"capture_sparse_auxiliary\":%s}\n",
             provenance.max_roots_per_set, provenance.union_fastpath_enabled ? "true" : "false",
             provenance.root_set_union_requests, provenance.root_set_union_cache_hits,
@@ -832,7 +837,7 @@ static void runtime_scale_snapshot(const char *stage, uint64_t instructions) {
             provenance.resource_records_bytes, provenance.root_records_bytes,
             provenance.root_set_records_bytes, provenance.label_records_bytes,
             provenance.index_bytes, provenance.union_cache_bytes, provenance.root_set_payload_bytes,
-            provenance.resource_name_bytes, provenance.union_scratch_bytes,
+            provenance.resource_name_bytes, provenance.union_scratch_bytes, provenance.union_operand_bytes,
             provenance.registry_accounted_bytes,
             TF_CAPTURE_FASTPATH ? "true" : "false",
             capture_sparse_auxiliary() ? "true" : "false");
@@ -3504,7 +3509,7 @@ static void stage_forget_file_store(unsigned file, uint64_t begin, uint64_t end,
     if (!file || file >= 32 || begin >= end)
         return;
     StageMemfd *state = &g_stage_memfd_files[file];
-    for (unsigned i = 0; i < 256; ++i)
+    for (unsigned i = 0; i < STAGE_MEMFD_MAX_PAGES; ++i)
         if ((uint64_t)i * 4096 < end && begin < (uint64_t)(i + 1) * 4096)
             stage_clear_page_store(state->store_pages[i]);
     if (!pages)
@@ -3533,9 +3538,10 @@ static void stage_forget_file_store(unsigned file, uint64_t begin, uint64_t end,
 static void stage_project_file_store(page_t *page, uint64_t address) {
     unsigned file = page->backing_kind >= 3 && page->backing_kind <= 33
                         ? page->backing_kind - 2 : 0;
-    if (!file || page->backing_offset % 4096 || page->backing_offset / 4096 >= 256)
+    if (!file || page->backing_offset % TF_ELF_I386_PAGE_SIZE ||
+        page->backing_offset >= STAGE_MEMFD_MAX_BYTES)
         return;
-    const page_t *stored = g_stage_memfd_files[file].store_pages[page->backing_offset / 4096];
+    const page_t *stored = g_stage_memfd_files[file].store_pages[page->backing_offset / TF_ELF_I386_PAGE_SIZE];
     if (!stored || !stored->written)
         return;
     page->written = true;
@@ -3581,19 +3587,19 @@ static bool stage_preserve_mutable_owner(int64_t number, uint64_t first,
     if (number == 6)
         return true;
     if (number == 19)
-        return (uint32_t)third == 0 && (uint32_t)second <= 1048576;
+        return (uint32_t)third == 0 && (uint32_t)second <= STAGE_MEMFD_MAX_BYTES;
     if (number != 4 && number != 93)
         return false;
     bool live = stage_memfd_live_mapping(file);
     if (live && (number == 93 || !g_stage_shared_file_profile || stage_memfd_private_mapping(file)))
         return false;
     if (number == 93)
-        return !g_stage_memfd_files[file].tail_dirty && (uint32_t)second <= 1048576;
+        return !g_stage_memfd_files[file].tail_dirty && (uint32_t)second <= STAGE_MEMFD_MAX_BYTES;
     if ((live || g_stage_memfd_files[file].tail_dirty) &&
         ((uint32_t)third > g_stage_memfd_files[file].size ||
                  g_stage_memfd_cursor[fd] > g_stage_memfd_files[file].size - (uint32_t)third))
         return false;
-    return (uint32_t)third <= 1048576 && g_stage_memfd_cursor[fd] <= 1048576 &&
+    return (uint32_t)third <= STAGE_MEMFD_MAX_BYTES && g_stage_memfd_cursor[fd] <= STAGE_MEMFD_MAX_BYTES &&
            (uint64_t)(uint32_t)second + (uint32_t)third <= (UINT64_C(1) << 32);
 }
 
@@ -3603,7 +3609,7 @@ static bool stage_preserve_msync_owner(int64_t number, uint64_t address,
                                         uint64_t size, uint64_t flags) {
     if (!is_i386 || !g_stage_shared_file_profile || number != 144 || !pages ||
         page_size != 4096 || address < 0x10000 || address > UINT32_MAX ||
-        !size || size > 1048576 || flags != 4 || (address & 4095) ||
+        !size || size > STAGE_MEMFD_MAX_BYTES || flags != 4 || (address & 4095) ||
         address + size > (UINT64_C(1) << 32))
         return false;
     uint64_t end = (address + size + 4095) & ~UINT64_C(4095);
@@ -3686,6 +3692,15 @@ static void stage_pending_mutable_return(int64_t number, int64_t returned) {
     g_stage_pending_mutable.active = false;
     uint32_t result = (uint32_t)returned;
     unsigned file = first < 64 ? g_stage_memfd_file[first] : 0;
+    if (matches && file && result < UINT32_C(0xfffff001) &&
+        ((number == 93 && second > STAGE_MEMFD_MAX_BYTES) ||
+         (number == 19 && third == 0 && result > STAGE_MEMFD_MAX_BYTES) ||
+         (number == 4 && (third > STAGE_MEMFD_MAX_BYTES ||
+                          g_stage_memfd_cursor[first] + result > STAGE_MEMFD_MAX_BYTES)))) {
+        stage_poison_memfd(file);
+        tf_phase1_profile_lost(&g_phase1, "memfd_byte_budget_exceeded");
+        return;
+    }
     if (!matches || !supported || result >= UINT32_C(0xfffff001)) {
         stage_poison_memfd(file);
         stage_clear_producers();
@@ -3722,14 +3737,13 @@ static void stage_pending_mutable_return(int64_t number, int64_t returned) {
     }
     if (number == 93 && !result) {
         if (state->size != second) {
-            stage_forget_file_store(file, MIN(state->size, second), 1048576, ordinal);
+            stage_forget_file_store(file, MIN(state->size, second), STAGE_MEMFD_MAX_BYTES, ordinal);
             state->size = second;
             state->content_epoch = ordinal;
         }
         return;
     }
-    if (number == 4 && result <= third &&
-        result <= 1048576 - g_stage_memfd_cursor[first]) {
+    if (number == 4 && result <= third) {
         if (result) {
             stage_forget_file_store(file, g_stage_memfd_cursor[first],
                                     g_stage_memfd_cursor[first] + result, ordinal);
@@ -3839,7 +3853,7 @@ static void apply_pending_mmap(const pending_mmap_t *pending, uint64_t mapped_ad
         unsigned file = stage_memfd_file(pending->fd);
         uint64_t rounded = (pending->size + 4095U) & ~UINT64_C(4095);
         bool supported = is_i386 && page_size == 4096 && file &&
-            pending->size <= 1048576 && pending->prot <= 7 && (pending->prot & 1) &&
+            pending->size <= STAGE_MEMFD_MAX_BYTES && pending->prot <= 7 && (pending->prot & 1) &&
             (pending->flags == 1 || pending->flags == 0x11) && !(pending->offset & 4095) &&
             pending->offset < g_stage_memfd_files[file].size &&
             pending->offset + rounded <= ((g_stage_memfd_files[file].size + 4095) & ~UINT64_C(4095));
@@ -4351,7 +4365,7 @@ static void stage_clear_producers(void) {
             ((page_t *)value)->producer_valid = false;
     }
     for (unsigned file = 1; file < 32; ++file)
-        for (unsigned i = 0; i < 256; ++i)
+        for (unsigned i = 0; i < STAGE_MEMFD_MAX_PAGES; ++i)
             if (g_stage_memfd_files[file].store_pages[i])
                 g_stage_memfd_files[file].store_pages[i]->producer_valid = false;
     g_active_candidate = NULL;
@@ -4378,7 +4392,7 @@ static void stage_invalidate_mapping_range(uint64_t address, uint64_t size) {
         }
     }
     for (unsigned file = 1; file < 32; ++file)
-        for (unsigned i = 0; i < 256; ++i) {
+        for (unsigned i = 0; i < STAGE_MEMFD_MAX_PAGES; ++i) {
             page_t *stored = g_stage_memfd_files[file].store_pages[i];
             if (stored && stored->producer_write_pc >= address && stored->producer_write_pc < end)
                 stored->producer_valid = false;
@@ -4404,7 +4418,7 @@ static void stage_record_shared_store(page_t *source, uint64_t source_address, u
     if (!file || !g_stage_memfd_files[file].valid || stage_memfd_private_mapping(file) ||
         !logical || offset > cache_end || size > cache_end - offset ||
         page_size != 4096 || (source->backing_offset & 4095) ||
-        (offset & 4095) + size > 4096 || offset / 4096 >= 256) {
+        (offset & 4095) + size > 4096 || offset >= STAGE_MEMFD_MAX_BYTES) {
         stage_poison_memfd(file);
         tf_phase1_profile_lost(&g_phase1, "shared_file_store_unsupported");
         return;
@@ -4415,7 +4429,7 @@ static void stage_record_shared_store(page_t *source, uint64_t source_address, u
         g_stage_memfd_files[file].tail_dirty = true;
         g_stage_tail_file_profile = true;
     }
-    page_t **slot = &g_stage_memfd_files[file].store_pages[offset / 4096];
+    page_t **slot = &g_stage_memfd_files[file].store_pages[offset / TF_ELF_I386_PAGE_SIZE];
     if (!*slot)
         *slot = g_new0(page_t, 1);
     page_t *stored = *slot;
@@ -6169,7 +6183,7 @@ static void phase1_release_owned(void) {
     g_clear_pointer(&g_sockets, g_hash_table_destroy);
     g_clear_pointer(&pages, g_hash_table_destroy);
     for (unsigned file = 0; file < 32; ++file)
-        for (unsigned i = 0; i < 256; ++i)
+        for (unsigned i = 0; i < STAGE_MEMFD_MAX_PAGES; ++i)
             g_clear_pointer(&g_stage_memfd_files[file].store_pages[i], page_destroy);
     memset(g_stage_memfd_files, 0, sizeof(g_stage_memfd_files));
     g_memfd_boundary = (DseMemfdBoundary){0};
@@ -6241,7 +6255,7 @@ static unsigned phase1_owner_roots_remaining(void) {
         !!g_oep_scoring + !!g_capture_gaps + !!g_ir_report + !!g_concolic + !!g_phase1.events +
         !!g_phase1.session + !!unmapped_pages + !!g_active_candidate;
     for (unsigned file = 0; file < 32; ++file)
-        for (unsigned i = 0; i < 256; ++i)
+        for (unsigned i = 0; i < STAGE_MEMFD_MAX_PAGES; ++i)
             remaining += !!g_stage_memfd_files[file].store_pages[i];
     return remaining;
 }

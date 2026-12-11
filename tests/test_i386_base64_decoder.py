@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -55,6 +56,21 @@ class DecoderProfileTests(unittest.TestCase):
 
 @unittest.skipUnless(all(os.environ.get(key) for key in RUNTIME), 'requires the paired i386 BusyBox fixtures and plugin')
 class PairedBusyBoxTests(unittest.TestCase):
+    def test_same_size_unknown_image(self):
+        qemu, plugin, _, rebuilt = (Path(os.environ[key]).resolve(strict=True) for key in RUNTIME)
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            image = work / 'busybox'
+            raw = bytearray(rebuilt.read_bytes())
+            raw[9] ^= 1  # EI_PAD, outside the guest instructions
+            image.write_bytes(raw)
+            image.chmod(0o700)
+            run = subprocess.run([qemu, *i386_base64.plugin_options(plugin, work), '-0', 'busybox',
+                                  image, 'base64', '-d'], cwd=work, input=b'QUJD', capture_output=True, timeout=30)
+            self.assertEqual((run.returncode, run.stdout), (0, b'ABC'))
+            finish, = (json.loads(row) for row in (work / 'observer.jsonl').read_text().splitlines())
+            self.assertEqual((finish['status'], finish['reason']), ('unsupported', 'unrecognized_image'))
+
     def test_two_quartets(self):
         qemu, plugin, original, rebuilt = (Path(os.environ[key]).resolve(strict=True) for key in RUNTIME)
         if 'TF_I386_BASE64_OUTPUT' in os.environ:
@@ -67,7 +83,10 @@ class PairedBusyBoxTests(unittest.TestCase):
         cases = []
         for form, elf in (('original', original), ('rebuilt', rebuilt)):
             target = inspect_elf_target(elf)
-            self.assertEqual(target.sha256, i386_base64.IMAGES[form])
+            if form == 'original':
+                self.assertEqual(target.sha256, i386_base64.IMAGES['original'])
+            else:
+                self.assertIn(target.sha256, (i386_base64.IMAGES['rebuilt'], i386_base64.IMAGES['rebuilt_relro']))
             for raw in (b'QUJDQUJD', b'QUJDREVG'):
                 for layout, packets in (('one', (raw,)), ('split', (raw[:2], raw[2:6], raw[6:]))):
                     name = f'{form}-{raw.decode()}-{layout}'

@@ -27,8 +27,25 @@ typedef struct {
     ProvRootKey key;
 } ProvRootRecord;
 
+enum { ROOT_BLOCK = 32, BLOCK_CACHE = 1U << 17 };
+
+typedef struct RootBlock {
+    struct RootBlock *next;
+    ProvRootId ids[ROOT_BLOCK];
+} RootBlock;
+
+/* The last, partial block is stored directly after the pointers. Export the
+ * contiguous API view lazily; its lifetime is still the registry's lifetime. */
 typedef struct {
-    ProvRootId *roots;
+    ProvRootId *view;
+    const RootBlock *blocks[];
+} ChunkedRoots;
+
+typedef struct {
+    union {
+        ProvRootId *roots;        /* fewer than two full blocks */
+        ChunkedRoots *chunks;
+    };
     uint32_t count;
     uint64_t hash;
 } ProvRootSetRecord;
@@ -92,6 +109,9 @@ struct ProvRegistry {
     uint64_t root_set_payload_bytes;
     uint64_t resource_name_bytes;
     ProvRootId *union_scratch;
+    ProvRootId *union_inputs[2];
+    RootBlock *owned_blocks;
+    RootBlock **block_cache;
 };
 
 typedef struct {
@@ -365,6 +385,102 @@ static ProvRootId prov_root_find_locked(ProvRegistry *registry, const ProvRootKe
     return PROV_ROOT_ID_INVALID;
 }
 
+static bool uses_root_blocks(uint32_t count) {
+    return count >= 2 * ROOT_BLOCK;
+}
+
+static const ProvRootId *root_span(const ProvRootSetRecord *set, uint32_t index) {
+    if (!uses_root_blocks(set->count))
+        return set->roots + index;
+    uint32_t blocks = set->count / ROOT_BLOCK;
+    const ProvRootId *base = index / ROOT_BLOCK < blocks ? set->chunks->blocks[index / ROOT_BLOCK]->ids :
+                             (const ProvRootId *)(set->chunks->blocks + blocks);
+    return base + index % ROOT_BLOCK;
+}
+
+static bool root_set_equal(const ProvRootSetRecord *set, const ProvRootId *ids) {
+    for (uint32_t i = 0; i < set->count;) {
+        uint32_t n = set->count - i < ROOT_BLOCK ? set->count - i : ROOT_BLOCK;
+        if (memcmp(root_span(set, i), ids + i, n * sizeof(*ids)))
+            return false;
+        i += n;
+    }
+    return true;
+}
+
+static void copy_roots(const ProvRootSetRecord *set, ProvRootId *dest) {
+    for (uint32_t i = 0; i < set->count;) {
+        uint32_t n = set->count - i < ROOT_BLOCK ? set->count - i : ROOT_BLOCK;
+        memcpy(dest + i, root_span(set, i), n * sizeof(*dest));
+        i += n;
+    }
+}
+
+static const ProvRootId *union_operand(const ProvRootSetRecord *set, ProvRootId **scratch, size_t bytes) {
+    if (!uses_root_blocks(set->count))
+        return set->roots;
+    if (set->chunks->view)
+        return set->chunks->view;
+    if (!*scratch)
+        *scratch = malloc(bytes);
+    if (*scratch)
+        copy_roots(set, *scratch);
+    return *scratch;
+}
+
+static const RootBlock *share_block(ProvRegistry *registry, const ProvRootId *ids) {
+    if (!registry->block_cache) {
+        registry->block_cache = calloc(BLOCK_CACHE, sizeof(*registry->block_cache));
+        if (!registry->block_cache)
+            return NULL;
+        registry->root_set_payload_bytes += BLOCK_CACHE * sizeof(*registry->block_cache);
+    }
+    uint64_t key = ((uint64_t)ids[0] << 32) | ids[ROOT_BLOCK - 1];
+    size_t slot = prov_mix64(key ^ ids[ROOT_BLOCK / 2]) & (BLOCK_CACHE - 1);
+    RootBlock *block = registry->block_cache[slot];
+    if (block && !memcmp(block->ids, ids, sizeof(block->ids)))
+        return block;
+    block = malloc(sizeof(*block));
+    if (!block)
+        return NULL;
+    memcpy(block->ids, ids, sizeof(block->ids));
+    block->next = registry->owned_blocks;
+    registry->owned_blocks = block;
+    registry->block_cache[slot] = block;
+    registry->root_set_payload_bytes += sizeof(*block);
+    return block;
+}
+
+static bool store_roots(ProvRegistry *registry, ProvRootSetRecord *set, const ProvRootId *ids, uint32_t count) {
+    size_t bytes;
+    if (!prov_size_multiply(count, sizeof(*ids), &bytes))
+        return false;
+    if (!uses_root_blocks(count)) {
+        set->roots = malloc(bytes);
+        if (!set->roots)
+            return false;
+        memcpy(set->roots, ids, bytes);
+    } else {
+        uint32_t blocks = count / ROOT_BLOCK, tail = count % ROOT_BLOCK;
+        bytes = sizeof(ChunkedRoots) + (size_t)blocks * sizeof(RootBlock *) + tail * sizeof(*ids);
+        ChunkedRoots *chunks = malloc(bytes);
+        if (!chunks)
+            return false;
+        chunks->view = NULL;
+        for (uint32_t i = 0; i < blocks; ++i) {
+            chunks->blocks[i] = share_block(registry, ids + (size_t)i * ROOT_BLOCK);
+            if (!chunks->blocks[i]) {
+                free(chunks);
+                return false;
+            }
+        }
+        memcpy(chunks->blocks + blocks, ids + blocks * ROOT_BLOCK, tail * sizeof(*ids));
+        set->chunks = chunks;
+    }
+    registry->root_set_payload_bytes += bytes;
+    return true;
+}
+
 static ProvRootSetId prov_root_set_find_locked(ProvRegistry *registry, const ProvRootId *roots,
                                                uint32_t count, uint64_t hash) {
     if (!registry->root_set_bucket_count)
@@ -377,7 +493,7 @@ static ProvRootSetId prov_root_set_find_locked(ProvRegistry *registry, const Pro
             return PROV_ROOT_SET_EMPTY;
         ProvRootSetRecord *record = &registry->root_sets[id - 1];
         if (record->hash == hash && record->count == count &&
-            memcmp(record->roots, roots, (size_t)count * sizeof(*roots)) == 0) {
+            root_set_equal(record, roots)) {
             return id;
         }
         slot = (slot + 1) & mask;
@@ -436,22 +552,14 @@ static ProvRootSetId prov_root_set_intern_sorted_locked(ProvRegistry *registry,
                          &registry->root_set_capacity, registry->root_set_count + 1)) {
         return PROV_ROOT_SET_ID_INVALID;
     }
-    size_t allocation_size = 0;
-    if (!prov_size_multiply(count, sizeof(*roots), &allocation_size)) {
-        return PROV_ROOT_SET_ID_INVALID;
-    }
-    ProvRootId *copy = malloc(allocation_size);
-    if (!copy)
-        return PROV_ROOT_SET_ID_INVALID;
-    memcpy(copy, roots, allocation_size);
-
     ProvRootSetId id = (ProvRootSetId)(registry->root_set_count + 1);
-    ProvRootSetRecord *record = &registry->root_sets[registry->root_set_count++];
-    record->roots = copy;
+    ProvRootSetRecord *record = &registry->root_sets[registry->root_set_count];
+    if (!store_roots(registry, record, roots, count))
+        return PROV_ROOT_SET_ID_INVALID;
+    registry->root_set_count++;
     record->count = count;
     record->hash = hash;
 
-    registry->root_set_payload_bytes += allocation_size;
     registry->semantic_digest = prov_hash_combine(registry->semantic_digest,
         prov_hash_combine(UINT64_C(0x726f6f74736574) ^ id, hash));
 
@@ -576,7 +684,7 @@ static bool prov_small_union_retains_large(const ProvRootSetRecord *small,
     for (uint32_t index = 0; index < small->count; index++) {
         uint32_t low = 0, high = large->count;
         ProvRootId root = small->roots[index];
-        if (large->count == limit && root > large->roots[large->count - 1]) {
+        if (large->count == limit && root > *root_span(large, large->count - 1)) {
             /* This value is beyond the full retained prefix. It changes the
              * truncation flag, but cannot change any stored member. */
             *out_truncated = true;
@@ -584,12 +692,12 @@ static bool prov_small_union_retains_large(const ProvRootSetRecord *small,
         }
         while (low < high) {
             uint32_t middle = low + (high - low) / 2;
-            if (large->roots[middle] < root)
+            if (*root_span(large, middle) < root)
                 low = middle + 1;
             else
                 high = middle;
         }
-        if (low == large->count || large->roots[low] != root)
+        if (low == large->count || *root_span(large, low) != root)
             return false;
     }
     return true;
@@ -651,6 +759,10 @@ static ProvRootSetId prov_root_set_union_locked(ProvRegistry *registry, ProvRoot
     size_t scratch_size = 0;
     if (!prov_size_multiply(limit, sizeof(ProvRootId), &scratch_size))
         return PROV_ROOT_SET_ID_INVALID;
+    const ProvRootId *left_roots = union_operand(left_record, &registry->union_inputs[0], scratch_size);
+    const ProvRootId *right_roots = union_operand(right_record, &registry->union_inputs[1], scratch_size);
+    if (!left_roots || !right_roots)
+        return PROV_ROOT_SET_ID_INVALID;
 #if TF_PROV_FASTPATH
     /* All callers hold the registry mutex; intern_sorted copies the result. */
     if (!registry->union_scratch) {
@@ -676,13 +788,13 @@ static ProvRootSetId prov_root_set_union_locked(ProvRegistry *registry, ProvRoot
         ProvRootId value;
         if (right_index >= right_record->count ||
             (left_index < left_record->count &&
-             left_record->roots[left_index] < right_record->roots[right_index])) {
-            value = left_record->roots[left_index++];
+             left_roots[left_index] < right_roots[right_index])) {
+            value = left_roots[left_index++];
         } else if (left_index >= left_record->count ||
-                   right_record->roots[right_index] < left_record->roots[left_index]) {
-            value = right_record->roots[right_index++];
+                   right_roots[right_index] < left_roots[left_index]) {
+            value = right_roots[right_index++];
         } else {
-            value = left_record->roots[left_index];
+            value = left_roots[left_index];
             left_index++;
             right_index++;
         }
@@ -700,7 +812,15 @@ static ProvRootSetId prov_root_set_union_locked(ProvRegistry *registry, ProvRoot
     bool truncated = unique_count > limit;
     if (truncated)
         registry->root_set_truncations++;
-    ProvRootSetId result = prov_root_set_intern_sorted_locked(registry, merged, stored_count);
+    ProvRootSetId result;
+    if (TF_PROV_FASTPATH && stored_count == left_record->count &&
+        !memcmp(merged, left_roots, (size_t)stored_count * sizeof(*merged)))
+        result = left;
+    else if (TF_PROV_FASTPATH && stored_count == right_record->count &&
+             !memcmp(merged, right_roots, (size_t)stored_count * sizeof(*merged)))
+        result = right;
+    else
+        result = prov_root_set_intern_sorted_locked(registry, merged, stored_count);
 #if !TF_PROV_FASTPATH
     free(merged);
 #endif
@@ -780,8 +900,22 @@ void prov_registry_destroy(ProvRegistry *registry) {
         free(registry->resources[index].display_name);
     }
     for (size_t index = 0; index < registry->root_set_count; index++) {
-        free(registry->root_sets[index].roots);
+        ProvRootSetRecord *set = &registry->root_sets[index];
+        if (uses_root_blocks(set->count)) {
+            free(set->chunks->view);
+            free(set->chunks);
+        } else {
+            free(set->roots);
+        }
     }
+    while (registry->owned_blocks) {
+        RootBlock *block = registry->owned_blocks;
+        registry->owned_blocks = block->next;
+        free(block);
+    }
+    free(registry->block_cache);
+    free(registry->union_inputs[0]);
+    free(registry->union_inputs[1]);
     free(registry->resources);
     free(registry->resource_buckets);
     free(registry->roots);
@@ -826,13 +960,14 @@ void prov_registry_get_stats(ProvRegistry *registry, ProvRegistryStats *out_stat
     out_stats->union_cache_bytes = registry->union_cache_capacity * sizeof(*registry->union_cache);
     out_stats->root_set_payload_bytes = registry->root_set_payload_bytes;
     out_stats->resource_name_bytes = registry->resource_name_bytes;
-    out_stats->union_scratch_bytes = registry->union_scratch
-                                        ? (uint64_t)registry->max_roots_per_set * sizeof(ProvRootId) : 0;
+    size_t buffer_bytes = (size_t)registry->max_roots_per_set * sizeof(ProvRootId);
+    out_stats->union_scratch_bytes = registry->union_scratch ? buffer_bytes : 0;
+    out_stats->union_operand_bytes = (!!registry->union_inputs[0] + !!registry->union_inputs[1]) * buffer_bytes;
     out_stats->registry_accounted_bytes = sizeof(*registry) + out_stats->resource_records_bytes +
         out_stats->root_records_bytes + out_stats->root_set_records_bytes +
         out_stats->label_records_bytes + out_stats->index_bytes + out_stats->union_cache_bytes +
         out_stats->root_set_payload_bytes + out_stats->resource_name_bytes +
-        out_stats->union_scratch_bytes;
+        out_stats->union_scratch_bytes + out_stats->union_operand_bytes;
     pthread_mutex_unlock(&registry->lock);
 }
 
@@ -1057,7 +1192,21 @@ bool prov_root_set_get(ProvRegistry *registry, ProvRootSetId set_id, ProvRootSet
         out_set->count = 0;
     } else {
         ProvRootSetRecord *record = &registry->root_sets[set_id - 1];
-        out_set->roots = record->roots;
+        if (uses_root_blocks(record->count)) {
+            if (!record->chunks->view) {
+                size_t bytes = (size_t)record->count * sizeof(ProvRootId);
+                record->chunks->view = malloc(bytes);
+                if (!record->chunks->view) {
+                    pthread_mutex_unlock(&registry->lock);
+                    return false;
+                }
+                copy_roots(record, record->chunks->view);
+                registry->root_set_payload_bytes += bytes;
+            }
+            out_set->roots = record->chunks->view;
+        } else {
+            out_set->roots = record->roots;
+        }
         out_set->count = record->count;
     }
     pthread_mutex_unlock(&registry->lock);
@@ -1075,12 +1224,12 @@ bool prov_root_set_contains(ProvRegistry *registry, ProvRootSetId set_id, ProvRo
         uint32_t high = record->count;
         while (low < high) {
             uint32_t middle = low + (high - low) / 2;
-            if (record->roots[middle] < root_id)
+            if (*root_span(record, middle) < root_id)
                 low = middle + 1;
             else
                 high = middle;
         }
-        found = low < record->count && record->roots[low] == root_id;
+        found = low < record->count && *root_span(record, low) == root_id;
     }
     pthread_mutex_unlock(&registry->lock);
     return found;
@@ -1097,9 +1246,11 @@ bool prov_root_sets_intersect(ProvRegistry *registry, ProvRootSetId left, ProvRo
         uint32_t ai = 0;
         uint32_t bi = 0;
         while (ai < a->count && bi < b->count) {
-            if (a->roots[ai] < b->roots[bi])
+            ProvRootId left_root = *root_span(a, ai);
+            ProvRootId right_root = *root_span(b, bi);
+            if (left_root < right_root)
                 ai++;
-            else if (b->roots[bi] < a->roots[ai])
+            else if (right_root < left_root)
                 bi++;
             else {
                 intersects = true;
