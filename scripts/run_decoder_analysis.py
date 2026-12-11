@@ -15,6 +15,7 @@ import subprocess
 import tempfile
 import time
 
+from scripts import i386_base64
 from taintforge_env.elf_target import inspect_elf_target
 
 
@@ -85,13 +86,13 @@ def guest_command(qemu, elf, decoder, options):
     return [*command, elf, "-r", "-p"]
 
 
-def run_guest(command, packets):
+def run_guest(command, packets, cwd=None):
     # Packet-mode stdin preserves the write boundaries across guest read calls.
     read_fd, write_fd = os.pipe2(os.O_DIRECT | os.O_CLOEXEC)
     start = time.perf_counter_ns()
     deadline = time.monotonic() + TIME_LIMIT
     with os.fdopen(read_fd, "rb", buffering=0) as source, os.fdopen(write_fd, "wb", buffering=0) as writer:
-        with subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as guest:
+        with subprocess.Popen(command, cwd=cwd, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as guest:
             source.close()
             try:
                 os.set_blocking(write_fd, False)
@@ -121,9 +122,13 @@ def plugin_arguments(plugin, decoder, data, receipt):
 
 
 def unsupported_reason(target, decoder, plugin):
-    if target.arch != "arm" or not target.entry_point & 1:
+    if target.arch == "i386" and decoder == "base64":
+        images = i386_base64.IMAGES.values()
+    elif target.arch == "arm" and target.entry_point & 1:
+        images = PROFILE_ELFS[decoder]
+    else:
         return "decoder_profile_requires_thumb"
-    if target.sha256 not in PROFILE_ELFS[decoder]:
+    if target.sha256 not in images:
         return "no_verified_sites_for_elf"
     if plugin is None:
         return "plugin_not_provided"
@@ -178,20 +183,12 @@ def receipt_bytes(receipt, decoder, data, sizes, count):
     return rows
 
 
-def check_provenance(receipt, decoder, data, packets, stdout, expected_offsets):
-    result = {"status": "unsupported", "reason": receipt["reason"], "last_pc": receipt.get("last_pc"),
-              "bytes": []}
-    if receipt["status"] == "unsupported":
-        return result
-    try:
-        rows = receipt_bytes(receipt, decoder, data, [len(packet) for packet in packets], len(stdout))
-    except (KeyError, TypeError, ValueError) as error:
-        return {**result, "status": "mismatch", "reason": str(error)}
+def byte_details(rows, packets, stdout, expected_offsets):
     membership = [index for index, packet in enumerate(packets, 1) for _ in packet]
     details = []
     for index, (row, value, expected) in enumerate(zip(rows, stdout, expected_offsets, strict=True)):
         offsets = row.get("data_offsets")
-        valid = isinstance(offsets, list) and all(type(pos) is int and 0 <= pos < len(data) for pos in offsets)
+        valid = isinstance(offsets, list) and all(type(pos) is int and 0 <= pos < len(membership) for pos in offsets)
         exact = (valid and type(row.get("value")) is int and row["value"] == value and offsets == expected
                  and row.get("external_data") is False
                  and not (row.get("predicate_offsets") or row.get("address_offsets")))
@@ -199,10 +196,63 @@ def check_provenance(receipt, decoder, data, packets, stdout, expected_offsets):
                         "expected_offsets": expected,
                         "source_reads": [membership[pos] for pos in offsets] if valid else [],
                         "exact": exact})
+    return details
+
+
+def check_provenance(receipt, decoder, data, packets, stdout, expected_offsets):
+    result = {"status": "unsupported", "reason": receipt["reason"], "last_pc": receipt.get("last_pc"),
+              "bytes": []}
+    if receipt["status"] == "unsupported":
+        return result
+    try:
+        rows = receipt_bytes(receipt, decoder, data, [len(packet) for packet in packets], len(stdout))
+        details = byte_details(rows, packets, stdout, expected_offsets)
+    except (KeyError, TypeError, ValueError) as error:
+        return {**result, "status": "mismatch", "reason": str(error)}
     if not all(row["exact"] for row in details):
         return {**result, "status": "mismatch", "reason": "output_byte_or_sources_differ", "bytes": details}
     sink = "decoder_byte_store" if decoder == "base64" else "decoder_register_r0"
     return {**result, "status": "verified", "observation_point": sink, "bytes": details}
+
+
+def observe_case(qemu, plugin, target, decoder, packets, directory, plain, expected_offsets):
+    data = b"".join(packets)
+    directory = directory.resolve()
+    native = target.arch == "i386"
+    receipt = directory / ("observer.jsonl" if native else "observer.json")
+    options = (i386_base64.plugin_options(plugin, directory) if native else
+               plugin_arguments(plugin, decoder, data, receipt))
+    command = guest_command(qemu, Path(target.path), decoder, options)
+    if native:
+        # The general-purpose plugin also writes its own unpacker artifacts.
+        with tempfile.TemporaryDirectory(dir=directory) as work:
+            observed, elapsed = run_guest(command, packets, cwd=work)
+    else:
+        observed, elapsed = run_guest(command, packets)
+    matched = observed == plain
+    try:
+        if native:
+            # The native plugin shares the host stderr stream with QEMU. The
+            # syscall trace identifies guest writes to fd 2 in this invocation.
+            (directory / "observer.stderr").write_bytes(observed[2])
+            trace = (directory / "observer.strace").read_bytes()
+            matched = observed[:2] == plain[:2] and plain[2] == b"" and not i386_base64.STDERR_WRITE.search(trace)
+        if not matched or not receipt.is_file():
+            raise ValueError("observer_execution_differs_or_no_receipt")
+        if native:
+            stores, writes = i386_base64.receipt_rows(receipt, trace, target.sha256, packets, plain[1])
+            stored = byte_details(stores, packets, plain[1], expected_offsets)
+            written = byte_details(writes, packets, plain[1], expected_offsets)
+            exact = all(row["exact"] for row in stored + written)
+            provenance = {"status": "verified" if exact else "mismatch", "observation_point": "stdout_write",
+                          "reason": "stdout_verified" if exact else "output_byte_or_sources_differ",
+                          "bytes": written, "store_bytes": stored}
+        else:
+            provenance = check_provenance(json.loads(receipt.read_bytes()), decoder, data, packets,
+                                          plain[1], expected_offsets)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        provenance = {"status": "mismatch", "reason": str(error), "bytes": []}
+    return matched, provenance, elapsed
 
 
 def run_case(qemu, plugin, target, decoder, name, packets, directory):
@@ -221,16 +271,8 @@ def run_case(qemu, plugin, target, decoder, name, packets, directory):
     if reason:
         case["provenance"] = {"status": "unsupported", "reason": reason, "bytes": []}
     elif case["concrete_match"]:
-        receipt = directory / "observer.json"
-        options = plugin_arguments(plugin, decoder, data, receipt)
-        observed, _ = run_guest(guest_command(qemu, elf, decoder, options), packets)
-        case["observed_execution_match"] = (observed == plain)
-        if observed != plain or not receipt.is_file():
-            case["provenance"] = {"status": "mismatch", "reason": "observer_execution_differs_or_no_receipt",
-                                  "bytes": []}
-        else:
-            report = json.loads(receipt.read_bytes())
-            case["provenance"] = check_provenance(report, decoder, data, packets, stdout, expected_offsets)
+        case["observed_execution_match"], case["provenance"], _ = observe_case(
+            qemu, plugin, target, decoder, packets, directory, plain, expected_offsets)
     else:
         case["provenance"] = {"status": "mismatch", "reason": "plain_execution_or_read_layout_differs", "bytes": []}
     return case
@@ -292,8 +334,10 @@ def summarize_influence(forms):
 
 
 def time_runs(qemu, plugin, elf, decoder, packets, repeats, directory):
-    data = b"".join(packets)
-    stdout, _ = expected_result(decoder, data)
+    target = inspect_elf_target(elf)
+    stdout, expected_offsets = expected_result(decoder, b"".join(packets))
+    expected_run = (0, stdout, b"")
+    plain_command = guest_command(qemu, Path(target.path), decoder, [])
     samples = {"plain": []}
     if plugin is not None:
         samples["observer"] = []
@@ -301,28 +345,40 @@ def time_runs(qemu, plugin, elf, decoder, packets, repeats, directory):
         for index in range(repeats):
             modes = list(samples) if index % 2 == 0 else list(reversed(samples))
             for mode in modes:
-                receipt = Path(tmp) / f"{index}.json"
-                args = plugin_arguments(plugin, decoder, data, receipt) if mode == "observer" else []
-                observed, elapsed = run_guest(guest_command(qemu, elf, decoder, args), packets)
-                if observed != (0, stdout, b"") or (args and json.loads(receipt.read_bytes())["status"] !=
-                                                    "observed_windows"):
+                if mode == "observer":
+                    run_dir = Path(tmp) / str(index)
+                    run_dir.mkdir()
+                    matched, provenance, elapsed = observe_case(qemu, plugin, target, decoder, packets, run_dir,
+                                                                expected_run, expected_offsets)
+                    matched = matched and provenance["status"] == "verified"
+                else:
+                    observed, elapsed = run_guest(plain_command, packets)
+                    matched = observed == expected_run
+                if not matched:
                     raise ValueError("Timing run disagrees with the verified run")
                 samples[mode].append(elapsed)
     medians = {mode: statistics.median(values) / 1e6 for mode, values in samples.items()}
-    return {"repeats": repeats, "scope": "process_launch_to_exit", "median_ms": medians, "samples_ns": samples}
+    timing = {"repeats": repeats, "scope": "process_launch_to_exit", "median_ms": medians, "samples_ns": samples}
+    if plugin is not None and target.arch == "i386":
+        timing["observer_includes_guest_strace"] = True
+    return timing
 
 
 def summarize(cases):
     statuses = [case["provenance"]["status"] for case in cases]
     rows = [row for case in cases for row in case["provenance"]["bytes"]]
     exact = sum(row["exact"] for row in rows)
-    return {"cases": len(cases), "concrete_matches": sum(case["concrete_match"] for case in cases),
-            "verified_cases": statuses.count("verified"), "unsupported_cases": statuses.count("unsupported"),
-            "mismatches": statuses.count("mismatch"),
-            "expected_bytes": sum(len(bytes.fromhex(case["expected_stdout_hex"])) for case in cases),
-            "observed_bytes": len(rows), "exact_bytes": exact,
-            "exact_label_rate": exact / len(rows) if rows else None,
-            "cross_read_exact_bytes": sum(row["exact"] and len(set(row["source_reads"])) > 1 for row in rows)}
+    summary = {"cases": len(cases), "concrete_matches": sum(case["concrete_match"] for case in cases),
+               "verified_cases": statuses.count("verified"), "unsupported_cases": statuses.count("unsupported"),
+               "mismatches": statuses.count("mismatch"),
+               "expected_bytes": sum(len(bytes.fromhex(case["expected_stdout_hex"])) for case in cases),
+               "observed_bytes": len(rows), "exact_bytes": exact,
+               "exact_label_rate": exact / len(rows) if rows else None,
+               "cross_read_exact_bytes": sum(row["exact"] and len(set(row["source_reads"])) > 1 for row in rows)}
+    if any("store_bytes" in case["provenance"] for case in cases):
+        stored = [row for case in cases for row in case["provenance"].get("store_bytes", [])]
+        summary.update(observed_store_bytes=len(stored), exact_store_bytes=sum(row["exact"] for row in stored))
+    return summary
 
 
 def main():
@@ -383,6 +439,9 @@ def main():
     (output / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"{arch}/{args.decoder}: {status}; {summary['concrete_matches']}/{summary['cases']} plain cases, "
           f"{summary['exact_bytes']}/{summary['expected_bytes']} exact byte labels. {output / 'report.json'}")
+    if "exact_store_bytes" in summary:
+        print(f"i386 Base64: {summary['exact_store_bytes']}/{summary['expected_bytes']} exact decoder-store labels, "
+              f"{summary['exact_bytes']}/{summary['expected_bytes']} exact stdout labels.")
     if args.verify_influence:
         print(f"Influence: {influence['verified_layouts']}/{influence['layouts']} verified layouts; "
               f"{influence['confirmed_edges']}/{influence['expected_edges']} confirmed edges in "

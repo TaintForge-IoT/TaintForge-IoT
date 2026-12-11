@@ -3014,6 +3014,8 @@ static bool dse_mem_access_value_u64(qemu_plugin_meminfo_t info, uint32_t size,
 
 static page_t *stage_page_for_pc(uint64_t pc);
 
+#include "i386_base64_dta.h"
+
 static void note_zero_mapping_access(const InsnExecCtx *insn, uint32_t vcpu,
                                      uint64_t address, uint32_t size) {
     oep_cand_t *candidate = g_active_candidate;
@@ -3085,9 +3087,14 @@ static void dse_on_mem_impl(unsigned int vcpu, qemu_plugin_meminfo_t info, uint6
             }
         }
         apply_memory_store_labels(vcpu_state, vaddr, size, meta);
+        if (i386_base64.report && meta &&
+            (exec_ctx->pc == BASE64_HIGH_STORE_PC || exec_ctx->pc == BASE64_PAIR_STORE_PC))
+            i386_base64_store(vcpu, exec_ctx, vaddr, size);
         return;
     }
 
+    if (i386_base64.report && meta && exec_ctx->pc == BASE64_LOAD_PC)
+        i386_base64_load(vcpu, exec_ctx, vaddr, size);
     uint8_t memory_width = (uint8_t)(size < MAX_REG_BYTES ? size : MAX_REG_BYTES);
     ProvLabelId raw_labels[MAX_REG_BYTES];
     ProvLabelId effective_labels[MAX_REG_BYTES];
@@ -6281,6 +6288,7 @@ static void plugin_exit(qemu_plugin_id_t id, void *udata) {
         tf_phase1_profile_lost(&g_phase1, "fork_return_missing");
     /* Reaching process exit without the requested retirement is not success. */
     if (g_retire.state != TF_RETIRE_OFF) tf_retire_abort(89, "retirement_boundary_not_reached");
+    i386_base64_finish();
     phase1_export(true);
     phase1_release_owned();
 }
@@ -6556,6 +6564,8 @@ static void vcpu_insn_exec_impl(unsigned int cpu_index, void *udata) {
             current_eflags_valid = true;
         }
     }
+    if (i386_base64.report)
+        i386_base64_instruction(cpu_index, exec_ctx, regs, current_reg_vals, current_reg_value_valid_mask);
     if (previous_aux && previous_aux_seq_id != 0 && previous_aux->valid &&
         previous_aux->seq_id == previous_aux_seq_id) {
         TF_RUNTIME_SCOPE(&g_runtime_diag, TF_PHASE_ARCHIVE);
@@ -6713,6 +6723,8 @@ static void vcpu_insn_exec_impl(unsigned int cpu_index, void *udata) {
             shadow_mark_incomplete(g_shadow);
             fprintf(stderr, "[PROV] initial main-image seed UNKNOWN; no late reseeding\n");
         }
+        if (i386_base64.report)
+            i386_base64_bind_stdin(cpu_index);
     }
     vcpu_state->brk_entry_valid = false;
     if (is_i386 && exec_ctx->size == 2 && exec_ctx->instr_bytes[0] == 0xcd &&
@@ -7363,6 +7375,8 @@ static void vcpu_syscall_impl(qemu_plugin_id_t id, unsigned int vcpu_idx, int64_
     (void)a8;
     if (!phase1_admit())
         return;
+    if (i386_base64.report)
+        i386_base64_syscall_enter(vcpu_idx, num, a1, a2, a3);
     stage_publish_repeat();
     g_cleanup_transfer.candidate_id = 0;
     if (g_stage_syscall_ordinal == UINT64_MAX) {
@@ -8128,6 +8142,8 @@ static void vcpu_syscall_ret_impl(qemu_plugin_id_t id, unsigned int vcpu_idx, in
     } else {
         apply_pending_input(num, ret);
     }
+    if (i386_base64.report)
+        i386_base64_syscall_return(vcpu_idx, num, ret);
     if (g_pending_mmap.active) {
         pending_mmap_t pending = g_pending_mmap;
         memset(&g_pending_mmap, 0, sizeof(g_pending_mmap));
@@ -8412,6 +8428,10 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
     }
     dse_lift_attach(g_trace, g_aux, &dse_arch_x86);
 
+    if (!i386_base64_options(info, argc, argv)) {
+        fputs("[I386-BASE64-DTA] invalid options or report already exists\n", stderr);
+        goto fail;
+    }
     const TfQemuPluginCallbacks callbacks = {
         .vcpu_init = dse_vcpu_init,
         .translate = vcpu_tb_trans,
