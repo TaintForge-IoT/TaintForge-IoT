@@ -27,6 +27,8 @@ def prepare(args) -> dict:
     out = selected_out.parent.resolve() / selected_out.name
     if out.exists() or out.is_symlink():
         raise ValueError(f"output directory already exists; use resume or a new --out: {out}")
+    if getattr(args, "arm_coverage", False) and not args.rebuilt_from:
+        raise ValueError("--arm-coverage requires an ARM32 --rebuilt-from run")
     fork_case = None
     if getattr(args, "fork_case", None) is not None:
         from taintforge_env.fork_observation import read_case
@@ -228,6 +230,8 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
         binary = stage / "input/rebuilt.elf"
         rebuilt = import_rebuilt(args.rebuilt_from, binary, case_id=getattr(args, "rebuilt_case", None))
     cold_arm = rebuilt is not None and rebuilt.get("architecture") == "arm"
+    if getattr(args, "arm_coverage", False) and not cold_arm:
+        raise ValueError("--arm-coverage requires an ARM32 --rebuilt-from run")
     if cold_arm and (args.network != "none" or fork_case or args.plugin or args.phase1_option or bundle_options):
         raise ValueError("ARM cold replay uses --network none and an ARM emulator without Phase 1 options")
     if not cold_arm and selected is None:
@@ -298,6 +302,8 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
     binding = {"bundle_path": published(bundle_path), "bundle_sha256": bundle["bundle_sha256"]}
     if cold_arm:
         arm_cold.seed_files(rootfs, rebuilt["replay"]["case"])
+        if getattr(args, "arm_coverage", False):
+            binding["coverage"] = True
         runtime["arm_cold"] = binding
     else:
         runtime["phase1"] = dict(binding, options=args.phase1_option)
@@ -399,7 +405,10 @@ def run_session(out: Path, launch: dict, *, max_steps: int, initialize_only=Fals
     write_json(out / "unified_report.json", report)
     failed = report["outcome"] == LoopOutcome.INTERVENTION_REQUIRED
     if "arm_cold" in runtime and report["outcome"] == LoopOutcome.COMPLETED:
-        failed |= report.get("execution", {}).get("arm_cold", {}).get("matched") is not True
+        replay = report.get("execution", {}).get("arm_cold", {})
+        failed |= replay.get("matched") is not True
+        if runtime["arm_cold"].get("coverage"):
+            failed |= replay.get("coverage", {}).get("status") != "complete"
     return report, int(failed)
 
 
@@ -421,6 +430,8 @@ def parser():
     run.add_argument("--rebuilt-from", type=Path, metavar="UNPACK_DIR",
                      help="cold-start a verified i386 or ARM32 ELF from unpacker.unpack")
     run.add_argument("--rebuilt-case", help="ARM32 case ID from the unpack run (default: first case)")
+    run.add_argument("--arm-coverage", action="store_true",
+                     help="report ARM32 payload TB addresses and edges after the first successful stdin read")
     run.add_argument("--retire-phase1", action="store_true",
         help="M3: static i386 input, current heuristic verdict, independent observer and fresh repair attempts")
     run.add_argument("--retirement-selection-delay", type=int, default=16)

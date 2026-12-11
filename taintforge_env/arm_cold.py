@@ -102,10 +102,13 @@ def sandbox_fragments(context, temporary):
     if manifest["loader"]:
         libraries = ":".join(GUEST_TOOL_DIR + path for path in manifest["library_path"])
         command.extend([GUEST_TOOL_DIR + manifest["loader"], "--inhibit-cache", "--library-path", libraries])
-    command.extend([GUEST_TOOL_DIR + "/" + QEMU, "-strace", "-D", "/proc/self/fd/3",
+    command.append(GUEST_TOOL_DIR + "/" + QEMU)
+    if plan.arm_coverage:
+        command.extend(["-d", "exec,nochain"])
+    command.extend(["-strace", "-D", "/proc/self/fd/3",
                     "-0", replay["argv0"], context.guest_binary, *case["argv"]])
     stdin = shlex.quote(str(run / "config/arm-stdin.bin"))
-    trace = shlex.quote(str(run / "logs/qemu_strace.log"))
+    trace = shlex.quote(str(run / "logs" / ("arm-trace.fifo" if plan.arm_coverage else "qemu_strace.log")))
     stdout = shlex.quote(str(run / "logs/arm-stdout"))
     stderr = shlex.quote(str(run / "logs/arm-stderr"))
     # Keep timeout diagnostics outside guest stderr. Exit 124 is also a valid
@@ -174,11 +177,19 @@ def observe(context, rebuilt, returncode):
     if not monitor["present"]:
         raise ValueError("missing ARM timeout monitor output")
     trace = (context.run_dir / "logs/qemu_strace.log").lstat()
-    if not stat.S_ISREG(trace.st_mode) or not trace.st_size:
+    if not stat.S_ISREG(trace.st_mode) or (not trace.st_size and not context.execution_plan.arm_coverage):
         raise ValueError("missing ARM guest syscall trace")
     timed_out = returncode in (124, 137) and bool(monitor["bytes"])
-    return {"matched": not monitor["bytes"] and observed == replay["expected"] and stdin_hash == expected_stdin,
+    result = {"matched": bool(trace.st_size) and not monitor["bytes"] and observed == replay["expected"] and stdin_hash == expected_stdin,
             "timed_out": timed_out, "case_id": case["id"], "observed": observed,
             "expected": replay["expected"], "rebuilt_sha256": rebuilt["rebuilt_sha256"],
             "qemu_sha256": context.execution_plan.qemu_host_sha256,
             "stdin_sha256": stdin_hash, "syscall_trace_bytes": trace.st_size}
+    if context.execution_plan.arm_coverage:
+        coverage = json.loads((context.run_dir / "config/arm_coverage.json").read_bytes())
+        if timed_out:
+            coverage = {"scope": coverage["scope"], "status": "incomplete", "reason": "timeout"}
+        elif coverage["status"] == "complete" and coverage["exit_code"] != returncode:
+            coverage = {"scope": coverage["scope"], "status": "incomplete", "reason": "exit_mismatch"}
+        result["coverage"] = coverage
+    return result

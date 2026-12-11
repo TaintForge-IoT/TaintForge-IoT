@@ -68,6 +68,7 @@ class ExecutionPlan:
     legacy_qemu_guest_path: str | None = None
     analyzer_bundle_path: str | None = None
     analyzer_bundle_sha256: str | None = None
+    arm_coverage: bool = False
 
     @property
     def qemu_required(self) -> bool:
@@ -81,6 +82,8 @@ class ExecutionPlan:
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
+        if not self.arm_coverage:
+            del payload["arm_coverage"]
         payload["backend"] = self.backend.value
         payload["trace_backend"] = self.trace_backend.value
         payload["target"] = self.target.to_dict()
@@ -170,6 +173,8 @@ class ExecutionBackendResolver:
                     raise ExecutionBackendError("analyzer bundle path must be absolute and canonical")
                 if cold_arm:
                     from . import arm_cold
+                    if not isinstance(config.get("coverage", False), bool):
+                        raise ExecutionBackendError("ARM coverage selection must be boolean")
                     manifest = arm_cold.verify_bundle(bundle, config["bundle_sha256"])
                     rebuilt = runtime.get("rebuilt_input", {})
                     if ("phase1" in runtime or runtime.get("network_mode") != "none" or target.arch != "arm"
@@ -191,7 +196,8 @@ class ExecutionBackendResolver:
                     target=target, guest_binary=guest_binary, guest_interpreter=target.interpreter,
                     qemu_binary_name=qemu.name, qemu_host_path=str(qemu),
                     qemu_host_sha256=_sha256_file(qemu), qemu_guest_path="/__taintforge/" + manifest["qemu"],
-                    analyzer_bundle_path=str(bundle), analyzer_bundle_sha256=manifest["bundle_sha256"])
+                    analyzer_bundle_path=str(bundle), analyzer_bundle_sha256=manifest["bundle_sha256"],
+                    arm_coverage=cold_arm and config.get("coverage", False))
             except (OSError, ValueError, RuntimeError) as exc:
                 raise ExecutionBackendError(f"invalid emulator execution backend: {exc}") from exc
 

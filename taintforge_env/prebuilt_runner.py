@@ -11,6 +11,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -866,7 +867,12 @@ exit "$status"
             result = execute(binding, command, self.executor, cwd=self.config.project_root, check=False,
                              stdout_path=stdout_path, stderr_path=stderr_path)
         else:
-            result = self.executor.run(command,cwd=self.config.project_root,check=False,stdout_path=stdout_path,stderr_path=stderr_path)
+            collector = nullcontext()
+            if context.execution_plan.arm_coverage:
+                from .arm_coverage import capture
+                collector = capture(context.run_dir, context.host_binary)
+            with collector:
+                result = self.executor.run(command,cwd=self.config.project_root,check=False,stdout_path=stdout_path,stderr_path=stderr_path)
         exit_path = context.run_dir / "logs" / "guest_exit_code"
         if not exit_path.is_file():
             guard_path = context.run_dir / "config/network_guard_result.json"
