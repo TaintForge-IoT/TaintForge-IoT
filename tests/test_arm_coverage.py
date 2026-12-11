@@ -20,6 +20,78 @@ READ = b"11 read(0,0x2000,1) = 1\n"
 EXIT = b"11 exit_group(2)\n"
 
 
+class FileCoverageTests(unittest.TestCase):
+    def collect(self, *records, selected="./in.hex"):
+        syscalls = io.BytesIO()
+        result = arm_coverage.collect(io.BytesIO(b"".join(records)), syscalls, 0x1001, [(0x1000, 0x1020)], selected)
+        self.assertEqual(syscalls.getvalue(), b"".join(r for r in records if not r.startswith(b"Trace ")))
+        return result
+
+    def test_only_a_read_of_the_open_file_starts_coverage(self):
+        open_file = b'11 openat(AT_FDCWD,"in.hex",O_RDONLY) = 5\n'
+        failed = b"11 read(5,0x2000,1) = -1 errno=4\n"
+        result = self.collect(open_file, tb(0x1000), READ, tb(0x1002), failed, tb(0x1004),
+                              b"11 read(5,0x2000,7) = 6\n", tb(0x1008), tb(0x100a), EXIT)
+        self.assertEqual((result["status"], result["input_file"], result["scope"]),
+                         ("complete", "/in.hex", arm_coverage.FILE_SCOPE))
+        self.assertEqual(result["first_read"], {"syscall": "read", "fd": 5, "bytes": 6})
+        self.assertEqual(result["blocks"], [0x1008, 0x100a])
+        self.assertEqual(result["edges"], [[0x1008, 0x100a]])
+
+    def test_dup_close_ranges_and_eof(self):
+        result = self.collect(tb(0x1000), b'11 open("/in.hex",O_RDONLY) = 4\n',
+                              b"11 fcntl64(4,F_DUPFD_CLOEXEC,7) = 7\n", b"11 dup3(7,8,O_CLOEXEC) = 8\n",
+                              b"11 close_range(4,7,0) = 0\n", b"11 close_range(8,4294967295,4) = 0\n",
+                              b'11 open("other",O_RDONLY) = 4\n', b"11 read(4,0,1) = 1\n", tb(0x1002),
+                              b"11 readv(8,0x2000,1) = 0\n", tb(0x1006), EXIT)
+        self.assertEqual(result["blocks"], [0x1006])
+        self.assertEqual(result["first_read"], {"syscall": "readv", "fd": 8, "bytes": 0})
+
+    def test_no_stale_binding_after_fd_replacement(self):
+        opened = b'11 open("in.hex",O_RDONLY) = 4\n'
+        other = b'11 open("other",O_RDONLY) = 3\n'
+        for replacement in ([b"11 dup2(3,4) = 4\n"], [b"11 close(4) = 0\n", b'11 open("other",O_RDONLY) = 4\n'],
+                            [b"11 close_range(4,6,0) = 0\n", b"11 dup(3) = 4\n"]):
+            with self.subTest(replacement=replacement):
+                result = self.collect(tb(0x1000), opened, other, *replacement, b"11 read(4,0,4) = 4\n", tb(0x1002), EXIT)
+                self.assertEqual(result["reason"], "file_read_not_seen")
+                self.assertNotIn("blocks", result)
+
+    def test_dirfd_survives_chdir_and_failed_dup2(self):
+        result = self.collect(tb(0x1000), b'11 open("/",O_DIRECTORY) = 5\n', b'11 chdir("/other") = 0\n',
+                              b'11 openat(AT_FDCWD,"in.hex",O_RDONLY) = 6\n', b"11 read(6,0,1) = 1\n", tb(0x1002),
+                              b'11 openat(5,"./in.hex",O_RDONLY) = 4\n', b"11 dup2(99,4) = -1 errno=9\n",
+                              b"11 pread64(4,0x2000,1,0) = 1\n", tb(0x100a), EXIT)
+        self.assertEqual(result["first_read"], {"syscall": "pread64", "fd": 4, "bytes": 1})
+        self.assertEqual(result["blocks"], [0x100a])
+
+    def test_missing_and_literal_pathnames_do_not_match(self):
+        for op in (b'11 openat(AT_FDCWD,"in.hex",O_RDONLY) = -1 errno=2\n',
+                   b'11 open("sub/in.hex",O_RDONLY) = 5\n', b'11 open("\\x69n.hex",O_RDONLY) = 5\n'):
+            with self.subTest(op=op):
+                result = self.collect(tb(0x1000), op, b"11 read(5,0,1) = 1\n", READ, tb(0x1002), EXIT)
+                self.assertEqual(result, {"status": "incomplete", "scope": arm_coverage.FILE_SCOPE,
+                                          "input_file": "/in.hex", "reason": "file_read_not_seen"})
+
+    def test_unknown_context_and_openat2_resolution(self):
+        for call in (b"11 Unknown syscall 500\n", b'11 open("in.hex",O_RDONLY <unfinished ...>\n',
+                     b"9" * 5000 + b' open("in.hex",O_RDONLY) = 5\n',
+                     b'11 openat2(7,"/in.hex",{O_RDONLY,RESOLVE_IN_ROOT},24) = 5\n'):
+            result = self.collect(tb(0x1000), call, b"11 read(5,0,1) = 1\n", tb(0x1002), EXIT)
+            self.assertEqual(result["reason"], "file_context_unknown")
+        result = self.collect(tb(0x1000), b'11 openat2(AT_FDCWD,"in.hex",{O_RDONLY,0},24) = 5\n',
+                              b"11 read(5,0,1) = 1\n", tb(0x1002), EXIT)
+        self.assertEqual(result["status"], "complete")
+
+    def test_cli_rejects_an_invalid_selector_before_creating_a_session(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "out"
+            for value in ("", "/", "../in.hex", "//in.hex"):
+                with self.subTest(value=value), self.assertRaisesRegex(ValueError, "guest pathname"):
+                    prepare(parser().parse_args(["run", "--arm-coverage-file", value, "--out", str(out)]))
+            self.assertFalse(out.exists())
+
+
 class ArmCoverageTests(unittest.TestCase):
     def collect(self, *records):
         syscalls = io.BytesIO()

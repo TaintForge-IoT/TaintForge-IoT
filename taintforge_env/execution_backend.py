@@ -69,6 +69,7 @@ class ExecutionPlan:
     analyzer_bundle_path: str | None = None
     analyzer_bundle_sha256: str | None = None
     arm_coverage: bool = False
+    arm_coverage_file: str | None = None
 
     @property
     def qemu_required(self) -> bool:
@@ -84,6 +85,8 @@ class ExecutionPlan:
         payload = asdict(self)
         if not self.arm_coverage:
             del payload["arm_coverage"]
+        if self.arm_coverage_file is None:
+            del payload["arm_coverage_file"]
         payload["backend"] = self.backend.value
         payload["trace_backend"] = self.trace_backend.value
         payload["target"] = self.target.to_dict()
@@ -171,10 +174,16 @@ class ExecutionBackendResolver:
                 bundle = Path(config["bundle_path"])
                 if not bundle.is_absolute() or bundle.resolve() != bundle:
                     raise ExecutionBackendError("analyzer bundle path must be absolute and canonical")
+                coverage_file = None
                 if cold_arm:
                     from . import arm_cold
                     if not isinstance(config.get("coverage", False), bool):
                         raise ExecutionBackendError("ARM coverage selection must be boolean")
+                    if "coverage_file" in config:
+                        from .arm_coverage import normalize_file
+                        coverage_file = normalize_file(config["coverage_file"])
+                        if not config.get("coverage") or coverage_file != config["coverage_file"]:
+                            raise ExecutionBackendError("invalid bound ARM coverage file")
                     manifest = arm_cold.verify_bundle(bundle, config["bundle_sha256"])
                     rebuilt = runtime.get("rebuilt_input", {})
                     if ("phase1" in runtime or runtime.get("network_mode") != "none" or target.arch != "arm"
@@ -197,7 +206,7 @@ class ExecutionBackendResolver:
                     qemu_binary_name=qemu.name, qemu_host_path=str(qemu),
                     qemu_host_sha256=_sha256_file(qemu), qemu_guest_path="/__taintforge/" + manifest["qemu"],
                     analyzer_bundle_path=str(bundle), analyzer_bundle_sha256=manifest["bundle_sha256"],
-                    arm_coverage=cold_arm and config.get("coverage", False))
+                    arm_coverage=cold_arm and config.get("coverage", False), arm_coverage_file=coverage_file)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise ExecutionBackendError(f"invalid emulator execution backend: {exc}") from exc
 

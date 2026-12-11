@@ -187,9 +187,8 @@ def observe(context, rebuilt, returncode):
             "stdin_sha256": stdin_hash, "syscall_trace_bytes": trace.st_size}
     if context.execution_plan.arm_coverage:
         coverage = json.loads((context.run_dir / "config/arm_coverage.json").read_bytes())
-        if timed_out:
-            coverage = {"scope": coverage["scope"], "status": "incomplete", "reason": "timeout"}
-        elif coverage["status"] == "complete" and coverage["exit_code"] != returncode:
-            coverage = {"scope": coverage["scope"], "status": "incomplete", "reason": "exit_mismatch"}
+        if timed_out or (coverage["status"] == "complete" and coverage["exit_code"] != returncode):
+            selection = {key: coverage[key] for key in ("scope", "input_file") if key in coverage}
+            coverage = {**selection, "status": "incomplete", "reason": "timeout" if timed_out else "exit_mismatch"}
         result["coverage"] = coverage
     return result

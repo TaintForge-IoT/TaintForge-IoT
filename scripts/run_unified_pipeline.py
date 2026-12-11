@@ -27,8 +27,12 @@ def prepare(args) -> dict:
     out = selected_out.parent.resolve() / selected_out.name
     if out.exists() or out.is_symlink():
         raise ValueError(f"output directory already exists; use resume or a new --out: {out}")
-    if getattr(args, "arm_coverage", False) and not args.rebuilt_from:
-        raise ValueError("--arm-coverage requires an ARM32 --rebuilt-from run")
+    coverage = {"coverage": True} if getattr(args, "arm_coverage", False) else {}
+    if getattr(args, "arm_coverage_file", None) is not None:
+        from taintforge_env.arm_coverage import normalize_file
+        coverage = {"coverage": True, "coverage_file": normalize_file(args.arm_coverage_file)}
+    if coverage and not args.rebuilt_from:
+        raise ValueError("ARM coverage requires an ARM32 --rebuilt-from run")
     fork_case = None
     if getattr(args, "fork_case", None) is not None:
         from taintforge_env.fork_observation import read_case
@@ -191,7 +195,7 @@ def prepare(args) -> dict:
         stage = Path(staging)
         launch = _prepare_files(
             args, stage, out, selected, binary, capsule_config, policy, dns_server,
-            bundle_options=bundle_options, repair_policy_path=repair_option, fork_case=fork_case,
+            bundle_options=bundle_options, repair_policy_path=repair_option, fork_case=fork_case, coverage=coverage,
         )
         # Publish the complete tree in one Linux operation, even if a competing
         # run or an unrelated empty directory appeared after the initial check.
@@ -204,7 +208,7 @@ def prepare(args) -> dict:
 
 
 def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, dns_server, *,
-                   bundle_options, repair_policy_path, fork_case=None):
+                   bundle_options, repair_policy_path, coverage, fork_case=None):
     capsule_build = None
     if capsule_config is not None:
         if args.retire_phase1:
@@ -230,8 +234,8 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
         binary = stage / "input/rebuilt.elf"
         rebuilt = import_rebuilt(args.rebuilt_from, binary, case_id=getattr(args, "rebuilt_case", None))
     cold_arm = rebuilt is not None and rebuilt.get("architecture") == "arm"
-    if getattr(args, "arm_coverage", False) and not cold_arm:
-        raise ValueError("--arm-coverage requires an ARM32 --rebuilt-from run")
+    if coverage and not cold_arm:
+        raise ValueError("ARM coverage requires an ARM32 --rebuilt-from run")
     if cold_arm and (args.network != "none" or fork_case or args.plugin or args.phase1_option or bundle_options):
         raise ValueError("ARM cold replay uses --network none and an ARM emulator without Phase 1 options")
     if not cold_arm and selected is None:
@@ -302,8 +306,7 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
     binding = {"bundle_path": published(bundle_path), "bundle_sha256": bundle["bundle_sha256"]}
     if cold_arm:
         arm_cold.seed_files(rootfs, rebuilt["replay"]["case"])
-        if getattr(args, "arm_coverage", False):
-            binding["coverage"] = True
+        binding.update(coverage)
         runtime["arm_cold"] = binding
     else:
         runtime["phase1"] = dict(binding, options=args.phase1_option)
@@ -432,6 +435,8 @@ def parser():
     run.add_argument("--rebuilt-case", help="ARM32 case ID from the unpack run (default: first case)")
     run.add_argument("--arm-coverage", action="store_true",
                      help="report ARM32 payload TB addresses and edges after the first successful stdin read")
+    run.add_argument("--arm-coverage-file", metavar="GUEST_PATH",
+                     help="enable ARM32 coverage after the first successful read of this guest file (initial cwd is /)")
     run.add_argument("--retire-phase1", action="store_true",
         help="M3: static i386 input, current heuristic verdict, independent observer and fresh repair attempts")
     run.add_argument("--retirement-selection-delay", type=int, default=16)

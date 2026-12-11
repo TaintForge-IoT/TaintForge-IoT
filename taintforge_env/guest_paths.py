@@ -57,7 +57,7 @@ _READ_FLAGS = {
 }
 
 
-def _descriptor(argument: str) -> int | None:
+def descriptor_number(argument: str) -> int | None:
     token = argument.strip()
     if token == "AT_FDCWD" or re.fullmatch(r"AT_FDCWD<[^<>]*>", token):
         return -100
@@ -68,6 +68,29 @@ def _descriptor(argument: str) -> int | None:
     if value in (0xFFFFFF9C, 0xFFFFFFFFFFFFFF9C):
         return -100
     return value
+
+
+def _close_range(descriptors: dict[int, str], args: str):
+    fields = [part.strip() for part in args.split(",")]
+    if len(fields) == 3:
+        first, last = map(descriptor_number, fields[:2])
+        flags = fields[2].replace("CLOSE_RANGE_UNSHARE", "2").replace("CLOSE_RANGE_CLOEXEC", "4")
+        mask = 0
+        for token in flags.split("|"):
+            bits = descriptor_number(token)
+            if bits is None or bits < 0 or bits & ~6:
+                break
+            mask |= bits
+        else:
+            if mask & 4:  # CLOEXEC changes flags without closing descriptors.
+                return
+            if first is not None and last is not None and first >= 0:
+                last &= 0xffffffff
+                for fd in tuple(descriptors):
+                    if first <= fd <= last:
+                        del descriptors[fd]
+                return
+    descriptors.clear()
 
 
 def open_flags(syscall: str, args: str) -> set[str]:
@@ -85,7 +108,7 @@ def regular_read_flags(flags: set[str]) -> bool:
     return "O_RDONLY" in flags and flags <= _READ_FLAGS
 
 
-def _join(base: str | None, name: str) -> str | None:
+def resolve_guest_path(base: str | None, name: str) -> str | None:
     if not name or len(name) > 4096 or any(ord(c) < 32 or ord(c) == 127 for c in name):
         return None
     path = PurePosixPath(name)
@@ -107,7 +130,7 @@ class _Process:
 
 class GuestPaths:
     def __init__(self, initial_cwd: str | None = None):
-        if initial_cwd is not None and (_join(None, initial_cwd) != initial_cwd):
+        if initial_cwd is not None and (resolve_guest_path(None, initial_cwd) != initial_cwd):
             raise ValueError("initial guest cwd must be a normalized absolute guest path")
         self.initial = initial_cwd
         self.processes: dict[int | None, _Process] = {}
@@ -121,6 +144,10 @@ class GuestPaths:
     def exit(self, pid: int | None):
         self.processes.pop(pid, None)
         self.initial = None
+
+    def descriptor_path(self, pid: int | None, fd: int) -> str | None:
+        state = self.processes.get(pid)
+        return state.descriptors.get(fd) if state else None
 
     def observe(self, event: SyscallEvent):
         if event.execution_context != "guest":
@@ -145,7 +172,7 @@ class GuestPaths:
             self.initial = None
         state = self.processes[pid]
         first = args.split(",", 1)[0]
-        fd = _descriptor(first)
+        fd = descriptor_number(first)
         name = event.path
         resolved = None
         if name and call in _PATH_CALLS:
@@ -153,7 +180,7 @@ class GuestPaths:
             if token:
                 use_fd = call in _AT and fd != -100
                 base = state.descriptors.get(fd) if use_fd else state.cwd
-                resolved = _join(base, name)
+                resolved = resolve_guest_path(base, name)
                 if resolved and not name.startswith("/"):
                     event.resolved_path = resolved
                     event.path_resolution = f"dirfd:{fd}" if use_fd else "cwd"
@@ -198,8 +225,10 @@ class GuestPaths:
                 state.descriptors[result] = location
         elif call == "close":
             state.descriptors.pop(fd, None)
-        elif call in {"execve", "execveat", "close_range"}:
-            # CLOEXEC flags and close_range arguments can be unavailable in QEMU traces.
+        elif call == "close_range":
+            _close_range(state.descriptors, args)
+        elif call in {"execve", "execveat"}:
+            # Per-descriptor CLOEXEC flags can be unavailable in QEMU traces.
             state.descriptors.clear()
         elif call in {"fork", "vfork"} and result > 0:
             if result not in self.processes and len(self.processes) < 1024:

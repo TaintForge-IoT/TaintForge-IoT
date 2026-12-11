@@ -870,7 +870,7 @@ exit "$status"
             collector = nullcontext()
             if context.execution_plan.arm_coverage:
                 from .arm_coverage import capture
-                collector = capture(context.run_dir, context.host_binary)
+                collector = capture(context.run_dir, context.host_binary, context.execution_plan.arm_coverage_file)
             with collector:
                 result = self.executor.run(command,cwd=self.config.project_root,check=False,stdout_path=stdout_path,stderr_path=stderr_path)
         exit_path = context.run_dir / "logs" / "guest_exit_code"
