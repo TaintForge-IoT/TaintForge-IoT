@@ -13,7 +13,7 @@ from scripts.check_outer_vm import (GUEST_TIMEOUT, Monitor, PR_GET_CHILD_SUBREAP
                                    controller, die_with_parent, prctl, readable)
 from taintforge_env.network_acceptance import require
 
-FAULTS = ("guest_timeout", "controller_loss")
+FAULTS = ("guest_timeout", "controller_loss", "supervisor_loss")
 READY_SECONDS = 300
 
 
@@ -31,7 +31,7 @@ def await_fault(row, console, vmfd):
             match = marker.search(data)
             if match:
                 panic = b"Kernel panic - not syncing:" in data[match.end():]
-                if row["case"] == "controller_loss" or panic:
+                if row["case"] != "guest_timeout" or panic:
                     require(not readable(vmfd, 0), "QEMU exited before fault injection")
                     row.update(boot_id=str(uuid.UUID(match[1].decode())), kernel_panic_observed=panic)
                     return

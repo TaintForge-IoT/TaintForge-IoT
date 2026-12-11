@@ -88,7 +88,7 @@ def execute(result):
     # Exclusive creation detects earlier boots or stale acceptance output.
     WORK.mkdir()
     result["fresh_work_directory"] = True
-    if result["job"] in ("guest_timeout", "controller_loss"):
+    if result["job"] in ("guest_timeout", "controller_loss", "supervisor_loss"):
         return wait_for_fault(result)
     if result["job"] == "pipeline":
         return pipeline(result)

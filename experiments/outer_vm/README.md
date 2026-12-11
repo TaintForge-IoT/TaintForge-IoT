@@ -57,11 +57,39 @@ The runner boots five private copies of one immutable ext4 image in order. Each 
 
 The file-input pipeline fixture is `experiments/afl_file/guest.S`, SHA-256 of the resulting stripped ELF `3a184c787b92cb468c96a3209f8387a89b3f8956de2178a72940828f60087710`. The two recovery boots use the TCP fixture documented above. For the pipeline, the host checks the ELF bytes and the campaign's executable hash, the number of submitted and finished child cases, a Phase 2 result during AFL execution, growth of the seed queue, actual AFL statistics and successful service cleanup.
 
-The extra Arch inputs are pinned in `linux/pipeline.lock`. The builder verifies the SHA-256 of upstream QEMU 11.0.1, applies the project's warm ABI patch and builds the i386 linux-user target with downloads disabled. It installs the pinned AFL++ executable from the Arch package. If the private build chroot is unavailable, the pipeline service builds warm QEMU on its own disk from the verified archive. The mode and selected binaries' hashes appear in `build.json` and the guest receipt. Only the lifecycle profile needs these extra inputs.
+The extra Arch inputs are pinned in `linux/pipeline.lock`. The builder verifies the SHA-256 of upstream QEMU 11.0.1, applies the project's warm ABI patch and builds the i386 linux-user target with downloads disabled. It installs the pinned AFL++ executable from the Arch package. If the private build chroot is unavailable, the pipeline service builds warm QEMU on its own disk from the verified archive. The mode and selected binaries' hashes appear in `build.json` and the guest receipt. The lifecycle and recovery profiles use these extra inputs.
 
 Each scenario records its initial disk hash, kernel boot ID, QMP device inventory, QEMU's exit status, who reaped it, and removal of the writable disk and its directory. Fault runs retain the disk and serial markers in `fault.json` and `console.log`. The pipeline run exports `acceptance.json`, `campaign.json` and AFL's `fuzzer_stats`. Open the top-level `report.json` for the overall verdict. A successful KVM run sets `kvm_verified=true`. Software-mode lifecycle runs use an instruction-counted guest clock for guest-side time limits. Host watchdogs use real monotonic time on both accelerators.
 
-The controller-loss case leaves the outer supervisor alive to reap children and delete the disk. Killing the supervisor itself or cutting power to the host is outside this test. The three-phase result covers the bundled file-input fixture in the AFL profile. It does not certify arbitrary untrusted inputs or a DTA/DSE campaign.
+The three-phase acceptance covers the bundled file-input ELF in the AFL profile. The controller-loss case keeps the supervisor alive to observe QEMU's exit.
+
+## Linux supervisor recovery
+
+Run the five lifecycle cases, then kill the VM supervisor and boot the TCP fixture again from the same reference image.
+
+```sh
+tf_out="$(mktemp -d)/kvm"
+python3 -B scripts/check_outer_linux.py --profile recovery --accel kvm --out "$tf_out"
+```
+
+All Linux profiles register a private workspace in `outer-run.json` before building the image. A separate host process (the guardian) holds an exclusive lock on the result directory and runs the VM supervisor as its child. It uses Linux child subreaping and `waitpid` to collect orphaned descendants. Loss of the command-line process closes a private socket and triggers the same cleanup. A surviving build helper is terminated only after it becomes the guardian's direct child. The guardian records that the tree has exited before removing the registered workspace. The package cache and the permanent report are outside that workspace.
+
+| Case | Required observations |
+| --- | --- |
+| `supervisor_loss` | Linux syncs the fault record and announces the current nonce and boot ID over serial. The guardian sends SIGKILL to the supervisor by pidfd and collects actual exit statuses of the supervisor, controller and QEMU. The fault must need no further signals. The disk record must match serial. The interrupted run and removal of its disk and directory are recorded in `supervisor_loss/interrupted.json`. |
+| `recovery_tcp` | A new writable disk starts with the reference SHA-256. A distinct kernel boot ID, exact `NET6_OK\n`, clean guest poweroff, QEMU exit zero and disk removal are required. |
+
+The expected interruption appears as `status=interrupted` in the nested report. The outer acceptance records `passed` after verifying that interruption and the following TCP run. On TCG it retains `kvm_verified=false`.
+
+To finish or verify cleanup of a known result directory, run the following in the same shell.
+
+```sh
+python3 -B scripts/check_outer_linux.py --recover "$tf_out"
+```
+
+Recovery reads the original journal and checks the directory owner, inode and run ID. A repeated call returns the saved report. An active run keeps its lock. If the guardian itself disappears before recording that all children exited, same-boot recovery retains the workspace and reports the missing evidence. A subsequent host boot permits cleanup with the recorded reason `host_restarted`. The KVM profile exercises process loss on a running host. Result directories created by older versions have no recovery journal.
+
+A refused fork records `guardian_start_failed` or `supervisor_start_failed` and closes the run before the VM starts. After collecting all child processes, the guardian syncs a `reaped` journal record before reading the workload result. If the result is unreadable or the guardian disappears at this point, cleanup can finish on the same host boot. The recovered report records `failed` with reason `result_unavailable`, the observed supervisor exit status and the last available host checkpoint. During fault evidence collection the journal returns to `active` until the host disk reader and its children exit. A successful `--recover` exit code reports completion of cleanup.
 
 ## NET-9 disk budget
 

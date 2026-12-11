@@ -183,7 +183,7 @@ def build_image(directory, cache, out, *, pipeline=False):
             "packages_lock_sha256": sha(HERE / "packages.lock"), "project_files_sha256": sources,
             "recipe_sha256": {name: sha(HERE / name) for name in
                 ("init.sh", "build_image.py", "packages.py", "capsule.service", "guest.py",
-                 "build_plugins.sh", "build_chroot.sh", "lifecycle.py")}}
+                 "build_plugins.sh", "build_chroot.sh", "lifecycle.py", "recovery.py")}}
     shutil.copyfile(HERE / "packages.lock", out / "packages.lock")
     if pipeline:
         info["pipeline"] = pipeline_info
