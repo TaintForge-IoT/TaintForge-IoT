@@ -1,4 +1,5 @@
 import ctypes
+import errno
 import json
 import os
 from pathlib import Path
@@ -52,6 +53,141 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(recovery.recover(self.out), result)
         self.assertEqual(recovery.recover(self.out), result)
         self.assertEqual(record(self.out / recovery.JOURNAL)["state"], "finished")
+
+    def test_refused_fork_finishes_without_starting_the_workload(self):
+        fork = os.fork
+        launcher = os.getpid()
+        for role in ("guardian", "supervisor"):
+            with self.subTest(role=role):
+                out = self.root / role
+
+                def start():
+                    child_role = "guardian" if os.getpid() == launcher else "supervisor"
+                    if child_role == role:
+                        raise BlockingIOError(errno.EAGAIN, "injected fork failure")
+                    return fork()
+
+                def execute(report, work, notice):
+                    (out / "started").touch()
+
+                with patch.object(os, "fork", start):
+                    result = recovery.guarded(out, initial(), execute)
+                self.assertEqual((result["status"], result["reason"]), ("failed", role + "_start_failed"))
+                self.assertIn("injected fork failure", result["error"])
+                self.assertFalse((out / "started").exists())
+                self.assertNotIn("supervisor_returncode", result)
+                self.assertNotIn("descendants_reaped", result)
+                self.assertFalse(result["kvm_verified"])
+                self.assertTrue(result["workspace_removed"])
+                self.assertEqual(record(out / recovery.JOURNAL)["state"], "finished")
+                self.assertEqual(recovery.recover(out), result)
+
+    def test_worker_receipt_read_error_keeps_checkpoint_and_cleans_disk(self):
+        def execute(report, work, notice):
+            (work / "root.raw").touch()
+            report["runs"] = [{"case": "first", "status": "passed"},
+                              {"case": "next", "status": "running", "disk_created": True}]
+            vm.write_json(self.out / "report.json", report)
+            report.update(status="passed", kvm_verified=True)
+
+        read = recovery.read_record
+
+        def fail_read(directory, name):
+            if name == "worker-result.json":
+                raise OSError(errno.EIO, "injected receipt read failure")
+            return read(directory, name)
+
+        with patch.object(recovery, "read_record", fail_read):
+            result = recovery.guarded(self.out, initial(), execute)
+        self.assertEqual((result["status"], result["reason"]), ("failed", "result_unavailable"))
+        self.assertIn("injected receipt read failure", result["error"])
+        self.assertEqual([row["status"] for row in result["runs"]], ["passed", "failed"])
+        self.assertTrue(result["runs"][1]["private_disk_removed"] and result["runs"][1]["disk_directory_removed"])
+        self.assertEqual(result["supervisor_returncode"], 0)
+        self.assertTrue(result["descendants_reaped"] and result["workspace_removed"])
+        self.assertFalse(result["kvm_verified"])
+        self.assertFalse((self.out / ("image-" + result["run_id"])).exists())
+        self.assertEqual(recovery.recover(self.out), result)
+        self.assertEqual(recovery.recover(self.out), result)
+
+    def test_guardian_loss_before_receipt_read_allows_same_boot_recovery(self):
+        def execute(report, work, notice):
+            (work / "root.raw").touch()
+            report.update(status="passed", kvm_verified=True)
+
+        read = recovery.read_record
+
+        def stop_guardian(directory, name):
+            if name == "worker-result.json":
+                os.kill(os.getpid(), signal.SIGKILL)
+            return read(directory, name)
+
+        with patch.object(recovery, "read_record", stop_guardian):
+            with self.assertRaisesRegex(RuntimeError, "guardian stopped"):
+                recovery.guarded(self.out, initial(), execute)
+        journal = record(self.out / recovery.JOURNAL)
+        self.assertEqual(journal["state"], "reaped")
+        work = self.out / ("image-" + journal["run_id"])
+        self.assertTrue((work / "root.raw").exists())
+        # A foreign checkpoint cannot authorize cleanup. If the checkpoint
+        # is missing, the registered journal alone identifies this run.
+        checkpoint = self.out / "report.json"
+        vm.write_json(checkpoint, dict(initial(), run_id=uuid.uuid4().hex))
+        with self.assertRaisesRegex(ValueError, "different run"):
+            recovery.recover(self.out)
+        self.assertTrue(work.exists())
+        checkpoint.unlink()
+        result = json.loads(subprocess.check_output([sys.executable, "-B", vm.__file__, "--recover", self.out]))
+        self.assertEqual((result["status"], result["reason"]), ("failed", "result_unavailable"))
+        self.assertEqual(result["supervisor_returncode"], 0)
+        self.assertTrue(result["descendants_reaped"] and result["workspace_removed"])
+        self.assertFalse(result["kvm_verified"])
+        self.assertFalse(work.exists())
+        self.assertEqual(recovery.recover(self.out), result)
+
+    def test_unconfirmed_drain_keeps_workspace_on_the_same_boot(self):
+        def execute(report, work, notice):
+            (work / "root.raw").touch()
+
+        with patch.object(recovery, "drain", side_effect=TimeoutError("drain incomplete")):
+            result = recovery.guarded(self.out, initial(), execute)
+        self.assertEqual(result["status"], "recovery_pending")
+        self.assertEqual(record(self.out / recovery.JOURNAL)["state"], "active")
+        with self.assertRaisesRegex(ValueError, "no proof"):
+            recovery.recover(self.out)
+        self.assertTrue((self.out / ("image-" + result["run_id"]) / "root.raw").is_file())
+
+    def test_guardian_loss_with_live_receipt_reader_retains_disk(self):
+        previous = ctypes.c_int()
+        prctl(PR_GET_CHILD_SUBREAPER, ctypes.byref(previous))
+        prctl(PR_SET_CHILD_SUBREAPER, 1)
+        self.addCleanup(prctl, PR_SET_CHILD_SUBREAPER, previous.value)
+        row = {"case": "supervisor_loss", "nonce": "current", "status": "running"}
+
+        def execute(report, work, notice):
+            (work / "root.raw").touch()
+            notice.send(json.dumps(dict(row, supervisor_pid=os.getpid(), disk_created=True)).encode())
+            time.sleep(10)
+
+        def collect(work, report):
+            reader = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"])
+            (self.root / "reader.pid").write_text(str(reader.pid))
+            os.kill(os.getpid(), signal.SIGKILL)
+
+        with self.assertRaisesRegex(RuntimeError, "guardian stopped"):
+            recovery.guarded(self.out, dict(initial(), runs=[row]), execute, after_loss=collect)
+        pid = int((self.root / "reader.pid").read_text())
+        readerfd = os.pidfd_open(pid)
+        try:
+            self.assertFalse(recovery.readable(readerfd, 0))
+            with self.assertRaisesRegex(ValueError, "no proof"):
+                recovery.recover(self.out)
+            journal = record(self.out / recovery.JOURNAL)
+            self.assertTrue((self.out / ("image-" + journal["run_id"]) / "root.raw").is_file())
+        finally:
+            signal.pidfd_send_signal(readerfd, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            os.close(readerfd)
 
     def test_loss_of_real_supervisor_and_loss_of_command_line_process(self):
         previous = ctypes.c_int()

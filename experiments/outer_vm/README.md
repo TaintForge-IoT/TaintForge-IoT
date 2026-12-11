@@ -89,6 +89,8 @@ python3 -B scripts/check_outer_linux.py --recover "$tf_out"
 
 Recovery reads the original journal and checks the directory owner, inode and run ID. A repeated call returns the saved report. An active run keeps its lock. If the guardian itself disappears before recording that all children exited, same-boot recovery retains the workspace and reports the missing evidence. A subsequent host boot permits cleanup with the recorded reason `host_restarted`. The KVM profile exercises process loss on a running host. Result directories created by older versions have no recovery journal.
 
+A refused fork records `guardian_start_failed` or `supervisor_start_failed` and closes the run before the VM starts. After collecting all child processes, the guardian syncs a `reaped` journal record before reading the workload result. If the result is unreadable or the guardian disappears at this point, cleanup can finish on the same host boot. The recovered report records `failed` with reason `result_unavailable`, the observed supervisor exit status and the last available host checkpoint. During fault evidence collection the journal returns to `active` until the host disk reader and its children exit. A successful `--recover` exit code reports completion of cleanup.
+
 ## NET-9 disk budget
 
 NET-9 uses the existing native capsule and network runners. The full matrix starts at `scripts/run_network_acceptance.py --profile full`. It estimates the space needed by the first stability round from earlier capsule suites, using a minimum estimate of 1 GiB. Later rounds also consider actual free-space decreases observed in earlier rounds. The default floor is 256 MiB. Configure them with `--round-estimate-mib` and `--min-free-mib`.

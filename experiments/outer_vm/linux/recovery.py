@@ -78,7 +78,49 @@ def remove_workspace(fd, name):
         shutil.rmtree(name, dir_fd=fd)
 
 
-def finish(fd, journal):
+def checked_result(result, run_id):
+    require(isinstance(result, dict) and result.get("run_id") == run_id
+            and isinstance(result.get("runs"), list) and all(isinstance(row, dict) for row in result["runs"]),
+            "report belongs to a different run")
+    return result
+
+
+def save_active(fd, journal):
+    journal.pop("result", None)
+    journal.pop("process_exit", None)
+    journal["state"] = "active"
+    save(fd, JOURNAL, journal)
+
+
+def save_drained(fd, journal, result):
+    journal.update(state="drained", result=result)
+    journal.pop("process_exit", None)
+    save(fd, JOURNAL, journal)
+
+
+def unverified_result(root, journal, error):
+    """Keep host observations when the final workload receipt is unavailable."""
+    run_id = journal["run_id"]
+    result = checked_result(journal["result"], run_id)
+    observed = journal["process_exit"]
+    require(isinstance(observed, dict) and observed.get("descendants_reaped") is True
+            and type(observed.get("supervisor_returncode")) is int
+            and isinstance(observed.get("forced_descendants"), list), "incomplete process exit record")
+    try:
+        checkpoint = read_record(root, "report.json")
+    except (OSError, ValueError):
+        pass  # The journal has the initial report for this run.
+    else:
+        result = checked_result(checkpoint, run_id)
+    set_outcome(result, "failed", "result_unavailable")
+    result.update(supervisor_returncode=observed["supervisor_returncode"], descendants_reaped=True,
+                  forced_descendants=observed["forced_descendants"])
+    if error:
+        result["error"] = error
+    return result
+
+
+def finish(fd, journal, *, receipt_error=None):
     root = Path(f"/proc/self/fd/{fd}")
     run_id = journal["run_id"]
     require(journal["schema"] == SCHEMA and journal["directory"] == identity(fd)
@@ -87,20 +129,20 @@ def finish(fd, journal):
     boot_id = journal["host_boot_id"]
     require(isinstance(boot_id, str) and str(uuid.UUID(boot_id)) == boot_id, "invalid registered host boot ID")
     work = "image-" + run_id
-    result = journal["result"] if journal["state"] == "drained" else read_record(root, "report.json")
-    require(isinstance(result, dict) and result.get("run_id") == run_id
-            and isinstance(result.get("runs"), list), "report belongs to a different run")
-    if journal["state"] == "finished":
+    if journal["state"] == "reaped":
+        save_drained(fd, journal, unverified_result(root, journal, receipt_error))
+    state = journal["state"]
+    result = journal["result"] if state == "drained" else read_record(root, "report.json")
+    checked_result(result, run_id)
+    if state == "finished":
         require(result.get("workspace_removed") is True and not os.path.lexists(root / work),
                 "work directory reappeared or final report is incomplete")
         return result
-    if journal["state"] != "drained":
-        require(journal["state"] == "registered" or
-                (journal["state"] == "active" and boot_id != BOOT_ID.read_text().strip()),
+    if state != "drained":
+        require(state == "registered" or (state == "active" and boot_id != BOOT_ID.read_text().strip()),
                 "no proof that this run's descendants have exited; retained its workspace")
-        interrupt(result, "interrupted_before_start" if journal["state"] == "registered" else "host_restarted")
-        journal.update(state="drained", result=result)
-        save(fd, JOURNAL, journal)
+        interrupt(result, "interrupted_before_start" if state == "registered" else "host_restarted")
+        save_drained(fd, journal, result)
     # This is the only recursive deletion in recovery. The name is derived
     # from the registered UUID, under the locked, inode-bound result directory.
     if os.path.lexists(root / work):
@@ -108,7 +150,8 @@ def finish(fd, journal):
     require(not os.path.lexists(root / work), "private workspace survived cleanup")
     result["workspace_removed"] = True
     for row in result["runs"]:
-        if row.get("status") == "interrupted" and row.get("disk_created"):
+        if row.get("disk_created") and (row.get("status") == "interrupted"
+                                        or row.get("reason") == "result_unavailable"):
             row.update(private_disk_removed=True, disk_directory_removed=True)
     save(fd, "report.json", result)
     journal.pop("result", None)
@@ -123,11 +166,33 @@ def recover(out):
         return finish(fd, read_record(root, JOURNAL))
 
 
-def interrupt(report, reason):
-    report.update(status="interrupted", reason=reason, kvm_verified=False)
+def set_outcome(report, status, reason):
+    report.update(status=status, reason=reason, kvm_verified=False)
     for row in report["runs"]:
         if row.get("status") == "running":
-            row.update(status="interrupted", reason=reason)
+            row.update(status=status, reason=reason)
+
+
+def interrupt(report, reason):
+    set_outcome(report, "interrupted", reason)
+
+
+def fork_with_channel(kind):
+    parent, child = socket.socketpair(socket.AF_UNIX, kind)
+    try:
+        pid = os.fork()
+    except BaseException:
+        parent.close()
+        child.close()
+        raise
+    return pid, parent, child
+
+
+def failed_start(fd, journal, report, reason, exc):
+    set_outcome(report, "failed", reason)
+    report["error"] = f"{type(exc).__name__}: {exc}"
+    save_drained(fd, journal, report)
+    return finish(fd, journal)
 
 
 def kill_children():
@@ -220,11 +285,13 @@ def guardian(out, fd, journal, initial, execute, control, after_loss):
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     prctl(PR_SET_CHILD_SUBREAPER, 1)
     work = out / ("image-" + journal["run_id"])
-    journal["state"] = "active"
-    save(fd, JOURNAL, journal)
-    receive, send = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    save_active(fd, journal)
     parent = os.getpid()
-    worker = os.fork()
+    try:
+        worker, receive, send = fork_with_channel(socket.SOCK_SEQPACKET)
+    except OSError as exc:
+        failed_start(fd, journal, initial, "supervisor_start_failed", exc)
+        return
     if worker == 0:
         code = 1
         try:
@@ -252,13 +319,21 @@ def guardian(out, fd, journal, initial, execute, control, after_loss):
                 require(readable(workerfd, 15), "supervisor survived SIGKILL")
             _, status = os.waitpid(worker, 0)
             exits, forced = drain()
+            rc = os.waitstatus_to_exitcode(status)
+            observed = dict(supervisor_returncode=rc, descendants_reaped=True, forced_descendants=forced)
+            # Record exit evidence before reading the workload result.
+            journal.update(state="reaped", process_exit=observed, result=initial)
+            save(fd, JOURNAL, journal)
         finally:
             os.close(workerfd)
-    rc = os.waitstatus_to_exitcode(status)
-    if rc == 0:
-        result = read_record(work, "worker-result.json")
-    else:
-        result = read_record(Path(f"/proc/self/fd/{fd}"), "report.json")
+    root = Path(f"/proc/self/fd/{fd}")
+    directory, name = (work, "worker-result.json") if rc == 0 else (root, "report.json")
+    try:
+        result = checked_result(read_record(directory, name), journal["run_id"])
+    except (OSError, ValueError) as exc:
+        finish(fd, journal, receipt_error=f"{name}: {type(exc).__name__}: {exc}")
+        return
+    if rc != 0:
         if result["runs"] and result["runs"][-1]["status"] == "running":
             row = result["runs"][-1]
             row.update(ready)
@@ -271,18 +346,23 @@ def guardian(out, fd, journal, initial, execute, control, after_loss):
         interrupt(result, reason or "supervisor_lost")
         if rc > 0:
             error = f"supervisor exited with status {rc}"
-    result.update(supervisor_returncode=rc, descendants_reaped=True, forced_descendants=forced)
+    result.update(observed)
     if rc == 0 and exits and result["status"] == "passed":
         error = "live or unreaped descendants remained after the supervisor finished"
     if ready and after_loss:
+        # The disk evidence reader may start another host process (debugfs).
+        save_active(fd, journal)
         try:
             after_loss(work, result)
         except Exception as exc:
             error = f"{type(exc).__name__}: {exc}"
+        reader_exits, reader_forced = drain()
+        if reader_exits:
+            result["forced_descendants"] = sorted(set(forced).union(reader_forced))
+            error = error or "unreaped descendants remained after fault evidence collection"
     if error:
         result.update(status="failed", kvm_verified=False, error=error)
-    journal.update(state="drained", result=result)
-    save(fd, JOURNAL, journal)
+    save_drained(fd, journal, result)
     finish(fd, journal)
 
 
@@ -296,8 +376,10 @@ def guarded(out, report, execute, *, after_loss=None):
         report["run_id"] = journal["run_id"]
         save(fd, "report.json", report)
         save(fd, JOURNAL, journal)
-        caller, control = socket.socketpair()
-        keeper = os.fork()
+        try:
+            keeper, caller, control = fork_with_channel(socket.SOCK_STREAM)
+        except OSError as exc:
+            return failed_start(fd, journal, report, "guardian_start_failed", exc)
         if keeper == 0:
             code = 1
             try:
