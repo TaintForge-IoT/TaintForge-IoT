@@ -30,6 +30,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--network-repair-policy", type=Path)
     parser.add_argument("--network-policy", type=Path)
     parser.add_argument("--repair-files", type=Path, help="bound catalog of supplied guest files")
+    parser.add_argument("--repair-file-scope", nargs=2, metavar=("GUEST_PATH", "SHA256"),
+                        help="restrict supplied files to one observed path and digest")
     return parser.parse_args()
 
 
@@ -41,6 +43,9 @@ def main() -> int:
         authorization = NetworkRepairPolicy.load(args.network_repair_policy) if args.network_repair_policy else None
         active = load_network_policy(args.network_policy) if args.network_policy else None
         supplied = load_catalog(args.repair_files) if args.repair_files else {}
+        if args.repair_file_scope:
+            path, digest = args.repair_file_scope
+            supplied = {p: f for p, f in supplied.items() if p == path and f.sha256 == digest}
         plan = RepairPlanner(
             network_repair_policy=authorization, network_policy=active, supplied_files=supplied,
         ).plan_file(args.requirements, args.out)

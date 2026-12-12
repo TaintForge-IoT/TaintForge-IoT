@@ -91,6 +91,14 @@ Recovery reads the original journal and checks the directory owner, inode and ru
 
 A refused fork records `guardian_start_failed` or `supervisor_start_failed` and closes the run before the VM starts. After collecting all child processes, the guardian syncs a `reaped` journal record before reading the workload result. If the result is unreadable or the guardian disappears at this point, cleanup can finish on the same host boot. The recovered report records `failed` with reason `result_unavailable`, the observed supervisor exit status and the last available host checkpoint. During fault evidence collection the journal returns to `active` until the host disk reader and its children exit. A successful `--recover` exit code reports completion of cleanup.
 
+## Child-owned file repair inside Linux
+
+`python3 -B scripts/check_outer_linux.py --profile fork-file --accel kvm` boots the pinned offline x86-64 guest twice. Each boot starts with a private copy of the clean image and runs the same static i386 child-writer fixture. The child consumes `PING`, receives `ENOENT` on a read-only open of `/etc/device.conf` and exits with status 10. The unified pipeline pauses after this attempt. A separate `resume` applies the operator-supplied four bytes `blue`. The child reads through EOF, writes `PING:blue\n` and exits with status 0.
+
+Each boot also runs one independent control. The first uses a parent that writes the expected bytes and verifies the child goal stays false. The second saves the real child trace, withholds its final kernel exit record in the control's second attempt, and requires an incomplete outcome. The positive sessions retain their complete evidence.
+
+The host reads the claims, finalized plan, application receipt, ELF, file contents, Phase 1 events, per-PID traces and stdout from each powered-off disk. It reconstructs both process outcomes using the original descriptor paths, which include the boot nonce. Inspect `report.json` for `positive.attempts` and `control.attempts`. The original reports and traces are under `first/{positive,control}/` and `cold_restart/{positive,control}/`. The tracer package is pinned in `strace.lock`. Use `--accel tcg` to run the same acceptance with software emulation.
+
 ## NET-9 disk budget
 
 NET-9 uses the existing native capsule and network runners. The full matrix starts at `scripts/run_network_acceptance.py --profile full`. It estimates the space needed by the first stability round from earlier capsule suites, using a minimum estimate of 1 GiB. Later rounds also consider actual free-space decreases observed in earlier rounds. The default floor is 256 MiB. Configure them with `--round-estimate-mib` and `--min-free-mib`.

@@ -45,6 +45,13 @@ class RequirementEvidence:
     summary: str
     raw: str | None = None
     event_index: int | None = None
+    pid: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        row = asdict(self)
+        if self.pid is None:
+            del row["pid"]
+        return row
 
     @classmethod
     def from_dict(cls, raw: Any, *, location: str) -> RequirementEvidence:
@@ -64,6 +71,7 @@ class RequirementEvidence:
             summary=summary,
             raw=raw_text,
             event_index=event_index,
+            pid=_optional_int(value.get("pid"), f"{location}.pid"),
         )
 
 
@@ -96,7 +104,7 @@ class RuntimeRequirement:
             "confidence": self.confidence,
             "repairable": self.repairable,
             "errno": self.errno,
-            "evidence": [asdict(item) for item in self.evidence],
+            "evidence": [item.to_dict() for item in self.evidence],
             "details": dict(self.details),
         }
 

@@ -92,7 +92,7 @@ def execute(result):
         return wait_for_fault(result)
     if result["job"] == "pipeline":
         return pipeline(result)
-    if result["job"] != "tcp":
+    if result["job"] not in ("tcp", "fork-file-parent", "fork-file-terminal"):
         raise ValueError(f"unknown fixed guest job {result['job']}")
     build = Path("/opt/tf-runtime")
     result["built_plugins_in_guest"] = not build.exists()
@@ -109,6 +109,14 @@ def execute(result):
     result["runtime_sha256"] = {str(p): sha(p) for p in (qemu, phase1, observer)}
     result["runtime_metadata_sha256"] = {str(p): sha(p) for p in
         (header / "qemu-plugin.h", Path(str(phase1) + ".runtime.json"), Path(str(observer) + ".observer.json"))}
+    if result["job"].startswith("fork-file-"):
+        from experiments.outer_vm.linux import fork_guest
+        tracer = Path("/usr/bin/strace")
+        result["runtime_sha256"][str(tracer)] = sha(tracer)
+        result["versions"]["strace"] = subprocess.check_output([tracer, "--version"], text=True).splitlines()[0]
+        fork_guest.execute(result, PROJECT, WORK, qemu, phase1)
+        result.update(interfaces_after=interfaces(), shared_mounts_after=shared_mounts())
+        return
     dest = WORK / "net"
     argv = [sys.executable, "-B", "-m", "scripts.run_network_capsule_e2e", "--case", "tcp", "--tcp-port",
             "4444", "--qemu", str(qemu), "--plugin", str(phase1), "--observer", str(observer), "--out", str(dest)]

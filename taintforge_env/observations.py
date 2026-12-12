@@ -30,6 +30,7 @@ class ObservationBundle:
     rootfs_diff: dict[str, Any] | None = None
     warnings: tuple[str, ...] = ()
     stderr_path: Path | None = None
+    runtime_config: dict[str, Any] = field(default_factory=dict)
 
     def iter_stderr_lines(self):
         """Scan the full log for requirements, even when its preview is bounded."""
@@ -127,6 +128,7 @@ def load_observation_bundle(run_dir: str | Path) -> ObservationBundle:
         syscall_events=tuple(syscall_events),
         network_events=tuple(network_events),
         runtime_status=runtime_status or {},
+        runtime_config=runtime,
         stdout_text=stdout_text,
         stderr_text=stderr_text,
         rootfs_diff=rootfs_diff,

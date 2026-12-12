@@ -101,6 +101,35 @@ After configuring QEMU and its matching plugin as above, this builds the include
 
 The two base64 fields each hold 1–4096 bytes. The report binds the executable and input hashes to the attempt, identifies the reader and writer, and gives each process's PID, parent relationship, return code and signal. A complete observation can describe a failed target. Missing or conflicting evidence, or an expired deadline, yields `incomplete` with a reason. The profile covers one parent and one child using ordinary `read(0, …)` and `write(1, …)` in a fresh cold attempt.
 
+### Repair one configuration file used by the child
+
+This offline example uses a static i386 fixture that reads `PING` from stdin and opens `/etc/device.conf`. On the first attempt the child receives `ENOENT` and exits with status 10. Supply the four bytes `blue` for the next rootfs. The child then reads those bytes, reaches EOF and writes `PING:blue\n`.
+
+```bash
+(
+  set -e
+  case_dir="$(mktemp -d)"
+  as --32 -o "$case_dir/fork.o" tests/phase2_fork_file.S
+  ld -m elf_i386 -static -o "$case_dir/fork.elf" "$case_dir/fork.o"
+  printf blue > "$case_dir/device.conf"
+  read -r config_sha _ < <(sha256sum "$case_dir/device.conf")
+  printf '{"stdin_base64":"UElORw==","expected_stdout_base64":"UElORzpibHVlCg==","required_file":{"path":"/etc/device.conf","sha256":"%s"}}\n' \
+    "$config_sha" > "$case_dir/case.json"
+  sudo -v
+  python3 -B -m scripts.run_unified_pipeline run --binary "$case_dir/fork.elf" \
+    --qemu "${TF_QEMU_I386:-$TF_WARM_QEMU}" --plugin "$TF_PHASE1_PLUGIN" --network none \
+    --fork-case "$case_dir/case.json" --repair-file "/etc/device.conf=$case_dir/device.conf" \
+    --out "$case_dir/out" --max-iterations 2 --max-steps 2
+  jq '.fork_file_attempts[] | {iteration_index, file: .process_family.file_observation,
+      writer: .process_family.response_writer, goal: .process_family.goal_reached, repair_application}' \
+    "$case_dir/out/unified_report.json"
+)
+```
+
+The optional `required_file` field names the guest path and expected SHA-256. The planner needs a complete observation of the child's failed read-only open and matching operator-supplied bytes to authorize the file repair. The unified report retains each attempt's identifiers, rootfs hash, process outcomes and file evidence. The second attempt links its repair receipt to the first attempt's plan. The file observer supports one read-only open and sequential reads totalling up to 4096 bytes, with a positive-length read returning EOF before the response.
+
+Run the same repair in two disposable offline Linux guests with `python3 -B scripts/check_outer_linux.py --profile fork-file --accel kvm`. The host checks a correct response from the wrong process and a missing child exit record. [VM evidence and output files](experiments/outer_vm/README.md#child-owned-file-repair-inside-linux).
+
 ## Next steps
 
 - Harden host isolation and verify cleanup after interrupted runs.

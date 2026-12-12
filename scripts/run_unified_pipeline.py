@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import hashlib
 import ipaddress
 import json
 import os
@@ -335,6 +336,49 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
     return launch
 
 
+def _fork_file_history(session_dir: Path, session_id: str, count: int, path: str) -> list[dict]:
+    history = []
+    for index in range(count):
+        directory = session_dir / f"iterations/{index:04d}"
+        claim = _saved_result(directory / "execution_attempt.json")
+        execution = _saved_result(directory / "run/config/prebuilt_execution.json")
+        family = execution.get("process_family")
+        attempt = {"iteration_index": index, "attempt_id": claim.get("attempt_id"),
+                   "attempt_contract_sha256": claim.get("attempt_contract_sha256"),
+                   "environment_tree_sha256": claim.get("environment_tree_sha256")}
+        if not (isinstance(family, dict) and claim.get("session_id") == session_id
+                and claim.get("iteration_index") == index and family.get("session_id") == session_id
+                and all(attempt[key] and family.get(key) == attempt[key]
+                        for key in ("attempt_id", "attempt_contract_sha256"))):
+            family = {"status": "unavailable", "reason": "missing or mismatched attempt evidence"}
+        attempt.update(process_family=family, target_sha256=family.get("target_sha256"),
+                       input_sha256=family.get("input_sha256"), repair_plan=None, repair_plan_sha256=None)
+        # Use the finalized plan that the iteration controller consumes on the next step.
+        plan_path = directory / "artifacts/repair_plan.json"
+        try:
+            raw = plan_path.read_bytes()
+            decisions = json.loads(raw)["decisions"]
+            if isinstance(decisions, list) and all(isinstance(item, dict) for item in decisions):
+                attempt["repair_plan"] = [item for item in decisions if item.get("resource") == path]
+                attempt["repair_plan_sha256"] = hashlib.sha256(raw).hexdigest()
+        except (OSError, ValueError, TypeError, KeyError):
+            pass  # An interrupted iteration may have no finalized plan.
+        if index:
+            previous = history[-1]
+            receipt = _saved_result(directory / "repair_application.json")
+            results = receipt.get("results")
+            if (previous["repair_plan_sha256"] and previous["repair_plan_sha256"] == receipt.get("plan_sha256")
+                    and isinstance(results, list) and all(isinstance(item, dict) for item in results)):
+                attempt["repair_application"] = {
+                    "source_attempt_id": previous["attempt_id"], "plan_sha256": receipt["plan_sha256"],
+                    "state": receipt.get("state"), "dry_run": receipt.get("dry_run"),
+                    "results": [item for item in results if item.get("resource") == path]}
+            else:
+                attempt["repair_application"] = {"status": "unavailable", "reason": "missing or mismatched repair receipt"}
+        history.append(attempt)
+    return history
+
+
 def run_session(out: Path, launch: dict, *, max_steps: int, initialize_only=False, runner_factory=None) -> tuple[dict, int]:
     if launch.get("schema_version") != 1:
         raise ValueError("unsupported unified launch manifest")
@@ -382,6 +426,10 @@ def run_session(out: Path, launch: dict, *, max_steps: int, initialize_only=Fals
               "launch_source": launch_source, "memory_isolation": "not_implemented", "fuzzing_ready": False}
     if runtime.get("fork_case"):
         report["execution_model"] = "one_private_guest_fork_per_attempt"
+    if runtime.get("fork_case", {}).get("required_file"):
+        report["fork_file_attempts"] = _fork_file_history(
+            session_dir, result_data["session_id"], result_data["total_iterations"],
+            runtime["fork_case"]["required_file"]["path"])
     if rebuilt is not None:
         report["rebuilt_input"] = {key: value for key, value in rebuilt.items() if key != "replay"}
         if "arm_cold" in runtime:

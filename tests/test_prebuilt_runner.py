@@ -337,6 +337,38 @@ class PrebuiltRunnerTests(unittest.TestCase):
             network_backend_factory=network_backend_factory,
         )
 
+    def test_fork_file_planning_binds_eligibility_to_this_attempt_and_input(self) -> None:
+        executor = FakeExecutor()
+        runner = self.make_runner(executor)
+        context = runner.validate()
+        required = {"path": "/etc/config", "sha256": "a" * 64}
+        runtime = json.loads(context.template_runtime_path.read_text())
+        runtime["fork_case"] = {"required_file": required, "stdin_base64": "cmVxdWVzdA=="}
+        _write_json(context.template_runtime_path, runtime)
+        _write_json(context.template_runtime_path.parent / "repair_files.json", {})
+        parent = {"pid": 21, "returncode": 0, "exit_code": 0, "signal": None, "terminal_observed": True}
+        child = {"pid": 27, "parent_pid": 21, "returncode": 10, "exit_code": 10, "signal": None, "terminal_observed": True}
+        family = {"session_id": context.session.session_id, "attempt_id": context.attempt_contract.attempt_id,
+                  "attempt_contract_sha256": context.attempt_contract.contract_sha256,
+                  "target_sha256": context.execution_plan.target.sha256,
+                  "status": "complete", "goal_reached": False, "input_reader": "child",
+                  "input_sha256": hashlib.sha256(b"request").hexdigest(), "processes": {"parent": parent, "child": child},
+                  "file_observation": {"role": "child", "pid": 27, "status": "missing", "path": required["path"],
+                                       "expected_sha256": required["sha256"], "bytes": None, "sha256": None, "after_input": True}}
+        config = context.run_dir / "config"
+        _write_json(config / "runtime_requirements.json", {})
+        for differences in ({}, {"attempt_id": "older"}, {"session_id": "another"}, {"target_sha256": "f" * 64},
+                            {"attempt_contract_sha256": "e" * 64}, {"input_sha256": "d" * 64}):
+            with self.subTest(differences=differences):
+                _write_json(config / "prebuilt_execution.json", {"process_family": family | differences})
+                runner._plan_repairs(context)
+                command = executor.commands[-1]
+                if differences:
+                    self.assertNotIn("--repair-files", command)
+                else:
+                    self.assertIn("--repair-files", command)
+                    self.assertEqual(command[-3:], ["--repair-file-scope", required["path"], required["sha256"]])
+
     def test_validate_binds_exact_prepared_rootfs(self) -> None:
         context = self.make_runner().validate()
         self.assertEqual(context.iteration.index, 0)

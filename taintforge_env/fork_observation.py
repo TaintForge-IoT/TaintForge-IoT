@@ -12,10 +12,11 @@ import signal
 import stat
 
 from unpacker.unpack import private_fork_transition
+from . import fork_file
 from .phase1_runtime import iter_phase1_events, Phase1RuntimeError
 
 PROFILE = "i386-private-fork-stdio-v1"
-LIMIT = 4096
+LIMIT = fork_file.LIMIT
 TARGET = {
     "schema_version": 1, "goal_id": "child_stdio", "description": "Child consumed stdin and wrote the expected response",
     "rules": [{"id": "child_response", "type": "json_field_equals", "source": "execution",
@@ -56,15 +57,19 @@ def _case_bytes(case):
         require(isinstance(encoded, str) and len(encoded) <= 4 * ((LIMIT + 2) // 3), "invalid case size")
         data = base64.b64decode(encoded, validate=True)
         require(0 < len(data) <= LIMIT, f"{key} must contain 1..{LIMIT} bytes")
+        if key == "stdin_base64" and "required_file" in case:
+            require(base64.b64encode(data).decode("ascii") == encoded, "noncanonical file case stdin_base64")
         values.append(data)
     return values
 
 
 def read_case(path):
     case = json.loads(_bytes(path, 16384))
-    require(isinstance(case, dict) and set(case) == {"stdin_base64", "expected_stdout_base64"},
+    require(isinstance(case, dict) and set(case) - {"required_file"} == {"stdin_base64", "expected_stdout_base64"},
             "fork case requires stdin_base64 and expected_stdout_base64")
     _case_bytes(case)
+    if "required_file" in case:
+        fork_file.validate(case["required_file"])
     return case
 
 
@@ -77,13 +82,18 @@ def prepare_stdio(temporary, case):
     path.chmod(0o400)
 
 
-def tracing_command(run):
+def tracing_command(run, required_file=None, rootfs=None):
     # The tracer stays outside the chroot. Its -f wait includes orphans after
     # the initial QEMU exits; EXITKILL also terminates tracees on tracer loss.
     quote = shlex.quote
     directory = run / "logs/fork"
+    options = " -e trace=read,write"
+    if required_file is not None:
+        path = fork_file.validate(required_file)["path"]
+        # Match the raw guest name even on ENOENT, and the resolved file descriptor on reads.
+        options += ",open,openat,close,lseek -P " + quote(path) + " -P " + quote(str(rootfs / path.lstrip("/")))
     tracer = ("strace --kill-on-exit -ff -xx -y -s " + str(LIMIT)
-              + " -e trace=read,write -e trace-fds=0,1,2 -o " + quote(str(directory / "native")) + " -- ")
+              + options + " -e trace-fds=0,1,2 -o " + quote(str(directory / "native")) + " -- ")
     stdio = " < " + quote(str(run / "config/fork.stdin")) + " >> " + quote(str(run / "logs/runtime_stdout.log"))
     return tracer, stdio
 
@@ -124,12 +134,7 @@ def _events(logs, binding, role):
     return fork[0], exits, finished
 
 
-def _path_bytes(value):
-    # strace -xx encodes strings and on some versions descriptor paths too.
-    return re.sub(rb'\\x([0-9a-fA-F]{2})', lambda m: bytes.fromhex(m[1].decode()), value)
-
-
-def _trace(path, stdin_path, stdout_path, expected_input):
+def _trace(path, stdin_path, stdout_path, expected_input, file_lines=None):
     streams = {"read": bytearray(), "write": bytearray()}
     calls = []
     guest_trace = bytearray()
@@ -145,6 +150,11 @@ def _trace(path, stdin_path, stdout_path, expected_input):
             number = getattr(signal, killed[1].decode(), None)
             require(isinstance(number, int) and number > 0, "unknown kernel terminal signal")
             terminal = -int(number)
+        elif file_lines is not None and line.startswith((b"open(", b"openat(", b"close(", b"lseek(")):
+            if not re.match(rb"(?:close|lseek)\([012](?:<|[,)])", line):
+                file_lines.append(line)
+        elif file_lines is not None and re.match(rb"(?:read|write)\((?:[3-9]|[1-9]\d+)[<,]", line):
+            file_lines.append(line)
         elif line.startswith((b"read(", b"write(")):
             match = IO.fullmatch(line)
             # Errors transfer no bytes. Other successful unsupported encodings
@@ -158,7 +168,7 @@ def _trace(path, stdin_path, stdout_path, expected_input):
             require(count <= int(requested) and count <= len(data)
                     and (op != b"read" or count == len(data)), "inconsistent I/O byte count")
             if fd == b"2":
-                require(op == b"write" and re.fullmatch(rb"pipe:\[\d+\]", _path_bytes(raw_path)),
+                require(op == b"write" and re.fullmatch(rb"pipe:\[\d+\]", fork_file.descriptor_path(raw_path)),
                         "guest trace descriptor was redirected")
                 require(len(guest_trace) + count <= 1024**2, "guest syscall trace exceeds observation budget")
                 guest_trace.extend(data[:count])
@@ -166,11 +176,13 @@ def _trace(path, stdin_path, stdout_path, expected_input):
             if (op, fd) not in ((b"read", b"0"), (b"write", b"1")):
                 require(count == 0, "unexpected access to a case descriptor")
                 continue
-            require(_path_bytes(raw_path) == os.fsencode(stdin_path if op == b"read" else stdout_path),
+            require(fork_file.descriptor_path(raw_path) == os.fsencode(stdin_path if op == b"read" else stdout_path),
                     "case descriptor was redirected")
             if count:
                 if op == b"write" and streams["read"] != expected_input:
                     response_after_input = False
+                if file_lines is not None:
+                    file_lines.append(("stdin" if op == b"read" else "stdout", count))
                 name = op.decode()
                 require(len(streams[name]) + count <= LIMIT, "stdio exceeds observation budget")
                 streams[name].extend(data[:count])
@@ -203,8 +215,10 @@ def _record_terminal(row, role, code, requested, finished, wrapper_exit):
                signal=-code if code < 0 else None, terminal_observed=True)
 
 
-def collect(context, case, wrapper_exit):
+def collect(context, case, wrapper_exit, *, recorded_run=None):
+    """Read evidence locally, matching descriptor paths in the original guest."""
     run = context.run_dir
+    recorded_run = run if recorded_run is None else recorded_run
     logs = run / "logs"
     result = {"profile": PROFILE, "session_id": context.session.session_id,
               "attempt_id": context.attempt_contract.attempt_id,
@@ -214,6 +228,11 @@ def collect(context, case, wrapper_exit):
               "input_reader": None, "response_writer": None, "goal_reached": False}
     try:
         stdin, expected = _case_bytes(case)
+        required_file = None
+        if "required_file" in case:
+            required_file = fork_file.validate(case["required_file"])
+            result["profile"] = "i386-private-fork-file-v1"
+            result["file_observation"] = fork_file.empty(required_file)
         result.update(input_sha256=_sha(stdin), expected_stdout_sha256=_sha(expected))
         require(not (logs / "fork").is_symlink(), "linked native trace directory")
         ns = _bytes(logs / "fork/namespace", 64).decode().strip()
@@ -230,6 +249,7 @@ def collect(context, case, wrapper_exit):
         binding["build_id"] = bundle["build_id"]
         parent_fork = None
         role_data = {}
+        files = {}
         for role in ("parent", "child"):
             fork, requested, finished = _events(logs, binding, role)
             parent, child = fork.get("parent_pid"), fork.get("child_pid")
@@ -243,8 +263,9 @@ def collect(context, case, wrapper_exit):
                    "returncode": None, "exit_code": None, "signal": None, "terminal_observed": False}
             result["processes"][role] = row
             try:
-                streams, calls, ordered, code, guest = _trace(logs / f"fork/native.{pid}", run / "config/fork.stdin",
-                                                        logs / "runtime_stdout.log", stdin)
+                file_lines = [] if required_file is not None else None
+                streams, calls, ordered, code, guest = _trace(logs / f"fork/native.{pid}", recorded_run / "config/fork.stdin",
+                                                        recorded_run / "logs/runtime_stdout.log", stdin, file_lines)
                 try:
                     _record_terminal(row, role, code, requested, finished, wrapper_exit)
                 except EvidenceError as error:
@@ -255,7 +276,13 @@ def collect(context, case, wrapper_exit):
                     row[channel + "_bytes"] = len(streams[name])
                     row[channel + "_sha256"] = _sha(streams[name])
                 role_data[role] = (streams, ordered)
-            except (OSError, EvidenceError) as error:
+                if file_lines is not None:
+                    observation, before = fork_file.observe(file_lines, bytes(guest), role, pid,
+                                                            required_file, context.execution_rootfs,
+                                                            len(stdin) if streams["read"] == stdin else None)
+                    if observation is not None:
+                        files[role] = (observation, before)
+            except (OSError, ValueError) as error:
                 row["reason"] = str(error)
         if len(role_data) == 2:
             for role, other in (("parent", "child"), ("child", "parent")):
@@ -264,14 +291,26 @@ def collect(context, case, wrapper_exit):
                     result["input_reader"] = role
                 if observed["write"] == expected == stdout and not sibling["write"]:
                     result["response_writer"] = role
+        file_goal = required_file is None
+        if len(files) == 1:
+            role, (observation, before) = next(iter(files.items()))
+            result["file_observation"] = observation
+            file_goal = (role == "child" and before and observation["after_input"]
+                         and observation["status"] == "read"
+                         and observation["sha256"] == required_file["sha256"])
+        require(len(files) <= 1, "both processes accessed the required file")
         problems = [row["reason"] for row in result["processes"].values() if "reason" in row]
         require(not problems, " / ".join(problems))
         require(wrapper_exit != 124, "attempt deadline expired")
+        if required_file is not None:
+            # GNU timeout may return 137 on an escalated kill. This also looks
+            # like a SIGKILL exit from the parent, so a file retry is not justified.
+            require(wrapper_exit != 137, "attempt termination is ambiguous after SIGKILL")
         parent_code = result["processes"]["parent"]["returncode"]
         require(wrapper_exit == (parent_code if parent_code >= 0 else 128 - parent_code),
                 "wrapper and parent status disagree")
         result.update(status="complete", goal_reached=(
-            result["input_reader"] == result["response_writer"] == "child" and role_data["child"][1]
+            result["input_reader"] == result["response_writer"] == "child" and role_data["child"][1] and file_goal
             and all(row["returncode"] == 0 for row in result["processes"].values())))
     except (OSError, ValueError, KeyError, TypeError, Phase1RuntimeError) as error:
         result["reason"] = str(error)

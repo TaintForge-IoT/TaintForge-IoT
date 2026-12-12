@@ -276,8 +276,10 @@ class RepairPlanner:
 
         if requirement.operation == "path_exists":
             supplied = self.supplied_files.get(requirement.resource)
+            details = dict(requirement.details)
             if (supplied is not None and requirement.status == RequirementStatus.UNMET
-                    and requirement.errno == "ENOENT" and dict(requirement.details).get("read_only_file") == "true"
+                    and requirement.errno == "ENOENT" and details.get("read_only_file") == "true"
+                    and ("required_file_sha256" not in details or details["required_file_sha256"] == supplied.sha256)
                     and requirement.confidence >= self.config.minimum_auto_confidence
                     and not _is_pseudo_filesystem_path(requirement.resource)):
                 return self._decision(requirement, action=RepairActionKind.PROVIDE_FILE,

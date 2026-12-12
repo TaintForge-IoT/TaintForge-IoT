@@ -18,6 +18,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT))
 from experiments.outer_vm.linux.build_image import build
 from experiments.outer_vm.linux.packages import sha
+from experiments.outer_vm.linux.fork_case import JOBS as FORK_JOBS
 from experiments.outer_vm.linux.lifecycle import FAULTS, await_fault, run_owned
 from experiments.outer_vm.linux.recovery import guarded, recover
 from scripts.check_outer_vm import inspect_machine, readable
@@ -58,7 +59,7 @@ def pci_network(devices):
 
 
 def boot(row, destination, disk, image, qemu, accel, *, checkpoint=None, notice=None):
-    job = row["case"] if row["case"] in (*FAULTS, "pipeline") else "tcp"
+    job = row.get("job") or (row["case"] if row["case"] in (*FAULTS, "pipeline") else "tcp")
     virtual_clock = row["guest_clock"] == "icount"
     argv = command(qemu, accel, image, disk, row["nonce"], job, virtual_clock)
     write_json(destination / "qemu-command.json", argv)
@@ -200,6 +201,13 @@ def collect_case(row, destination, disk, recipe):
         (destination / "fuzzer_stats").write_bytes(stats)
         row.update(validate_pipeline(data, row, accept, manifest, elf, stats, recipe))
         return
+    if row.get("job") in FORK_JOBS.values():
+        from experiments.outer_vm.linux.fork_evidence import collect_boot
+        try:
+            row.update(collect_boot(disk, destination, data, row))
+        except (TypeError, AttributeError, IndexError) as exc:
+            raise ValueError(f"malformed fork-file evidence: {exc}") from exc
+        return
     stdout = extract(disk, CASE_ROOT + "/logs/runtime_stdout.log")
     (destination / "fixture.stdout").write_bytes(stdout)
     elf = extract(disk, "/n/net/tcp/input/client.elf")
@@ -236,8 +244,13 @@ def validate_repeat(runs, image_runtime):
         "native runtime differs between disks or from the image recipe")
     # AttemptContract derives attempt_id from the fixed inputs. The lifecycle
     # nonce identifies the execution of that contract.
-    require(a["boot_id"] != b["boot_id"] and a["lifecycle_attempt"] != b["lifecycle_attempt"]
-            and a["fixture_sha256"] == b["fixture_sha256"], "cold boots or ELF identities differ")
+    require(a["boot_id"] != b["boot_id"] and a["fixture_sha256"] == b["fixture_sha256"],
+            "cold boots or ELF identities differ")
+    if a.get("job") in FORK_JOBS.values():
+        require([r.get("job") for r in runs] == list(FORK_JOBS.values()) and a["nonce"] != b["nonce"],
+                "missing a fork-file control or reused outer nonce")
+    else:
+        require(a["lifecycle_attempt"] != b["lifecycle_attempt"], "reused capsule lifecycle attempt")
 
 
 def supervisor_loss(row, out, image, qemu, accel, base_sha, recipe):
@@ -279,10 +292,13 @@ def supervisor_loss(row, out, image, qemu, accel, base_sha, recipe):
 def run(out, accel, cache, profile="tcp"):
     out = out.absolute()
     profiles = {"tcp": "outer-linux-capsule-tcp-v1", "lifecycle": "outer-linux-lifecycle-pipeline-v1",
-                "recovery": "outer-linux-supervisor-recovery-v1"}
+                "recovery": "outer-linux-supervisor-recovery-v1", "fork-file": "outer-linux-fork-file-v1"}
     report = {"profile": profiles[profile], "accelerator": accel, "status": "blocked",
               "stage": "preflight", "kvm_verified": False, "runs": [],
               "base_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=PROJECT, text=True).strip()}
+
+    if profile == "fork-file":
+        report.update(fixture_only=True, hostile_sample_ready=False)
 
     def execute(report, image, notice):
         check_run(report, out, image, accel, cache, profile)
@@ -304,14 +320,17 @@ def check_run(report, out, image, accel, cache, profile):
                   qemu_sha256=sha(Path(qemu)), stage="build", status="running")
     checkpoint()
     print("Building the pinned Linux guest", flush=True)
-    pipeline = profile != "tcp"
-    info = build(image, cache, out, pipeline=pipeline)
+    pipeline = profile in ("lifecycle", "recovery")
+    fork_file = profile == "fork-file"
+    info = build(image, cache, out, pipeline=pipeline, fork_file=fork_file)
     base_sha = info["images_sha256"]["base.raw"]
     cases = LIFECYCLE_CASES if pipeline else ("first", "cold_restart")
     if profile == "recovery":
         cases += ("supervisor_loss", "recovery_tcp")
     for name in cases:
         row = {"case": name, "nonce": uuid.uuid4().hex, "status": "running", "qemu_reaped": False}
+        if fork_file:
+            row["job"] = FORK_JOBS[name]
         report["stage"] = name
         report["runs"].append(row)
         checkpoint()
@@ -340,7 +359,7 @@ def check_run(report, out, image, accel, cache, profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--profile", choices=("tcp", "lifecycle", "recovery"), default="tcp")
+    action.add_argument("--profile", choices=("tcp", "lifecycle", "recovery", "fork-file"), default="tcp")
     action.add_argument("--recover", type=Path, help="finish cleanup of one previously registered result directory")
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
     parser.add_argument("--out", type=Path, help="new result directory; default: unique workdir/outer-linux-*")

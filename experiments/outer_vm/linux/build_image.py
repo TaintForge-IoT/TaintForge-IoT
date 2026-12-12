@@ -6,6 +6,8 @@ import shutil
 import subprocess
 import tempfile
 
+from taintforge_env.elf_runtime import DependencyResolver
+
 from .packages import HERE, QEMU_SOURCE, QEMU_SOURCE_SHA256, fetch_all, fetch_file, sha
 
 PROJECT = HERE.parents[2]
@@ -20,7 +22,7 @@ def run(*argv, **kwargs):
     return subprocess.run(argv, check=True, **kwargs)
 
 
-def copy_sources(root, pipeline=False):
+def copy_sources(root, pipeline=False, *, fork_file=False):
     paths = subprocess.check_output(["git", "ls-files", "-z", "--", *SOURCE_PATHS], cwd=PROJECT)
     names = {os.fsdecode(p) for p in paths.split(b"\0") if p}
     # The patch can be applied without adding its new guest driver to the index.
@@ -28,6 +30,11 @@ def copy_sources(root, pipeline=False):
     if pipeline:
         guest_files.add("experiments/outer_vm/linux/build_pipeline.sh")
         names.add("tests/test_afl_warm_mounts.py")
+    if fork_file:
+        guest_files.update({"experiments/outer_vm/linux/fork_guest.py", "experiments/outer_vm/linux/fork_case.py"})
+        names.update({"tests/phase2_fork_file.S", "taintforge_env/fork_file.py",
+                      "unpacker/unpack.py", "unpacker/unpack_process.py", "unpacker/arm_image.py",
+                      "unpacker/mvp/ct_elf.py"})
     names.update(guest_files)
     hashes = {}
     for name in sorted(names):
@@ -105,16 +112,18 @@ def boot_files(root, directory):
     return release
 
 
-def build(directory, cache, out, *, pipeline=False):
+def build(directory, cache, out, *, pipeline=False, fork_file=False):
     previous_mask = os.umask(0o022)
     try:
-        return build_image(directory, cache, out, pipeline=pipeline)
+        return build_image(directory, cache, out, pipeline=pipeline, fork_file=fork_file)
     finally:
         os.umask(previous_mask)
 
 
-def build_image(directory, cache, out, *, pipeline=False):
+def build_image(directory, cache, out, *, pipeline=False, fork_file=False):
     inputs = fetch_all(cache)
+    if pipeline or fork_file:
+        inputs.extend(fetch_all(cache, HERE / "strace.lock"))
     if pipeline:
         inputs.extend(fetch_all(cache, HERE / "pipeline.lock"))
     with tempfile.TemporaryDirectory(dir=directory, prefix="tree-") as tmp:
@@ -127,7 +136,10 @@ def build_image(directory, cache, out, *, pipeline=False):
         # The staging directory is private on the host. Its inode becomes /
         # in ext4; non-root guest services must be able to traverse it.
         root.chmod(0o755)
-        sources = copy_sources(root, pipeline)
+        if fork_file:
+            tracer = "/usr/bin/strace"
+            DependencyResolver(root, "x86_64").closure([(root / tracer.lstrip("/"), tracer)])
+        sources = copy_sources(root, pipeline, fork_file=fork_file)
         plugin_build, host_returncode = prepare_plugins(root, out)
         if pipeline:
             archive = fetch_file(cache, QEMU_SOURCE, "qemu-11.0.1.tar.xz", QEMU_SOURCE_SHA256)
@@ -144,6 +156,8 @@ def build_image(directory, cache, out, *, pipeline=False):
                 staged.unlink()
             shutil.copyfile(HERE / "pipeline.lock", out / "pipeline.lock")
         runtime = [root / "usr/bin/qemu-i386"]
+        if fork_file:
+            runtime.append(root / "usr/bin/strace")
         if plugin_build == "during_image_build":
             runtime.extend((root / "opt/tf-runtime").rglob("*.so"))
         runtime_hashes = {"/" + str(p.relative_to(root)): sha(p) for p in runtime}
@@ -185,6 +199,11 @@ def build_image(directory, cache, out, *, pipeline=False):
                 ("init.sh", "build_image.py", "packages.py", "capsule.service", "guest.py",
                  "build_plugins.sh", "build_chroot.sh", "lifecycle.py", "recovery.py")}}
     shutil.copyfile(HERE / "packages.lock", out / "packages.lock")
+    if fork_file:
+        info["recipe_sha256"]["fork_evidence.py"] = sha(HERE / "fork_evidence.py")
+    if pipeline or fork_file:
+        info["recipe_sha256"]["strace.lock"] = sha(HERE / "strace.lock")
+        shutil.copyfile(HERE / "strace.lock", out / "strace.lock")
     if pipeline:
         info["pipeline"] = pipeline_info
         info["recipe_sha256"]["build_pipeline.sh"] = sha(HERE / "build_pipeline.sh")

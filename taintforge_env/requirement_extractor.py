@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Iterable
 
+from .fork_file import verified_missing_child_file
 from .guest_paths import open_flags, regular_read_flags
 from .observations import ObservationBundle
 from .network_events import network_flow_key, normalize_network_event
@@ -116,6 +117,7 @@ class RequirementExtractor:
         self._extract_network_requirements(bundle.network_events)
         self._extract_loader_requirements(bundle.iter_stderr_lines())
         self._extract_rootfs_requirements(bundle.rootfs_diff)
+        self._apply_fork_file_evidence(bundle)
 
         requirements = tuple(
             self._freeze(requirement)
@@ -148,6 +150,7 @@ class RequirementExtractor:
         self,
         events: list[dict[str, Any]],
     ) -> None:
+        blocking = self._blocking_assessments(events)
         for index, event in enumerate(events):
             if event.get("event") == "signal":
                 signal_name = str(event.get("result") or "unknown")
@@ -179,7 +182,7 @@ class RequirementExtractor:
                     resource=syscall or "unknown",
                     operation="kernel_or_qemu_support",
                     status=RequirementStatus.UNMET,
-                    blocking=self._blocking_after(events, index),
+                    blocking=blocking[index],
                     confidence=1.0,
                     repairable=False,
                     errno=errno,
@@ -189,7 +192,7 @@ class RequirementExtractor:
 
             if path is not None:
                 self._extract_path_event(
-                    events=events,
+                    blocking=blocking[index],
                     index=index,
                     event=event,
                     syscall=syscall,
@@ -210,7 +213,7 @@ class RequirementExtractor:
                         resource=f"{transport}://{remote_ip}:{remote_port}",
                         operation="connect" if syscall == "connect" else "datagram_exchange" if transport == "udp" else "send",
                         status=RequirementStatus.UNMET,
-                        blocking=self._blocking_after(events, index),
+                        blocking=blocking[index],
                         confidence=1.0,
                         repairable=True,
                         errno=errno,
@@ -245,7 +248,7 @@ class RequirementExtractor:
                         resource=f"unresolved-{syscall}-event-{index}",
                         operation=syscall,
                         status=RequirementStatus.UNMET,
-                        blocking=self._blocking_after(events, index),
+                        blocking=blocking[index],
                         confidence=1.0,
                         repairable=False,
                         errno=errno,
@@ -256,7 +259,7 @@ class RequirementExtractor:
     def _extract_path_event(
         self,
         *,
-        events: list[dict[str, Any]],
+        blocking: BlockingAssessment,
         index: int,
         event: dict[str, Any],
         syscall: str,
@@ -267,7 +270,6 @@ class RequirementExtractor:
         args = str(event.get("args") or "")
         flags = open_flags(syscall, args)
         evidence = self._syscall_evidence(event, index)
-        blocking = self._blocking_after(events, index)
 
         if errno == "ENOENT":
             if syscall in DIRECTORY_CREATE_SYSCALLS or (
@@ -592,28 +594,62 @@ class RequirementExtractor:
 
         return set(changes) == {"mtime_ns"}
 
-    def _blocking_after(
-        self,
-        events: list[dict[str, Any]],
-        index: int,
-    ) -> BlockingAssessment:
-        window_end = min(
-            len(events),
-            index + 1 + self.config.terminal_failure_window,
-        )
-        for event in events[index + 1 : window_end]:
-            if event.get("event") == "signal":
-                return BlockingAssessment.LIKELY
-            if event.get("event") == "process_exit":
-                exit_code = self._optional_int(event.get("return_value"))
-                if exit_code is None:
-                    exit_code = self._optional_int(event.get("result"))
-                return (
-                    BlockingAssessment.LIKELY
-                    if exit_code not in {None, 0}
-                    else BlockingAssessment.POSSIBLE
-                )
-        return BlockingAssessment.UNKNOWN
+    def _blocking_assessments(self, events: list[dict[str, Any]]) -> list[BlockingAssessment]:
+        # The window is measured in events of the process that made the call.
+        # Older single-process traces have no PID on either record.
+        window = self.config.terminal_failure_window
+        assessments = [BlockingAssessment.UNKNOWN] * len(events)
+        remaining: dict[int | None, tuple[int, BlockingAssessment]] = {}
+        has_process_ids = any(event.get("pid") is not None for event in events)
+        for index in reversed(range(len(events))):
+            event = events[index]
+            pid = event.get("pid")
+            if has_process_ids and (type(pid) is not int or pid <= 0):
+                continue
+            if pid in remaining:
+                distance, assessment = remaining[pid]
+                assessments[index] = assessment
+                if distance == 1:
+                    del remaining[pid]
+                else:
+                    remaining[pid] = distance - 1, assessment
+            if event.get("event") in TERMINAL_EVENTS and window > 0:
+                code = self._optional_int(event.get("return_value"))
+                if code is None:
+                    code = self._optional_int(event.get("result"))
+                failed = event["event"] == "signal" or code not in {None, 0}
+                remaining[pid] = window, BlockingAssessment.LIKELY if failed else BlockingAssessment.POSSIBLE
+        return assessments
+
+    def _apply_fork_file_evidence(self, bundle: ObservationBundle) -> None:
+        case = bundle.runtime_config.get("fork_case")
+        if not isinstance(case, dict) or "required_file" not in case:
+            return
+
+        # The combined guest trace can contain interleaved writes by both
+        # processes. Only the per-process observer can authorize supplied bytes.
+        for item in self._requirements.values():
+            item.repairable = False
+        family = bundle.runtime_status.get("process_family")
+        required = case["required_file"]
+        binding = bundle.runtime_config.get("prebuilt_environment")
+        if not verified_missing_child_file(family, case, binding):
+            return
+        child = family["processes"]["child"]
+        key = (RequirementKind.FILESYSTEM, "path_exists", required["path"])
+        # Preserve the authoritative observation even when raw events already
+        # exhaust the report's bounded list of examples for this resource.
+        raw = self._requirements.pop(key, None)
+        self._add(kind=key[0], operation=key[1], resource=key[2],
+                  status=RequirementStatus.UNMET, blocking=BlockingAssessment.LIKELY,
+                  confidence=1.0, repairable=True, errno="ENOENT",
+                  evidence=RequirementEvidence(source="fork_file", pid=child["pid"],
+                                               summary="Child read-only open failed with ENOENT"),
+                  details={"read_only_file": "true", "process_role": "child",
+                           "attempt_id": family["attempt_id"], "required_file_sha256": required["sha256"]})
+        if raw:
+            limit = max(0, self.config.maximum_evidence_per_requirement - 1)
+            self._requirements[key].evidence.extend(raw.evidence[:limit])
 
     def _add(
         self,
@@ -656,11 +692,19 @@ class RequirementExtractor:
         if existing.errno is None:
             existing.errno = errno
         existing.details.update(details)
-        if (
-            evidence not in existing.evidence
-            and len(existing.evidence) < self.config.maximum_evidence_per_requirement
-        ):
+        if evidence in existing.evidence:
+            return
+        if len(existing.evidence) < self.config.maximum_evidence_per_requirement:
             existing.evidence.append(evidence)
+        elif evidence.pid is not None:
+            # A noisy parent must not evict the only evidence for its child.
+            pids = [item.pid for item in existing.evidence]
+            if evidence.pid not in pids:
+                for index in reversed(range(len(pids))):
+                    if pids[index] is None or pids.count(pids[index]) > 1:
+                        existing.evidence.pop(index)
+                        existing.evidence.append(evidence)
+                        break
 
     @staticmethod
     def _merge_status(
@@ -719,6 +763,7 @@ class RequirementExtractor:
             summary=summary,
             raw=RequirementExtractor._optional_string(event.get("raw")),
             event_index=index,
+            pid=event["pid"] if type(event.get("pid")) is int and event["pid"] > 0 else None,
         )
 
     @staticmethod

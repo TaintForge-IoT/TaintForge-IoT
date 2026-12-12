@@ -5,7 +5,6 @@ core make 4.4.1-3 make-4.4.1-3-x86_64.pkg.tar.zst b03efac9175b986a5f29302336fb12
 core tar 1.35-2 tar-1.35-2-x86_64.pkg.tar.zst 76d2aa4c56ee9a70f71246bde8b7fd3e0405c524c9a572d7e64b6431f72de2b6
 core which 2.25-1 which-2.25-1-x86_64.pkg.tar.zst f9a30aca3eba69a4ad5e9b0117f8fcc60a33770e4ed435634b8d4c167363fe4f
 extra afl++ 5.00c-1 afl++-5.00c-1-x86_64.pkg.tar.zst 2f0586298a371af3fd8e8fda63b998504c5d41d9c2684fa3dc94312eb0bc0617
-extra libunwind 1.8.2-1 libunwind-1.8.2-1-x86_64.pkg.tar.zst 74ba64398637c2dad73f0ed09cee63a83a0f9a67f1484e6fea5a6223ff165d55
 extra meson 1.11.1-3 meson-1.11.1-3-any.pkg.tar.zst 24ff3a2a190875121446f9d6a90cca6121b763c2ecb6c9f1c98d71c85bb8131d
 extra ninja 1.13.2-3 ninja-1.13.2-3-x86_64.pkg.tar.zst 19e12c1a169d27e427c3fa678ed3573825ac2a1043c6d47dd96e76ec3d34236c
 extra python-attrs 26.1.0-1 python-attrs-26.1.0-1-any.pkg.tar.zst 197dc210fd563c3a721a7b4d0f19cb8bef6db7b3ca868d85571a2ecf6a3eaf50
@@ -26,4 +25,3 @@ extra python-setuptools 1:82.0.1-1 python-setuptools-1:82.0.1-1-any.pkg.tar.zst 
 extra python-tqdm 4.68.2-1 python-tqdm-4.68.2-1-any.pkg.tar.zst 3a3c0468225147d2b40db8de82d3ea14e0217aaaa901f02a1178e8bb664a1555
 extra python-typing_extensions 4.15.0-3 python-typing_extensions-4.15.0-3-any.pkg.tar.zst 03ecfb2645c17f799963976366b24bb3ae6d975854f911d12770d26f9bee2273
 extra python-wheel 0.47.0-1 python-wheel-0.47.0-1-any.pkg.tar.zst b1d5cf7d28bdfb011ab0c61c948159df83a30463ce50133f51fa192cf76d89e0
-extra strace 7.0-1 strace-7.0-1-x86_64.pkg.tar.zst 7535621edccda5a003e58cc40edb52bf677979b7596a29009910d4831aa4d3b6

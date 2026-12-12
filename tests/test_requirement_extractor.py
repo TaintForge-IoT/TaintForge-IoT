@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,10 +11,13 @@ from taintforge_env.observations import (
     ObservationLoadError,
     load_observation_bundle,
 )
+from taintforge_env.repair_files import SuppliedFile
+from taintforge_env.repair_planner import RepairPlanner
 from taintforge_env.requirement_extractor import RequirementExtractor
 from taintforge_env.requirements import (
     BlockingAssessment,
     RequirementKind,
+    RequirementReport,
     RequirementStatus,
 )
 
@@ -50,6 +55,93 @@ class RequirementExtractorTests(unittest.TestCase):
         self.assertEqual(requirement.status, RequirementStatus.UNMET)
         self.assertEqual(requirement.blocking, BlockingAssessment.LIKELY)
         self.assertTrue(requirement.repairable)
+
+    def test_terminal_window_is_local_to_the_process(self) -> None:
+        opened = self.syscall(syscall="open", args='"/config", O_RDONLY', path="/config", errno="ENOENT")
+        exited = {"event": "process_exit", "execution_context": "guest"}
+        signal = {"event": "signal", "execution_context": "guest", "result": "SIGTERM"}
+        parent = dict(exited, pid=21, return_value=0)
+        child = dict(exited, pid=27, return_value=10)
+        sibling_noise = [dict(self.syscall(syscall="getpid"), pid=31)] * 12
+        cases = [
+            ([dict(opened, pid=27), parent, *sibling_noise, child], BlockingAssessment.LIKELY),
+            ([dict(opened, pid=21), dict(signal, pid=27), parent], BlockingAssessment.POSSIBLE),
+            ([dict(opened, pid=21), child], BlockingAssessment.UNKNOWN),
+            ([dict(opened, pid=21), dict(exited, return_value=9)], BlockingAssessment.UNKNOWN),
+            ([opened, parent, dict(exited, return_value=9)], BlockingAssessment.UNKNOWN),
+            ([opened, dict(exited, return_value=9)], BlockingAssessment.LIKELY),
+            ([dict(opened, pid=21), *[dict(self.syscall(syscall="getpid"), pid=21)] * 6,
+              dict(exited, pid=21, return_value=9)], BlockingAssessment.UNKNOWN),
+        ]
+        for events, expected in cases:
+            with self.subTest(events=events):
+                report = self.extractor.extract(self.bundle(syscall_events=tuple(events)))
+                item = next(r for r in report.requirements if r.resource == "/config")
+                self.assertEqual(item.blocking, expected)
+                self.assertEqual(item.evidence[0].pid, events[0].get("pid"))
+
+    def test_merged_requirement_keeps_each_process_identity(self) -> None:
+        event = self.syscall(syscall="open", args='"/config", O_RDONLY', path="/config", errno="ENOENT")
+        events = (dict(event, pid=21),) * 12 + (dict(event, pid=27),)
+        requirements = self.extractor.extract(self.bundle(syscall_events=events))
+        persisted = RequirementReport.from_dict(requirements.to_dict())
+        evidence = self.only_requirement(persisted).evidence
+        self.assertEqual({e.pid for e in evidence}, {21, 27})
+        self.assertEqual(len(evidence), self.extractor.config.maximum_evidence_per_requirement)
+
+    def test_only_confirmed_missing_child_file_can_use_supplied_bytes(self) -> None:
+        correct = SuppliedFile(b"fixture config\n")
+        required = {"path": "/etc/config", "sha256": correct.sha256}
+        binding = {"session_id": "session", "attempt_id": "attempt", "attempt_contract_sha256": "a" * 64}
+        parent = {"pid": 21, "terminal_observed": True, "returncode": 0, "exit_code": 0, "signal": None}
+        child = {"pid": 27, "parent_pid": 21, "terminal_observed": True, "returncode": 10, "exit_code": 10, "signal": None}
+        observation = {"status": "missing", "role": "child", "pid": 27, "path": required["path"],
+                       "expected_sha256": correct.sha256, "bytes": None, "sha256": None, "after_input": True}
+        family = {**binding, "status": "complete", "goal_reached": False, "file_observation": observation,
+                  "processes": {"parent": parent, "child": child}, "input_reader": "child",
+                  "input_sha256": hashlib.sha256(b"request").hexdigest()}
+        config = {"fork_case": {"required_file": required, "stdin_base64": base64.b64encode(b"request").decode()}, "prebuilt_environment": binding}
+        paths = (required["path"], "/etc/unrelated")
+        # A saturated merged trace claims the parent needs both supplied files.
+        # Neither it nor a foreign receipt may become a file repair authority.
+        events = tuple(dict(self.syscall(syscall="open", args=f'"{p}", O_RDONLY', path=p, errno="ENOENT"), pid=21)
+                       for _ in range(10) for p in paths)
+        events += (dict(self.syscall(syscall="mkdir", args='"/spurious/dir", 0755',
+                                     path="/spurious/dir", errno="ENOENT"), pid=21),
+                   {"event": "process_exit", "execution_context": "guest", "pid": 21, "return_value": 1})
+        cases = [
+            (family, correct, True),
+            (family, SuppliedFile(b"foreign"), False),
+            (dict(family, status="incomplete"), correct, False),
+            (dict(family, attempt_id="foreign"), correct, False),
+            (dict(family, file_observation=None), correct, False),
+            (dict(family, file_observation=dict(observation, after_input=False)), correct, False),
+            (dict(family, input_reader="parent"), correct, False),
+            (dict(family, input_sha256="b" * 64), correct, False),
+            (dict(family, processes={"parent": parent, "child": dict(child, signal=11, exit_code=None, returncode=-11)}), correct, False),
+            (dict(family, processes={"parent": dict(parent, returncode=1, exit_code=1), "child": child}), correct, False),
+            (dict(family, processes={"parent": parent, "child": dict(child, exit_code=0, returncode=0)}), correct, False),
+            (dict(family, file_observation=dict(observation, status="read")), correct, False),
+            (dict(family, file_observation=dict(observation, role="parent")), correct, False),
+            (dict(family, file_observation=dict(observation, pid=21)), correct, False),
+            (dict(family, file_observation=dict(observation, path=paths[1])), correct, False),
+            (dict(family, file_observation=dict(observation, expected_sha256="b" * 64)), correct, False),
+            (dict(family, processes={"parent": parent, "child": dict(child, terminal_observed=False)}), correct, False),
+        ]
+        for evidence, supplied, eligible in cases:
+            with self.subTest(family=evidence, digest=supplied.sha256):
+                report = self.extractor.extract(ObservationBundle(
+                    run_dir=Path("/fixture"), runtime_config=config, syscall_events=events,
+                    runtime_status={"process_family": evidence}))
+                persisted = RequirementReport.from_dict(report.to_dict())
+                plan = RepairPlanner(supplied_files={p: supplied for p in paths}).plan(
+                    persisted, source_requirements="runtime_requirements.json", source_sha256="f" * 64)
+                self.assertEqual([d.resource for d in plan.decisions if d.automatic_allowed],
+                                 [required["path"]] if eligible else [])
+                if eligible:
+                    item = next(r for r in persisted.requirements if r.resource == required["path"])
+                    self.assertEqual((item.evidence[0].source, item.evidence[0].pid), ("fork_file", 27))
+                    self.assertEqual(item.blocking, BlockingAssessment.LIKELY)
 
     def test_open_with_o_creat_reports_missing_parent_not_missing_file(self) -> None:
         bundle = self.bundle(

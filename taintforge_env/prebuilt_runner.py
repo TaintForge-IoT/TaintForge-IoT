@@ -1038,7 +1038,22 @@ exit "$status"
                        "--network-policy", str(context.run_dir / "config/network_policy.json")]
         catalog = context.template_runtime_path.parent / CATALOG
         if catalog.is_file():
-            options.extend(["--repair-files", str(catalog)])
+            runtime = _load_json_object(context.template_runtime_path, "template runtime")
+            case = runtime.get("fork_case")
+            if isinstance(case, dict) and "required_file" in case:
+                from .fork_file import verified_missing_child_file
+                required = case["required_file"]
+                execution = _load_json_object(context.run_dir / "config/prebuilt_execution.json", "execution")
+                family = execution.get("process_family")
+                binding = {"session_id": context.session.session_id,
+                           "attempt_id": context.attempt_contract.attempt_id,
+                           "attempt_contract_sha256": context.attempt_contract.contract_sha256}
+                if (verified_missing_child_file(family, case, binding)
+                        and family.get("target_sha256") == context.execution_plan.target.sha256):
+                    options.extend(["--repair-files", str(catalog),
+                                    "--repair-file-scope", required["path"], required["sha256"]])
+            else:
+                options.extend(["--repair-files", str(catalog)])
         self.executor.run(
             [
                 sys.executable,
