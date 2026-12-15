@@ -20,6 +20,7 @@ from .unified_runtime import GUEST_TOOL_DIR, verified_inventory, write_json
 
 KIND = "arm32-cold-qemu"
 QEMU = "bin/qemu-arm"
+GUEST_ENV = ("PATH=/usr/bin:/bin", "HOME=/", "LANG=C", "LC_ALL=C")
 TARGET = {"schema_version": 1, "goal_id": "arm_cold_replay", "description": "Reproduce the verified ARM unpack case",
           "mode": "all", "rules": [{"id": "matched", "type": "json_field_equals", "source": "execution",
                                     "field": "arm_cold.matched", "equals": True}]}
@@ -116,7 +117,7 @@ def sandbox_fragments(context, temporary):
     monitor = shlex.quote(str(run / "logs/arm-timeout"))
     redirect = shlex.quote('exec "$@" 2>"$0"')
     execution = (f'timeout --verbose --signal=TERM --kill-after=2s "$TIMEOUT_SECONDS" bash -c {redirect} {stderr} '
-                 'env -i PATH=/usr/bin:/bin HOME=/ LANG=C LC_ALL=C '
+                 f'env -i {shlex.join(GUEST_ENV)} '
                  f'"$CHROOT" "$ROOTFS" {shlex.join(command)} < {stdin} > {stdout} 2> {monitor} 3> {trace}')
     execution += f'\narm_status=$?\ncat {stdout}\ncat {stderr} >&2\ncat {monitor} >&2\n(exit "$arm_status")'
     return setup, cleanup, execution
@@ -160,6 +161,28 @@ def snapshot_outputs(path, rootfs, names):
     return files
 
 
+def _coverage_context(binary, argv0, case, result):
+    """Identify the guest launch and measurement window independently of the observed sets."""
+    argv = [argv0, *case["argv"]]
+    files = {path: hashlib.sha256(base64.b64decode(value, validate=True)).hexdigest()
+             for path, value in case["files"].items()}
+    coverage = result["coverage"]
+    launch = {
+        "schema_version": 1,
+        "guest_binary": binary,
+        "argv_bytes": [len(arg.encode("utf-8")) for arg in argv],
+        "argv_sha256": canonical_hash({"argv": argv}),
+        "environment": list(GUEST_ENV),
+        "files_sha256": canonical_hash(files),
+    }
+    launch["sha256"] = canonical_hash({
+        **launch, "qemu_sha256": result["qemu_sha256"], "rebuilt_sha256": result["rebuilt_sha256"],
+        "stdin_sha256": result["stdin_sha256"], "scope": coverage["scope"],
+        "input_file": coverage.get("input_file"),
+    })
+    return launch
+
+
 def observe(context, rebuilt, returncode):
     replay = rebuilt["replay"]
     case = validate_cases([replay["case"]])[0]
@@ -191,4 +214,7 @@ def observe(context, rebuilt, returncode):
             selection = {key: coverage[key] for key in ("scope", "input_file") if key in coverage}
             coverage = {**selection, "status": "incomplete", "reason": "timeout" if timed_out else "exit_mismatch"}
         result["coverage"] = coverage
+        result["coverage_context"] = _coverage_context(context.guest_binary, replay["argv0"], case, result)
+        if coverage["status"] == "complete":
+            result["coverage_sets_sha256"] = canonical_hash({"blocks": coverage["blocks"], "edges": coverage["edges"]})
     return result

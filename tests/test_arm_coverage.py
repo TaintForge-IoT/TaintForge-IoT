@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts.run_unified_pipeline import parser, prepare
-from taintforge_env import arm_coverage
+from taintforge_env import arm_cold, arm_coverage
 from taintforge_env.arm_cold import observe
 from tests.elf_fixture import write_elf
 
@@ -176,18 +176,72 @@ class ArmCoverageTests(unittest.TestCase):
             (logs / "qemu_strace.log").write_bytes(b"11 exit(124)\n")
             empty_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
             expected = {"returncode": 124, "stdout_sha256": empty_hash, "stderr_sha256": empty_hash, "output_files": {}}
-            rebuilt = {"rebuilt_sha256": "a" * 64, "replay": {"case": {"id": "test"}, "expected": expected}}
+            rebuilt = {"rebuilt_sha256": "a" * 64, "replay": {"case": {"id": "test"}, "expected": expected,
+                                                             "argv0": "sample"}}
             plan = SimpleNamespace(arm_coverage=True, qemu_host_sha256="b" * 64)
-            context = SimpleNamespace(execution_plan=plan, run_dir=root, execution_rootfs=root)
-            coverage = {"scope": arm_coverage.SCOPE, "status": "complete", "exit_code": 124}
+            context = SimpleNamespace(execution_plan=plan, run_dir=root, execution_rootfs=root,
+                                      guest_binary="/bin/sample.elf")
+            coverage = {"scope": arm_coverage.SCOPE, "status": "complete", "exit_code": 124,
+                        "blocks": [256, 260], "edges": [[256, 260]]}
             (config / "arm_coverage.json").write_text(json.dumps(coverage))
             normal = observe(context, rebuilt, 124)
             self.assertTrue(normal["matched"])
             self.assertEqual(normal["coverage"], coverage)
-            self.assertEqual(observe(context, rebuilt, 2)["coverage"]["reason"], "exit_mismatch")
+            (config / "arm_coverage.json").write_text(json.dumps({**coverage, "edges": [[260, 256]]}))
+            other = observe(context, rebuilt, 124)
+            self.assertEqual(normal["coverage_context"], other["coverage_context"])
+            self.assertNotEqual(normal["coverage_sets_sha256"], other["coverage_sets_sha256"])
+            mismatch = observe(context, rebuilt, 2)
+            self.assertEqual(mismatch["coverage"]["reason"], "exit_mismatch")
+            self.assertNotIn("coverage_sets_sha256", mismatch)
+            plan.arm_coverage = False
+            stock = observe(context, rebuilt, 124)
+            self.assertNotIn("coverage_context", stock)
+            self.assertNotIn("coverage_sets_sha256", stock)
+            plan.arm_coverage = True
             (logs / "arm-timeout").write_bytes(b"sending signal TERM\n")
             (logs / "qemu_strace.log").write_bytes(b"")
             expired = observe(context, rebuilt, 124)
             self.assertFalse(expired["matched"])
             self.assertTrue(expired["timed_out"])
             self.assertEqual(expired["coverage"]["reason"], "timeout")
+            self.assertNotIn("coverage_sets_sha256", expired)
+
+
+class CoverageContextTests(unittest.TestCase):
+    def setUp(self):
+        self.case = {"id": "one", "argv": ["-dc", "in.bz2"], "files": {"in.bz2": "YQ==", "x": "Yg=="}}
+        self.result = {"qemu_sha256": "1" * 64, "rebuilt_sha256": "2" * 64, "stdin_sha256": "3" * 64,
+                       "coverage": {"scope": arm_coverage.FILE_SCOPE, "input_file": "/in.bz2"}}
+
+    def launch(self, binary="/bin/sample.elf", argv0="bzip2", **case):
+        return arm_cold._coverage_context(binary, argv0, {**self.case, **case}, self.result)
+
+    def test_guest_context_ignores_host_and_case_label(self):
+        before = self.launch()
+        with patch.dict("os.environ", {"HOME": "/long/host/home", "TF_REPRO_HOST_PAD": "x"*64}):
+            after = self.launch(id="two", files={"x": "Yg==", "in.bz2": "YQ=="})
+        self.assertEqual(before, after)
+        self.assertEqual(before["argv_bytes"], [5, 3, 6])
+        self.assertEqual(before["environment"], ["PATH=/usr/bin:/bin", "HOME=/", "LANG=C", "LC_ALL=C"])
+        self.assertEqual(self.launch(argv=["é"])["argv_bytes"], [5, 2])
+        self.assertNotIn("private-argument", json.dumps(self.launch(argv=["private-argument"])))
+
+    def test_context_binds_path_argv_and_environment_order(self):
+        before = self.launch()["sha256"]
+        for change in ({"binary": "/opt/sample.elf"}, {"argv0": "/bzip2"}, {"argv": ["-dc", "xx.bz2"]},
+                       {"argv": ["-d", "cin.bz2"]}, {"files": {"in.bz2": "Yw==", "x": "Yg=="}}):
+            with self.subTest(change=change):
+                self.assertNotEqual(self.launch(**change)["sha256"], before)
+        with patch.object(arm_cold, "GUEST_ENV", tuple(reversed(arm_cold.GUEST_ENV))):
+            self.assertNotEqual(self.launch()["sha256"], before)
+
+    def test_context_binds_binary_content_emulator_stdin_and_window(self):
+        before = self.launch()["sha256"]
+        for key in ("qemu_sha256", "rebuilt_sha256", "stdin_sha256"):
+            with patch.dict(self.result, {key: "9" * 64}):
+                self.assertNotEqual(self.launch()["sha256"], before)
+        self.result["coverage"]["input_file"] = "/x"
+        self.assertNotEqual(self.launch()["sha256"], before)
+        self.result["coverage"] = {"scope": arm_coverage.SCOPE}
+        self.assertNotEqual(self.launch()["sha256"], before)
