@@ -27,6 +27,35 @@ class FileCoverageTests(unittest.TestCase):
         self.assertEqual(syscalls.getvalue(), b"".join(r for r in records if not r.startswith(b"Trace ")))
         return result
 
+    def test_sendfile_uses_input_after_descriptor_reuse(self):
+        events = (tb(0x1000), b'11 open("a",O_RDONLY) = 4\n',
+                  b"11 sendfile64(1,4,0,16777216,16777216,0) = 2\n", tb(0x1002),
+                  b"11 close(4) = 0\n", b'11 open("b",O_RDONLY) = 4\n',
+                  b"11 sendfile64(1,4,0,16777216,16777216,0) = 3\n", tb(0x1008), tb(0x100c), EXIT)
+        first = self.collect(*events, selected="/a")
+        second = self.collect(*events, selected="/b")
+        self.assertEqual(first["blocks"], [0x1002, 0x1008, 0x100c])
+        self.assertEqual(first["first_read"], {"syscall": "sendfile64", "fd": 4, "bytes": 2})
+        self.assertEqual(second["edges"], [[0x1008, 0x100c]])
+        self.assertEqual(second["first_read"], {"syscall": "sendfile64", "fd": 4, "bytes": 3})
+
+    def test_sendfile_only_matches_the_selected_source(self):
+        opened = b'11 open("in.hex",O_RDONLY) = 4\n'
+        calls = (b"11 sendfile(4,5,0,8) = 4\n", b"11 sendfile64(1,4,0,8) = -1 errno=22\n",
+                 b"11 sendfile(1,4,0,0) = 0\n", b"11 sendfile(1,4,0,8) = 9\n")
+        result = self.collect(tb(0x1000), opened, *calls, tb(0x1002), EXIT)
+        self.assertEqual(result["reason"], "file_read_not_seen")
+        result = self.collect(tb(0x1000), opened, b"11 dup(4) = 7\n", b"11 close(4) = 0\n",
+                              b"11 sendfile(1, 7, NULL, 0x10) = 0\n", tb(0x1008), EXIT)
+        self.assertEqual(result["first_read"], {"syscall": "sendfile", "fd": 7, "bytes": 0})
+
+    def test_sendfile_before_entry_and_stale_fd_are_ignored(self):
+        call = b"11 sendfile64(1,4,0,16) = 8\n"
+        result = self.collect(b'11 open("in.hex",O_RDONLY) = 4\n', call, tb(0x1000),
+                              b"11 close(4) = 0\n", b'11 open("other",O_RDONLY) = 4\n',
+                              call, tb(0x1004), EXIT)
+        self.assertEqual(result["reason"], "file_read_not_seen")
+
     def test_only_a_read_of_the_open_file_starts_coverage(self):
         open_file = b'11 openat(AT_FDCWD,"in.hex",O_RDONLY) = 5\n'
         failed = b"11 read(5,0x2000,1) = -1 errno=4\n"
@@ -97,6 +126,26 @@ class ArmCoverageTests(unittest.TestCase):
         syscalls = io.BytesIO()
         result = arm_coverage.collect(io.BytesIO(b"".join(records)), syscalls, 0x1001, [(0x1000, 0x1020)])
         return result, syscalls.getvalue()
+
+    def test_stdin_sendfile_starts_after_success_and_keeps_log(self):
+        for name in (b"sendfile64", b"sendfile"):
+            with self.subTest(name=name):
+                call = b"11 " + name + b"(1,0,0,16777216,16777216,0) = 8\n"
+                failed = b"11 sendfile64(1,0,0,8) = -1 errno=22\n"
+                result, log = self.collect(call, tb(0x1000), failed, tb(0x1004), call,
+                                           tb(0x1008), READ, tb(0x100a), EXIT)
+                self.assertEqual(result["first_read"], {"syscall": name.decode(), "fd": 0, "bytes": 8})
+                self.assertEqual(result["edges"], [[0x1008, 0x100a]])
+                self.assertEqual(log, call + failed + call + READ + EXIT)
+
+    def test_stdin_sendfile_distinguishes_eof_from_zero_count_and_wrong_source(self):
+        for args in (b"0,5,0,8", b"1,8,0,8", b"1,0,0,0", b"1,0,0", b"1,0,0,?", b"1,0,0," + b"9"*5000):
+            result, _ = self.collect(tb(0x1000), b"11 sendfile( " + args + b") = 0\n", tb(0x1004), EXIT)
+            self.assertEqual(result["reason"], "stdin_read_not_seen")
+        eof = b"11 sendfile64(1,0,0,64) = 0\n"
+        result, _ = self.collect(tb(0x1000), eof, tb(0x1006), EXIT)
+        self.assertEqual(result["first_read"], {"syscall": "sendfile64", "fd": 0, "bytes": 0})
+        self.assertEqual(result["blocks"], [0x1006])
 
     def test_thumb_entry_eof_and_gaps(self):
         before = tb(0x1000) + tb(0x1002)

@@ -30,12 +30,42 @@ def normalize_file(value):
     return path
 
 
-def _file_read(paths, selected, line, number):
+def _guest_call(line, number):
     try:
-        event = parse_strace_line(line.decode("utf-8", "surrogateescape").rstrip("\n"),
-                                  "qemu_strace.log", number, "guest")
+        return parse_strace_line(line.decode("utf-8", "surrogateescape").rstrip("\n"),
+                                 "qemu_strace.log", number, "guest")
     except ValueError:
-        event = None
+        return None
+
+
+def _sendfile_read(paths, selected, line, number):
+    event = _guest_call(line, number)
+    if event is None or event.success is not True:
+        return None
+    # QEMU can append two unused registers after out_fd, in_fd, offset, count.
+    args = event.args.split(",", 4)
+    if len(args) < 4:
+        return None
+    fd = descriptor_number(args[1])
+    if fd is None or fd < 0:
+        return None
+    if paths is None:
+        if fd != 0:
+            return None
+    elif paths.descriptor_path(event.pid, fd) != selected:
+        return None
+    # A zero-byte return indicates EOF only when bytes were requested.
+    count = args[3].strip()
+    if not re.fullmatch(r"[0-9]{1,10}|0[xX][0-9a-fA-F]{1,8}", count):
+        return None
+    requested = int(count, 16 if count.lower().startswith("0x") else 10)
+    if not 0 < requested <= 0xffffffff or event.return_value > requested:
+        return None
+    return {"syscall": event.syscall, "fd": fd, "bytes": event.return_value}
+
+
+def _file_read(paths, selected, line, number):
+    event = _guest_call(line, number)
     if event is None:
         paths.lose_context()
         return None
@@ -120,6 +150,9 @@ def collect(stream, syscalls, entry, ranges, input_file=None):
                 reason = "multiple_execution_contexts"
             elif end := EXIT.fullmatch(line):
                 exit_code = int(end[1]) & 255
+            elif entered and not reading and call[2] in {b"sendfile", b"sendfile64"}:
+                first_read = _sendfile_read(paths, input_file, line, number)
+                reading = first_read is not None
             elif paths is not None and not reading:
                 observation = _file_read(paths, input_file, line, number)
                 if paths.incomplete:
