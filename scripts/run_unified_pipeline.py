@@ -233,12 +233,13 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
         from taintforge_env.rebuilt_input import import_rebuilt
         binary = stage / "input/rebuilt.elf"
         rebuilt = import_rebuilt(args.rebuilt_from, binary, case_id=getattr(args, "rebuilt_case", None))
-    cold_arm = rebuilt is not None and rebuilt.get("architecture") == "arm"
-    if coverage and not cold_arm:
+    cold_arch = rebuilt["architecture"] if rebuilt and "replay" in rebuilt else None
+    cold_key = f"{cold_arch}_cold" if cold_arch else None
+    if coverage and cold_arch != "arm":
         raise ValueError("ARM coverage requires an ARM32 --rebuilt-from run")
-    if cold_arm and (args.network != "none" or fork_case or args.plugin or args.phase1_option or bundle_options):
-        raise ValueError("ARM cold replay uses --network none and an ARM emulator without Phase 1 options")
-    if not cold_arm and selected is None:
+    if cold_arch and (args.network != "none" or fork_case or args.plugin or args.phase1_option or bundle_options):
+        raise ValueError("case replay requires --network none and the guest emulator without Phase 1 options")
+    if not cold_arch and selected is None:
         selected = check_runtime_inputs(PROJECT_ROOT, qemu=args.qemu, plugin=args.plugin)
     template = stage / "template"
     rootfs = template / "rootfs"
@@ -260,13 +261,13 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
         copy_file(rootfs / guest.lstrip("/"), saved_input,
                   expected=guest_runtime["target"]["sha256"], executable=True)
         binary = saved_input
-    if not cold_arm and guest_runtime["target"]["arch"] != "i386":
+    if not cold_arch and guest_runtime["target"]["arch"] != "i386":
         raise ValueError("the Phase 1 v1 integration profile supports Linux i386 ELF only")
     config = template / "config"
-    if cold_arm:
+    if cold_arch:
         from taintforge_env import arm_cold
-        bundle_path = config / "arm_runtime"
-        bundle = arm_cold.build_bundle(bundle_path, args.qemu)
+        bundle_path = config / (cold_arch + "_runtime")
+        bundle = arm_cold.build_bundle(bundle_path, args.qemu, arch=cold_arch)
     else:
         bundle_path = config / "analyzer_runtime"
         qemu, plugin = Path(selected["qemu"]["path"]), Path(selected["plugin"])
@@ -304,15 +305,15 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
                "guest_library_path": guest_runtime["library_path"],
                "network_mode": args.network, "allow_internet": False}
     binding = {"bundle_path": published(bundle_path), "bundle_sha256": bundle["bundle_sha256"]}
-    if cold_arm:
+    if cold_arch:
         arm_cold.seed_files(rootfs, rebuilt["replay"]["case"])
         binding.update(coverage)
-        runtime["arm_cold"] = binding
+        runtime[cold_key] = binding
     else:
         runtime["phase1"] = dict(binding, options=args.phase1_option)
     target_spec = args.target_spec.expanduser().resolve() if args.target_spec else None
-    if cold_arm and target_spec is None:
-        target_spec = config / "arm_cold_goal.json"
+    if cold_arch and target_spec is None:
+        target_spec = config / (cold_key + "_goal.json")
         write_json(target_spec, arm_cold.TARGET)
     if fork_case:
         from taintforge_env.fork_observation import TARGET
@@ -384,7 +385,7 @@ def run_session(out: Path, launch: dict, *, max_steps: int, initialize_only=Fals
         report["execution_model"] = "one_private_guest_fork_per_attempt"
     if rebuilt is not None:
         report["rebuilt_input"] = {key: value for key, value in rebuilt.items() if key != "replay"}
-        if "arm_cold" in runtime:
+        if "arm_cold" in runtime or "i386_cold" in runtime:
             report["rebuilt_input"]["case_id"] = rebuilt["replay"]["case"]["id"]
             report["rebuilt_input"]["guest_argv0"] = rebuilt["replay"]["argv0"]
     index = result_data["last_iteration_index"]
@@ -393,7 +394,7 @@ def run_session(out: Path, launch: dict, *, max_steps: int, initialize_only=Fals
         for name, relative in (("phase1", "config/phase1_result.json"), ("execution", "config/prebuilt_execution.json"),
                                ("finalization", "config/finalization_status.json")):
             report[name] = _saved_result(directory / relative)
-        if "arm_cold" in runtime:
+        if "arm_cold" in runtime or "i386_cold" in runtime:
             report["phase1"] = {"status": "imported", "unpack_status": rebuilt["unpack_status"]}
         if (directory / "config/capsule_binding.json").is_file():
             report["capsule"] = _saved_result(directory / "config/capsule_result.json")
@@ -407,10 +408,11 @@ def run_session(out: Path, launch: dict, *, max_steps: int, initialize_only=Fals
         report["error"] = error or binding.get("last_error")
     write_json(out / "unified_report.json", report)
     failed = report["outcome"] == LoopOutcome.INTERVENTION_REQUIRED
-    if "arm_cold" in runtime and report["outcome"] == LoopOutcome.COMPLETED:
-        replay = report.get("execution", {}).get("arm_cold", {})
+    if ("arm_cold" in runtime or "i386_cold" in runtime) and report["outcome"] == LoopOutcome.COMPLETED:
+        execution = report.get("execution", {})
+        replay = execution.get("cold_replay", execution.get("arm_cold", {}))
         failed |= replay.get("matched") is not True
-        if runtime["arm_cold"].get("coverage"):
+        if runtime.get("arm_cold", {}).get("coverage"):
             failed |= replay.get("coverage", {}).get("status") != "complete"
     return report, int(failed)
 
@@ -432,7 +434,7 @@ def parser():
     run.add_argument("--binary", type=Path)
     run.add_argument("--rebuilt-from", type=Path, metavar="UNPACK_DIR",
                      help="cold-start a verified i386 or ARM32 ELF from unpacker.unpack")
-    run.add_argument("--rebuilt-case", help="ARM32 case ID from the unpack run (default: first case)")
+    run.add_argument("--rebuilt-case", help="offline i386 or ARM32 case ID from the unpack run (default on ARM32: first case)")
     run.add_argument("--arm-coverage", action="store_true",
                      help="report ARM32 payload TB addresses and edges after the first successful stdin read")
     run.add_argument("--arm-coverage-file", metavar="GUEST_PATH",

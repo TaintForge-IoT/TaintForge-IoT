@@ -39,6 +39,7 @@ typedef struct {
     ArmRegisterObservation *observation;
     GHashTable *written_bytes;
     GHashTable *bit_origins; /* SSA value to source slot + 1, or an unmodelled boundary value */
+    unsigned projection_visits;
     uint64_t mapped_source;
     uint8_t mapped_byte;
     IrValueId predicate_ids[ARM_OBSERVE_STEPS];
@@ -206,14 +207,21 @@ static const IrInstSpec *value_definition(const Model *m, IrValueId id, unsigned
     return definition ? &definition->spec : NULL;
 }
 
-/* A bit is zero, one, or owned by one input slot. Admit only disjoint ORs. */
+/* A projected bit is zero, one, or owned by a single input slot. */
 static bool project_bits(Model *m, IrValueId id, uint8_t bits[32], unsigned depth) {
     if (depth >= ARM_OBSERVE_STEPS) return false;
+    if (!m->bit_origins && ++m->projection_visits > ARM_OBSERVE_STEPS) return false;
     unsigned width;
     const IrInstSpec *spec = value_definition(m, id, &width);
     if (!spec) return false;
     memset(bits, 0, 32);
-    unsigned origin = GPOINTER_TO_UINT(g_hash_table_lookup(m->bit_origins, GUINT_TO_POINTER(id)));
+    if (!m->bit_origins && spec->op == IR_OP_INPUT && width == 8 &&
+        spec->immediate && spec->immediate <= ARM_BRANCH_BYTES) {
+        memset(bits, (int)spec->immediate, width);
+        return true;
+    }
+    unsigned origin = m->bit_origins
+        ? GPOINTER_TO_UINT(g_hash_table_lookup(m->bit_origins, GUINT_TO_POINTER(id))) : 0;
     if (origin == BIT_ORIGIN_UNKNOWN) return false;
     if (origin) {
         memset(bits, origin, width);
@@ -233,6 +241,10 @@ static bool project_bits(Model *m, IrValueId id, uint8_t bits[32], unsigned dept
         bool carry = false;
         for (unsigned i = 0; i < width; i++) {
             if (spec->op == IR_OP_OR) {
+                if (!m->bit_origins && (left[i] == BIT_ONE || right[i] == BIT_ONE)) {
+                    bits[i] = BIT_ONE;
+                    continue;
+                }
                 if (left[i] && right[i]) return false;
                 bits[i] = left[i] | right[i];
             } else if (spec->op == IR_OP_AND) {
@@ -270,6 +282,22 @@ static bool project_bits(Model *m, IrValueId id, uint8_t bits[32], unsigned dept
         if (from >= 0 && from < 32) bits[i] = left[from];
     }
     return true;
+}
+
+static ArmSources register_sources(Model *m, Value value) {
+    ArmSources live = value.live;
+    /* A direct read numbers inputs from one. Refill and spill sources use other mappings. */
+    if (!m->trace->thumb || m->trace->mark_window_inputs || m->bit_origins || m->written_bytes ||
+        !live.data || live.address || live.predicate || value.external_data) return live;
+    uint8_t bits[32];
+    m->projection_visits = 0;
+    if (!project_bits(m, value.id, bits, 0)) return live;
+    uint64_t data = 0;
+    for (unsigned i = 0; i < 32; i++) {
+        if (bits[i] && bits[i] <= ARM_BRANCH_BYTES) data |= UINT64_C(1) << (bits[i] - 1);
+    }
+    if (!(data & ~live.data)) live.data = data;
+    return live;
 }
 
 static bool record_byte_access(Model *m, const ArmBranchStep *s, Value v, bool store) {
@@ -709,6 +737,11 @@ static const char *register_write(Model *m, const cs_insn *insn, int rd, Value *
         if (!left.id || !right.id) return "arithmetic_operands";
         IrOpcode opcode = insn->id == ARM_INS_ADD ? IR_OP_ADD :
                           insn->id == ARM_INS_SUB ? IR_OP_SUB : IR_OP_XOR;
+        if (m->observation && m->trace->thumb && !m->itstate && opcode == IR_OP_SUB &&
+            left.id == right.id) {
+            *out = constant(m, 0);
+            return NULL;
+        }
         *out = emit(m, opcode, 32, 0, left, right);
         return NULL;
     }
@@ -967,6 +1000,34 @@ static const char *observe_logical_flags(Model *m, const ArmBranchStep *s, uint8
     return NULL;
 }
 
+static const char *observe_bitwise(Model *m, const cs_insn *insn) {
+    const cs_arm *a = &insn->detail->arm;
+    const cs_arm_op *op = a->operands;
+    if (a->op_count != 3 || op[0].type != ARM_OP_REG || op[1].type != ARM_OP_REG)
+        return "bitwise_operands";
+    int rd = index_of(op[0].reg), rn = index_of(op[1].reg);
+    if (rd < 0 || rn < 0 || rd == 13 || rn == 13) return "bitwise_register";
+    Value lhs = operand(m, op + 1), rhs;
+    if (op[2].type == ARM_OP_REG && op[2].shift.type != ARM_SFT_INVALID) {
+        int rm = index_of(op[2].reg);
+        unsigned kind = op[2].shift.type, shift = op[2].shift.value;
+        if (rm < 0 || rm == 13 || op[2].subtracted || !shift || shift > 32 ||
+            (kind != ARM_SFT_LSL && kind != ARM_SFT_LSR)) return "bitwise_shift";
+        rhs = shift == 32 ? constant(m, 0) :
+            emit(m, kind == ARM_SFT_LSL ? IR_OP_SHL : IR_OP_LSHR,
+                 32, 0, m->regs[rm], constant(m, shift));
+    } else {
+        if (op[2].type == ARM_OP_REG && op[2].reg == ARM_REG_SP) return "bitwise_register";
+        rhs = operand(m, op + 2);
+    }
+    if (!lhs.id || !rhs.id) return "bitwise_operand";
+    IrOpcode code = insn->id == ARM_INS_EOR ? IR_OP_XOR :
+                    insn->id == ARM_INS_AND ? IR_OP_AND : IR_OP_OR;
+    m->regs[rd] = code == IR_OP_XOR && lhs.id == rhs.id ?
+        constant(m, 0) : emit(m, code, 32, 0, lhs, rhs);
+    return NULL;
+}
+
 static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
                         uint32_t next, uint8_t next_nzcv, bool last) {
     const cs_arm *a = &insn->detail->arm;
@@ -1135,17 +1196,27 @@ static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
         m->regs[rd] = emit(m, IR_OP_AND, 32, 0, source, keep);
         return NULL;
     }
-    if (m->observation && insn->id == ARM_INS_ORR && insn->size == 4 && !a->update_flags &&
-        a->op_count == 3 && op[2].type == ARM_OP_REG && op[2].shift.type == ARM_SFT_LSL &&
-        op[2].shift.value > 0 && op[2].shift.value < 32 && !op[2].subtracted) {
-        if (s->nzcv != next_nzcv) return "register_changed_flags";
-        Value left = operand(m, op + 1);
-        int rm = index_of(op[2].reg);
-        if (op[1].type != ARM_OP_REG || !left.id || rm < 0 || rm == 13 || rd == 13 || op[1].reg == ARM_REG_SP)
-            return "or_shift_operands";
-        Value shifted = emit(m, IR_OP_SHL, 32, 0, m->regs[rm], constant(m, op[2].shift.value));
-        m->regs[rd] = emit(m, IR_OP_OR, 32, 0, left, shifted);
+    if (m->observation && m->trace->thumb && insn->id == ARM_INS_SMLABB) {
+        /* SMLABB uses the signed bottom halfwords. Only the GPR result is observed. */
+        if (a->op_count != 4 || insn->size != 4 || s->nzcv != next_nzcv)
+            return "smlabb_operands";
+        for (unsigned i = 0; i < 4; ++i) {
+            if (op[i].type != ARM_OP_REG || index_of(op[i].reg) < 0 ||
+                op[i].reg == ARM_REG_SP || op[i].shift.type != ARM_SFT_INVALID || op[i].subtracted)
+                return "smlabb_register";
+        }
+        Value lo1 = emit(m, IR_OP_EXTRACT, 16, 0, operand(m, op + 1), (Value){0});
+        Value lo2 = emit(m, IR_OP_EXTRACT, 16, 0, operand(m, op + 2), (Value){0});
+        Value product = emit(m, IR_OP_MUL, 32, 0,
+            emit(m, IR_OP_SEXT, 32, 0, lo1, (Value){0}),
+            emit(m, IR_OP_SEXT, 32, 0, lo2, (Value){0}));
+        m->regs[rd] = emit(m, IR_OP_ADD, 32, 0, product, operand(m, op + 3));
         return NULL;
+    }
+    if (m->observation && m->trace->thumb && insn->size == 4 && !a->update_flags &&
+        (insn->id == ARM_INS_ORR || insn->id == ARM_INS_EOR || insn->id == ARM_INS_AND)) {
+        if (s->nzcv != next_nzcv) return "register_changed_flags";
+        return observe_bitwise(m, insn);
     }
     if (insn->id == ARM_INS_LDRB && a->op_count == 2) return load_byte(m, op + 1, s, rd, a->writeback);
     if (scalar && a->op_count == 2 && op[1].type == ARM_OP_MEM && op[1].mem.base == ARM_REG_PC)
@@ -1220,7 +1291,7 @@ static void observe_registers(Model *m) {
     for (unsigned i = 0; i < G_N_ELEMENTS(m->regs); i++) {
         IrBits value = ir_eval_value(eval, m->regs[i].id).bits;
         if (!ir_bits_complete(value, 32) || value.value != m->trace->final[i]) goto done;
-        out->registers[i] = m->regs[i].live;
+        out->registers[i] = register_sources(m, m->regs[i]);
         if (m->regs[i].external_data) out->external_data |= (uint16_t)(1u << i);
     }
     if (!export_carried(m)) { m->result.reason = "carried_byte_limit"; goto done; }
