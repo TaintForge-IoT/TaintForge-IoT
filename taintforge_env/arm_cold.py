@@ -21,6 +21,7 @@ from .unified_runtime import GUEST_TOOL_DIR, verified_inventory, write_json
 KIND = "arm32-cold-qemu"
 QEMU = "bin/qemu-arm"
 GUEST_ENV = ("PATH=/usr/bin:/bin", "HOME=/", "LANG=C", "LC_ALL=C")
+THREAD_UNWINDER = "libgcc_s.so.1"
 KINDS = {"arm": KIND, "i386": "i386-cold-qemu"}
 TARGET = {"schema_version": 1, "goal_id": "cold_replay", "description": "Reproduce the verified unpack case",
           "mode": "all", "rules": [{"id": "matched", "type": "json_field_equals", "source": "execution",
@@ -50,7 +51,11 @@ def build_bundle(directory, selected, *, arch="arm"):
         raise ValueError("timed out identifying QEMU") from exc
     if help_result.returncode or f"Linux CPU emulator (compiled for {arch} emulation)".encode() not in help_result.stdout.splitlines():
         raise ValueError("selected QEMU does not identify itself as the requested Linux user emulator")
-    runtime = provision_guest(qemu, directory, sysroot=Path("/"), binary_guest_path="/" + relative)
+    # glibc can dlopen the host unwinder on QEMU's first pthread_exit.
+    # This applies to plain ARM replay as well as per-thread tracing.
+    extra = (THREAD_UNWINDER,) if arch == "arm" and target.interpreter else ()
+    runtime = provision_guest(qemu, directory, sysroot=Path("/"), binary_guest_path="/" + relative,
+                              extra_libraries=extra)
     if runtime["target"]["sha256"] != target.sha256:
         raise ValueError("QEMU changed during preparation")
     loader = runtime["target"]["interpreter"]
@@ -68,7 +73,7 @@ def build_bundle(directory, selected, *, arch="arm"):
     return verify_bundle(directory, manifest["bundle_sha256"], arch=arch)
 
 
-def verify_bundle(directory, expected, *, arch="arm"):
+def verify_bundle(directory, expected, *, arch="arm", threads=False):
     if arch not in KINDS:
         raise ValueError("unsupported cold replay target")
     manifest, names = verified_inventory(directory, expected, KINDS[arch])
@@ -81,6 +86,10 @@ def verify_bundle(directory, expected, *, arch="arm"):
     libraries = manifest.get("library_path")
     if not isinstance(libraries, list) or any(":" in path or guest_path(path) != path for path in libraries):
         raise ValueError("invalid QEMU library search path")
+    if threads and loader and not any(
+            (PurePosixPath(path) / THREAD_UNWINDER).relative_to("/").as_posix() in names
+            for path in libraries):
+        raise ValueError("prepare a fresh ARM thread session with libgcc_s.so.1 in the QEMU bundle")
     return manifest
 
 
@@ -99,7 +108,7 @@ def sandbox_fragments(context, temporary):
     arch = plan.target.arch
     bundle = config / (arch + "_runtime")
     shutil.copytree(plan.analyzer_bundle_path, bundle, symlinks=True)
-    manifest = verify_bundle(bundle, plan.analyzer_bundle_sha256, arch=arch)
+    manifest = verify_bundle(bundle, plan.analyzer_bundle_sha256, arch=arch, threads=plan.arm_coverage_threads)
     replay = json.loads(context.template_runtime_path.read_bytes())["rebuilt_input"]["replay"]
     case = validate_cases([replay["case"]])[0]
     (config / f"{arch}-stdin.bin").write_bytes(base64.b64decode(case["stdin_base64"], validate=True))
@@ -113,12 +122,22 @@ def sandbox_fragments(context, temporary):
         libraries = ":".join(GUEST_TOOL_DIR + path for path in manifest["library_path"])
         command.extend([GUEST_TOOL_DIR + manifest["loader"], "--inhibit-cache", "--library-path", libraries])
     command.append(GUEST_TOOL_DIR + "/" + manifest["qemu"])
-    if plan.arm_coverage:
-        command.extend(["-d", "exec,nochain"])
-    command.extend(["-strace", "-D", "/proc/self/fd/3",
+    thread_export = ""
+    if plan.arm_coverage_threads:
+        from .arm_thread_coverage import sandbox_logs
+        prepare_logs, remove_logs, thread_export, destination = sandbox_logs(run)
+        setup += "\n" + prepare_logs
+        cleanup = remove_logs + "\n" + cleanup
+        command.extend(["-d", "exec,nochain,tid"])
+    else:
+        destination = "/proc/self/fd/3"
+        if plan.arm_coverage:
+            command.extend(["-d", "exec,nochain"])
+    command.extend(["-strace", "-D", destination,
                     "-0", replay["argv0"], context.guest_binary, *case["argv"]])
     stdin = shlex.quote(str(run / f"config/{arch}-stdin.bin"))
     trace = shlex.quote(str(run / "logs" / ("arm-trace.fifo" if plan.arm_coverage else "qemu_strace.log")))
+    log_redirect = "" if plan.arm_coverage_threads else f" 3> {trace}"
     stdout = shlex.quote(str(run / f"logs/{arch}-stdout"))
     stderr = shlex.quote(str(run / f"logs/{arch}-stderr"))
     # Keep timeout diagnostics outside guest stderr. Exit 124 is also a valid
@@ -127,8 +146,8 @@ def sandbox_fragments(context, temporary):
     redirect = shlex.quote('exec "$@" 2>"$0"')
     execution = (f'timeout --verbose --signal=TERM --kill-after=2s "$TIMEOUT_SECONDS" bash -c {redirect} {stderr} '
                  f'env -i {shlex.join(GUEST_ENV)} '
-                 f'"$CHROOT" "$ROOTFS" {shlex.join(command)} < {stdin} > {stdout} 2> {monitor} 3> {trace}')
-    execution += f'\nguest_status=$?\ncat {stdout}\ncat {stderr} >&2\ncat {monitor} >&2\n(exit "$guest_status")'
+                 f'"$CHROOT" "$ROOTFS" {shlex.join(command)} < {stdin} > {stdout} 2> {monitor}{log_redirect}')
+    execution += f'\nguest_status=$?\n{thread_export}cat {stdout}\ncat {stderr} >&2\ncat {monitor} >&2\n(exit "$guest_status")'
     return setup, cleanup, execution
 
 
@@ -209,6 +228,8 @@ def _coverage_context(binary, argv0, case, result):
         "environment": list(GUEST_ENV),
         "files_sha256": canonical_hash(files),
     }
+    if "thread_policy" in coverage:
+        launch["thread_policy"] = coverage["thread_policy"]
     launch["sha256"] = canonical_hash({
         **launch, "qemu_sha256": result["qemu_sha256"], "rebuilt_sha256": result["rebuilt_sha256"],
         "stdin_sha256": result["stdin_sha256"], "scope": coverage["scope"],
@@ -246,7 +267,7 @@ def observe(context, rebuilt, returncode):
     if context.execution_plan.arm_coverage:
         coverage = json.loads((context.run_dir / "config/arm_coverage.json").read_bytes())
         if timed_out or (coverage["status"] == "complete" and coverage["exit_code"] != returncode):
-            selection = {key: coverage[key] for key in ("scope", "input_file") if key in coverage}
+            selection = {key: coverage[key] for key in ("scope", "input_file", "thread_policy") if key in coverage}
             coverage = {**selection, "status": "incomplete", "reason": "timeout" if timed_out else "exit_mismatch"}
         result["coverage"] = coverage
         result["coverage_context"] = _coverage_context(context.guest_binary, replay["argv0"], case, result)

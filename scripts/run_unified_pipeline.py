@@ -31,6 +31,8 @@ def prepare(args) -> dict:
     if getattr(args, "arm_coverage_file", None) is not None:
         from taintforge_env.arm_coverage import normalize_file
         coverage = {"coverage": True, "coverage_file": normalize_file(args.arm_coverage_file)}
+    if getattr(args, "arm_coverage_threads", False):
+        coverage.update(coverage=True, coverage_threads=True)
     if coverage and not args.rebuilt_from:
         raise ValueError("ARM coverage requires an ARM32 --rebuilt-from run")
     fork_case = None
@@ -437,6 +439,8 @@ def parser():
     run.add_argument("--rebuilt-case", help="offline i386 or ARM32 case ID from the unpack run (default on ARM32: first case)")
     run.add_argument("--arm-coverage", action="store_true",
                      help="report ARM32 payload TB addresses and edges after the first successful stdin read")
+    run.add_argument("--arm-coverage-threads", action="store_true",
+                     help="measure ARM32 threads created after the leader reads the selected input")
     run.add_argument("--arm-coverage-file", metavar="GUEST_PATH",
                      help="enable ARM32 coverage after the first successful read of this guest file (initial cwd is /)")
     run.add_argument("--retire-phase1", action="store_true",

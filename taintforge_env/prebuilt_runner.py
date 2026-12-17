@@ -868,7 +868,7 @@ exit "$status"
                              stdout_path=stdout_path, stderr_path=stderr_path)
         else:
             collector = nullcontext()
-            if context.execution_plan.arm_coverage:
+            if context.execution_plan.arm_coverage and not context.execution_plan.arm_coverage_threads:
                 from .arm_coverage import capture
                 collector = capture(context.run_dir, context.host_binary, context.execution_plan.arm_coverage_file)
             with collector:
@@ -916,6 +916,9 @@ exit "$status"
         if guest_exit != result.returncode:
             raise PrebuiltRunnerError(
                 f"sandbox wrapper return code does not match guest exit status: wrapper={result.returncode}, guest={guest_exit}")
+        if context.execution_plan.arm_coverage_threads:
+            from .arm_thread_coverage import finish_capture
+            finish_capture(context, guest_exit)
         return guest_exit
 
     def _capture_observation(self,context: PreparedRunContext,phase: str) -> None:
