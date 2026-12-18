@@ -30,6 +30,7 @@ static TfConcolic *g_concolic;
 #include "qemu_flags_contract.h"
 #include "qemu_loaded_image.h"
 #include "qemu_plugin_compat.h"
+#include "dta_scalar.h"
 #include "arm_oep.h"
 #include "arm_branch.h"
 #include "elf_image.h"
@@ -2371,6 +2372,7 @@ static void dse_init_reg_handles(void) {
 
 static void dse_vcpu_init(qemu_plugin_id_t id, unsigned int vcpu_index) {
     (void)id;
+    if (tf_scalar_enabled) tf_scalar_vcpu(vcpu_index);
     unsigned previous_vcpus = __atomic_fetch_add(&g_ir_vcpus, 1U, __ATOMIC_RELEASE);
     tf_concolic_vcpu(g_concolic, vcpu_index, previous_vcpus);
     if (g_phase1.enabled && (previous_vcpus != 0 || vcpu_index != 0)) {
@@ -6555,6 +6557,7 @@ static void vcpu_insn_exec_impl(unsigned int cpu_index, void *udata) {
     RegShadow *regs = &vcpu_state->dta.regs;
     dta_mem_transfer_t *transfer = &vcpu_state->mem_transfer;
     uint64_t vaddr = exec_ctx->pc;
+    if (tf_scalar_enabled) tf_scalar_step(cpu_index, vaddr);
     const InsnMeta *meta = exec_ctx->meta;
     {
         TF_RUNTIME_SCOPE(&g_runtime_diag, TF_PHASE_CONTROL_FLOW);
@@ -7135,13 +7138,28 @@ candidate_tracked:
     }
     {
         TF_RUNTIME_SCOPE(&g_runtime_diag, TF_PHASE_REGISTER_DTA);
+        /* Snapshot flags before the instruction writes its own. SETcc reads
+         * its condition, and SBB r,r writes 0 or -1 from incoming CF only. */
+        ProvLabelId flag_result = PROV_LABEL_ID_INVALID;
+        if (meta->flags_read_mask && !meta->has_mem_read && !meta->has_mem_write &&
+            !meta->reg_slice_detail_truncated && meta->reg_write_count == 1) {
+            bool setcc = meta->condition_code != X86_CC_NONE && !meta->is_conditional_branch &&
+                         !meta->flags_write_mask && !meta->reg_read_count && meta->reg_writes[0].width == 1;
+            bool mask = meta->insn_id == X86_INS_SBB && !meta->has_imm_operand &&
+                        meta->reg_read_count == 1 &&
+                        reg_slice_equal(meta->reg_writes[0], meta->reg_reads[0]);
+            if (setcc || mask)
+                flag_result = dta_flag_join_mask(&vcpu_state->dta, meta->flags_read_mask);
+        }
         if (meta->flags_write_mask != 0 && !meta->has_mem_read) {
             (void)dta_apply_flag_transfer(&vcpu_state->dta, &transfer->pre_regs, meta, NULL, 0);
             if (dta_flag_mask_is_tainted(&vcpu_state->dta, meta->flags_write_mask)) {
                 g_taint_seen = true;
             }
         }
-        (void)dta_apply_reg_transfer(regs, meta);
+        if (flag_result == PROV_LABEL_ID_INVALID ||
+            !reg_slice_set_label(regs, meta->reg_writes[0], flag_result, meta->pc))
+            (void)dta_apply_reg_transfer(regs, meta);
     }
     bool track_indirect = meta->is_indirect_branch;
     if (track_indirect) { //indirect check
@@ -8267,6 +8285,14 @@ static void vcpu_syscall_ret(qemu_plugin_id_t id, unsigned int vcpu_idx, int64_t
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc,
                                            char **argv) {
+    const char scalar[] = "tf-scalar=";
+    const char flow[] = "tf-flow=";
+    bool use_flow = argc && g_str_has_prefix(argv[argc-1], flow);
+    if (use_flow || (argc && g_str_has_prefix(argv[argc-1], scalar))) {
+        const char *spec = argv[argc-1] + (use_flow ? sizeof(flow) : sizeof(scalar)) - 1;
+        if (!tf_scalar_configure(info, spec, use_flow)) return -1;
+        argc--;
+    }
     if (argc && (g_str_has_prefix(argv[0], "tf-arm-branch=") ||
                  g_str_has_prefix(argv[0], "tf-thumb-observe=")))
         return tf_arm_branch_install(id, info, argc, argv);

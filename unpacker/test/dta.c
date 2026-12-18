@@ -1603,6 +1603,26 @@ DtaTransferResult dta_apply_reg_transfer(RegShadow *rs, const InsnMeta *meta) {
     }
     RegShadow snapshot = *rs;
 
+    if (meta->insn_id == X86_INS_BSWAP && meta->reg_write_count == 1 &&
+        !meta->reg_slice_detail_truncated && meta->reg_read_count == 1 &&
+        reg_slice_equal(meta->reg_reads[0], meta->reg_writes[0])) {
+        RegSlice dst = meta->reg_writes[0];
+        if (reg_slice_is_valid(dst) && (dst.width == 4 || dst.width == 8)) {
+            for (unsigned i = 0; i < dst.width; i++)
+                write_slice_label(rs, dst, i, snapshot_slice_label(&snapshot, dst, dst.width - 1 - i));
+            rs->src_ip[dst.reg_id] = 0;
+            return DTA_TRANSFER_EXACT;
+        }
+    }
+    /* IMUL r32,r32,imm truncates to 32 bits. Byte i only needs
+     * input bytes 0..i, just like ADD. This does not model IMUL flags
+     * or the implicit double-width result of the one-operand form. */
+    if (meta->insn_id == X86_INS_IMUL && meta->has_imm_operand &&
+        !meta->reg_slice_detail_truncated && meta->reg_read_count == 1 &&
+        meta->reg_write_count == 1 && meta->reg_reads[0].width == 4 &&
+        meta->reg_writes[0].width == 4)
+        return apply_arithmetic_transfer(rs, &snapshot, meta);
+
     switch (meta->family) {
     case DTA_FAMILY_DATA_MOVEMENT:
         return apply_data_movement(rs, &snapshot, meta);
@@ -1882,6 +1902,14 @@ DtaTransferResult dta_apply_mem_read_labels(RegShadow *rs, const RegShadow *pre_
     if (!dta_effective_mem_read_labels(&snapshot, meta, mem_labels, mem_width, effective_mem)) {
         return write_incomplete_destination(rs, &snapshot, meta, dst, mem_labels, mem_width,
                                             PROV_INCOMPLETE_UNRESOLVED_MEMORY);
+    }
+    if (meta->insn_id == X86_INS_IMUL && meta->has_imm_operand &&
+        !meta->has_mem_write && !meta->reg_slice_detail_truncated &&
+        meta->reg_write_count == 1 && mem_width == 4 && dst.width == 4) {
+        for (unsigned i = 0; i < mem_width; i++)
+            write_slice_label(rs, dst, i, reg_join_many(&snapshot, effective_mem, i + 1));
+        rs->src_ip[dst.reg_id] = 0;
+        return DTA_TRANSFER_CONSERVATIVE;
     }
     bool address_tainted = snapshot_address_mask_has_taint(&snapshot, meta->mem_read_addr_reg_mask);
     ProvLabelId destination_before[MAX_REG_BYTES];

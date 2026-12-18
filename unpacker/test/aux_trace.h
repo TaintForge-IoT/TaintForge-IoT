@@ -281,6 +281,7 @@ typedef struct {
 typedef struct {
     InsnAux *entries;
     uint32_t capacity;
+    uint32_t initialized_end;
     uint64_t dynamic_bytes;
     uint64_t max_dynamic_bytes;
     DseSourceObservation *source_history;

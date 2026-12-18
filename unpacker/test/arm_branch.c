@@ -1,5 +1,6 @@
 #include "arm_branch.h"
 #include "qemu_plugin_compat.h"
+#include "dta_scalar.h"
 
 #include <capstone/capstone.h>
 #include <errno.h>
@@ -84,6 +85,7 @@ static int reg_index(const char *name) {
 
 static void init_cpu(qemu_plugin_id_t id, unsigned cpu) {
     (void)id;
+    if (tf_scalar_enabled) tf_scalar_vcpu(cpu);
     if (cpu) { g_atomic_int_set(&extra_vcpu, 1); return; }
     GArray *regs = qemu_plugin_get_registers();
     for (guint i = 0; regs && i < regs->len; i++) {
@@ -193,8 +195,13 @@ static void check_refill_step(const Instruction *op) {
 }
 
 static void execute(unsigned cpu, void *data) {
-    if (cpu || g_atomic_int_get(&stopped)) return;
+    if (cpu) return;
     const Instruction *op = data;
+    if (g_atomic_int_get(&stopped)) {
+        if (tf_flow_extended()) tf_scalar_step(cpu, op->pc);
+        return;
+    }
+    if (tf_scalar_enabled) tf_scalar_step(cpu, op->pc);
     if (active && eof_seen && after_eof_pc && !trace.after_eof && op->pc == after_eof_pc) {
         trace.after_eof = true;
         if (byte_map.bits) trace.byte_map = &byte_map;
@@ -284,7 +291,7 @@ static void execute(unsigned cpu, void *data) {
     if (thumb && !trace.count && (cpsr & ((3u << 25) | (63u << 10)))) {
         fail("thumb_it_before_read"); return;
     }
-    if (trace.count >= tf_arm_trace_limit(observe)) { fail("trace_limit"); return; }
+    if (trace.count >= tf_arm_window_limit(&trace, observe)) { fail("trace_limit"); return; }
     if (!trace.count) {
         for (unsigned i = 0; i < G_N_ELEMENTS(trace.initial); i++) {
             if (!read_reg(i, &trace.initial[i])) { fail("missing_boundary_register"); return; }
@@ -420,7 +427,7 @@ static void memory(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t address, v
 
 static void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
     (void)id;
-    if (g_atomic_int_get(&stopped)) return;
+    if (g_atomic_int_get(&stopped) && !tf_flow_extended()) return;
     size_t count = qemu_plugin_tb_n_insns(tb);
     g_mutex_lock(&translation_lock);
     if (count > MAX_TRANSLATED - translated_count) {
@@ -602,7 +609,7 @@ static void write_sources(ArmSources s, const ArmSourceMap *map) {
 }
 
 static void write_observation(void) {
-    static const char *const compound[] = {[8] = "hi", [10] = "ge", [12] = "gt"};
+    static const char *const compound[] = {[4] = "mi", [8] = "hi", [10] = "ge", [12] = "gt"};
     fprintf(report, ",\"observed_pc\":%u,\"boundary_nzcv\":%u,\"registers\":{",
             trace.successor, (unsigned)trace.final_nzcv);
     for (unsigned i = 0; i < G_N_ELEMENTS(trace.final); i++) {
@@ -851,10 +858,12 @@ int tf_arm_branch_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc
     const char *prefix = observe ? "tf-thumb-observe=" : "tf-arm-branch=";
     trace.thumb = observe;
     if (!info || info->system_emulation || g_strcmp0(info->target_name, "arm") ||
-        (argc != 2 && !(observe ? ((argc >= 4 && argc <= 6) || argc == 9 || argc == 10) : argc == 3)) ||
+        (argc != 2 && !(observe ? ((argc >= 3 && argc <= 6) || argc == 9 || argc == 10) : argc == 3)) ||
         !g_str_has_prefix(argv[0], prefix) || !argv[0][strlen(prefix)] ||
         !g_str_has_prefix(argv[1], "pc=")) return -1;
-    if (argc == 3) {
+    if (observe && argc == 3) {
+        if (!option_number(argv[2], "steps=", ARM_OBSERVE_MAX_STEPS, &trace.observation_steps)) return -1;
+    } else if (argc == 3) {
         if (!strcmp(argv[2], "isa=thumb")) trace.thumb = true;
         else if (strcmp(argv[2], "isa=a32")) return -1;
     }
