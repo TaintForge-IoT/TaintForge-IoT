@@ -16,6 +16,9 @@ enum {
     SPLITS = 24,
     WORK = 32768,
     WIDE_WORK = 8388608,
+    MEMORY_WORK = 134217728,
+    MEMORY_EDGES = 262144,
+    MEMORY_COLUMNS = TF_FLOW_MEMORY_BYTES + 2 * COLUMNS,
     CONCRETE = -1,
     BATCH = -2,
     STACK_WORDS = TF_FLOW_STACK / 4
@@ -30,12 +33,40 @@ typedef struct {
     uint64_t bits[4];
 } Set;
 
+/* Memory is allocated only for the explicit multi-buffer mode. Each
+ * partition owns its byte descriptors and per-lane initialization bits.
+ * Columns are immutable once published and can be shared across forks. */
 typedef struct {
-    Word reg[16], stack[STACK_WORDS + 2], flags;
+    Word *bytes;
+    Set *initialized;
+} Shadow;
+
+typedef struct {
+    uint16_t src, dst;
+    uint8_t value;
+} Edge;
+
+/* Collect one row at a time. Never materialize the full input x output
+ * matrix. An error in a later row still discards all previously seen edges. */
+typedef struct {
+    Shadow frames[SPLITS + 1];
+    uint8_t owner[TF_FLOW_MEMORY_BYTES];
+    uint16_t offset[TF_FLOW_MEMORY_BYTES];
+    unsigned first[TF_FLOW_MEMORY_BYTES], last[TF_FLOW_MEMORY_BYTES];
+    uint16_t *images;
+    uint16_t witness[TF_FLOW_MEMORY_BYTES + 4];
+    Edge *edges;
+    unsigned count, capacity;
+} Memory;
+
+typedef struct {
+    Shadow *mem;
+    Word reg[16], stack[STACK_WORDS + 1 + TF_FLOW_BUFFERS], flags;
     uint32_t ret[TF_FLOW_DEPTH + 1], frame[TF_FLOW_DEPTH + 1], pc;
     unsigned depth, step, it;
     Set live, moved;
     bool alternate, returned;
+    int direction; /* zero until an explicit CLD or STD */
 } State;
 
 typedef struct {
@@ -43,6 +74,8 @@ typedef struct {
     const cs_insn *op[TF_FLOW_CODE];
     State state[SPLITS + 1];
     unsigned used, sp, work, depth, calls, split, repeated;
+    unsigned columns, reserve, step_limit, work_limit;
+    uint16_t reloc[MEMORY_COLUMNS];
     uint32_t *pool, at;
     Set read, data, address, control, witnessed, covered;
     uint8_t seen[TF_FLOW_CODE], witness[TF_FLOW_WIDE_BYTES];
@@ -52,6 +85,7 @@ typedef struct {
     unsigned finished, begin, end;
     unsigned first[TF_FLOW_WIDE_BYTES], stride;
     State *snapshots;
+    Memory *memory;
     const char *reason;
 } Engine;
 
@@ -128,7 +162,7 @@ static void select_lanes(Engine *e, Set live) {
 }
 
 static Word column(Engine *e) {
-    if (e->used == COLUMNS) {
+    if (e->used == e->columns) {
         reject(e, "column_budget");
         return (Word){0};
     }
@@ -142,9 +176,10 @@ static Word column(Engine *e) {
  * Copy in ascending order, preserving aliases between registers and spills.
  * No pointer to a temporary operand can survive an instruction boundary. */
 static void compact_columns(Engine *e, State *s, unsigned floor) {
-    Word *slots[] = {s->reg, s->stack, &s->flags};
-    const unsigned counts[] = {16, STACK_WORDS + 2, 1};
-    unsigned short reloc[COLUMNS] = {0};
+    Word *slots[] = {s->reg, s->stack, &s->flags, s->mem ? s->mem->bytes : NULL};
+    const unsigned counts[] = {16, G_N_ELEMENTS(s->stack), 1, s->mem ? e->call->size : 0};
+    uint16_t *reloc = e->reloc;
+    memset(reloc, 0, e->used * sizeof(*reloc));
     for (unsigned j = 0; j < G_N_ELEMENTS(slots); ++j)
         for (unsigned k = 0; k < counts[j]; ++k) {
             const uint32_t *p = slots[j][k].col;
@@ -218,8 +253,15 @@ static Word binary(Engine *e, Binary op, Word a, Word b) {
         out = column(e);
         if (!out.col)
             return out;
-        for (unsigned i = e->begin; i < e->end; ++i)
-            out.col[i] = arithmetic(op, lane(a, i), lane(b, i));
+        if (op == XOR && varying(a) != varying(b)) {
+            const uint32_t *p = varying(a) ? a.col : b.col;
+            uint32_t mask = varying(a) ? b.bits : a.bits;
+            for (unsigned i = e->begin; i < e->end; ++i)
+                out.col[i] = p[i] ^ mask;
+        } else {
+            for (unsigned i = e->begin; i < e->end; ++i)
+                out.col[i] = arithmetic(op, lane(a, i), lane(b, i));
+        }
         fold(e, &out);
     } else if (a.col || b.col) {
         out.col = &broadcast_tag;
@@ -300,8 +342,13 @@ static void set_flags(Engine *e, State *s, Binary op, Word a, Word b, Word v, un
         s->flags = column(e);
         if (!s->flags.col)
             return;
-        for (unsigned i = e->begin; i < e->end; ++i)
-            s->flags.col[i] = flags(op, lane(a, i), lane(b, i), lane(v, i), sign, arm);
+        if (op != ADD && op != SUB && varying(v)) {
+            for (unsigned i = e->begin; i < e->end; ++i)
+                s->flags.col[i] = flags(op, 0, 0, v.col[i], sign, arm);
+        } else {
+            for (unsigned i = e->begin; i < e->end; ++i)
+                s->flags.col[i] = flags(op, lane(a, i), lane(b, i), lane(v, i), sign, arm);
+        }
     }
     if (arm && op != ADD && op != SUB)
         s->flags.defined = Z | N;
@@ -390,17 +437,152 @@ static Word condition(Engine *e, Word f, int cc) {
     return w;
 }
 
-/* The only writable storage is the bounded private frame. Return PCs
- * are also checked separately against the stack of direct calls. */
+/* Only the private stack frame is writable here. Declared memory buffers
+ * are handled separately, and must be disjoint from the stack. */
 static int slot(const Engine *e, const State *s, uint32_t addr, unsigned size, bool write) {
     const TfFlowCall *t = e->call;
     uint32_t lo = t->sp - TF_FLOW_STACK;
     Word top = s->reg[e->sp];
-    uint32_t limit = t->sp + (write || t->thumb ? 0 : 8);
+    unsigned count = t->argc ? t->argc : t->buffers;
+    unsigned args = count ? 4 * (1 + count) : 8;
+    uint32_t limit = t->sp + (write || t->thumb ? 0 : args);
     if (!fixed(top) || addr < top.bits || addr < lo || addr > limit - size ||
         (size != 1 && (size != 4 || (addr & 3))))
         return -1;
     return (int)((addr - lo) / 4);
+}
+
+/* Map a complete access to one descriptor. Even adjacent buffers remain
+ * distinct. The concatenated offset is internal, never a guest address. */
+static int locate(Engine *e, uint32_t addr, unsigned width, bool write) {
+    const TfFlowCall *t = e->call;
+    unsigned start = 0;
+    for (unsigned j = 0; j < t->buffers; ++j) {
+        const TfFlowBuffer *b = &t->buffer[j];
+        if (b->role == 'b') {
+            start += b->size;
+            continue;
+        }
+        uint32_t off = addr - b->ptr;
+        if (off < b->size && width <= b->size - off) {
+            if (write && b->role == 'r') {
+                reject(e, "readonly");
+                return -1;
+            }
+            if (e->memory->images && e->source == CONCRETE) {
+                unsigned step = e->state[0].step;
+                for (unsigned k = start + off; k < start + off + width; ++k) {
+                    if (!e->memory->first[k])
+                        e->memory->first[k] = step;
+                    e->memory->last[k] = step;
+                }
+            }
+            return (int)(start + off);
+        }
+        start += b->size;
+    }
+    reject(e, "buffer_range");
+    return -1;
+}
+
+static bool ready(const Shadow *m, unsigned k, Set live) {
+    for (unsigned j = 0; j < G_N_ELEMENTS(live.bits); ++j)
+        if (live.bits[j] & ~m->initialized[k].bits[j])
+            return false;
+    return true;
+}
+
+static Word read_buffer(Engine *e, State *s, Word p, unsigned width) {
+    Shadow *m = s->mem;
+    if (width != 1 && width != 2 && width != 4) {
+        reject(e, "memory_width");
+        return (Word){0};
+    }
+    if (fixed(p)) {
+        int k = locate(e, p.bits, width, false);
+        if (k < 0)
+            return (Word){0};
+        Word v = scalar(0);
+        for (unsigned j = 0; j < width; ++j) {
+            if (!ready(m, k + j, s->live)) {
+                reject(e, "before_write");
+                return (Word){0};
+            }
+            Word x = m->bytes[k + j];
+            if (!j)
+                v = x;
+            else
+                v = binary(e, OR, v, binary(e, SHL, x, scalar(8 * j)));
+        }
+        return v;
+    }
+    Word v = column(e);
+    if (!v.col)
+        return v;
+    for (unsigned i = 0; i < DOMAIN; ++i) {
+        v.col[i] = 0;
+        if (!member(s->live, i))
+            continue;
+        int k = locate(e, lane(p, i), width, false);
+        if (k < 0)
+            return (Word){0};
+        for (unsigned j = 0; j < width; ++j) {
+            if (!member(m->initialized[k + j], i)) {
+                reject(e, "before_write");
+                return (Word){0};
+            }
+            v.col[i] |= lane(m->bytes[k + j], i) << (8 * j);
+        }
+    }
+    return v;
+}
+
+static bool write_buffer(Engine *e, State *s, Word p, unsigned width, Word v) {
+    Shadow *m = s->mem;
+    if (!known(p) || (width != 1 && width != 2 && width != 4))
+        return reject(e, "memory_store");
+    uint32_t mask = width == 1 ? 255 : width == 2 ? 65535 : UINT32_MAX;
+    if ((v.defined & mask) != mask)
+        return reject(e, "undefined_store");
+    if (fixed(p)) {
+        int k = locate(e, p.bits, width, true);
+        if (k < 0)
+            return false;
+        for (unsigned j = 0; j < width; ++j) {
+            Word byte = j ? binary(e, SHR, v, scalar(8 * j)) : v;
+            m->bytes[k + j] = low(e, byte);
+            m->initialized[k + j] = s->live;
+        }
+        return !e->reason;
+    }
+
+    /* Indexed writes may select different bytes in different lanes.
+     * Copy each affected column once. The parent, registers and spills
+     * may still reference its old contents. */
+    uint8_t copied[TF_FLOW_MEMORY_BYTES];
+    memset(copied, 0, e->call->size);
+    for (unsigned i = 0; i < DOMAIN; ++i) {
+        if (!member(s->live, i))
+            continue;
+        int k = locate(e, lane(p, i), width, true);
+        if (k < 0)
+            return false;
+        for (unsigned j = 0; j < width; ++j) {
+            unsigned off = k + j;
+            if (!copied[off]) {
+                Word old = m->bytes[off], next = column(e);
+                if (!next.col)
+                    return false;
+                for (unsigned h = 0; h < DOMAIN; ++h)
+                    next.col[h] = lane(old, h);
+                m->bytes[off] = next;
+                copied[off] = 1;
+            }
+            m->bytes[off].col[i] = (lane(v, i) >> (8 * j)) & 255;
+            include(&m->initialized[off], i);
+        }
+    }
+    return true;
 }
 
 static Word load(Engine *e, State *s, Word p, unsigned width) {
@@ -422,6 +604,8 @@ static Word load(Engine *e, State *s, Word p, unsigned width) {
             v.defined = UINT32_MAX;
             return low(e, binary(e, SHR, v, scalar(shift)));
         }
+        if (s->mem)
+            return read_buffer(e, s, p, width);
         uint32_t off = p.bits - t->ptr;
         if (width != 1 || off >= t->size) {
             reject(e, "outside_input");
@@ -447,6 +631,8 @@ static Word load(Engine *e, State *s, Word p, unsigned width) {
             return scalar(t->input[off]);
         return (Word){0, UINT32_MAX, e->pool};
     }
+    if (s->mem)
+        return read_buffer(e, s, p, width);
     if (width != 1 || e->source == CONCRETE) {
         reject(e, "variable_frame");
         return (Word){0};
@@ -474,11 +660,9 @@ static Word load(Engine *e, State *s, Word p, unsigned width) {
 }
 
 static bool store(Engine *e, State *s, Word p, unsigned width, Word v) {
-    if (!fixed(p))
-        return false;
-    int j = slot(e, s, p.bits, width, true);
+    int j = fixed(p) ? slot(e, s, p.bits, width, true) : -1;
     if (j < 0)
-        return false;
+        return s->mem && write_buffer(e, s, p, width, v);
     s->stack[j] = width == 4 ? v : replace_byte(e, s->stack[j], v, 8 * (p.bits & 3));
     return true;
 }
@@ -594,10 +778,49 @@ static Word xread(Engine *e, State *s, const cs_x86_op *o) {
 static bool xwrite(Engine *e, State *s, const cs_x86_op *o, Word v) {
     if (o->type == X86_OP_MEM)
         return store(e, s, xaddr(e, s, o), o->size, v);
+    if (o->type == X86_OP_REG && o->size == 1) {
+        int base = o->reg == X86_REG_AH ? 0 : o->reg == X86_REG_CH ? 1 :
+                   o->reg == X86_REG_DH ? 2 : o->reg == X86_REG_BH ? 3 : -1;
+        if (base >= 0) {
+            s->reg[base] = replace_byte(e, s->reg[base], v, 8);
+            return true;
+        }
+    }
     int d = o->type == X86_OP_REG ? xr(o->reg) : -1;
     if (d < 0 || (o->size != 1 && o->size != 4))
         return false;
     s->reg[d] = o->size == 4 ? v : replace_byte(e, s->reg[d], v, 0);
+    return true;
+}
+
+/* Linux i386 flat-address string instructions. A REP callback covers
+ * the complete instruction. Execute in architectural order so that a
+ * later iteration observes any aliases written by an earlier one. */
+static bool xrepeat(Engine *e, State *s, uint8_t opcode) {
+    bool copy = opcode == 0xa4 || opcode == 0xa5;
+    if ((!copy && opcode != 0xaa && opcode != 0xab) || !fixed(s->reg[1]))
+        return false;
+    unsigned width = (opcode & 1) ? 4 : 1;
+    unsigned n = s->reg[1].bits;
+    if (!n)
+        return true;
+    if (!s->direction || !fixed(s->reg[7]) || (copy && !fixed(s->reg[6])))
+        return false;
+    if (n > e->call->size / width)
+        return reject(e, "buffer_range");
+    if (n > e->work_limit - e->work)
+        return reject(e, "work_budget");
+    e->work += n;
+    uint32_t step = s->direction > 0 ? width : 0u - width;
+    for (unsigned j = 0; j < n; ++j) {
+        Word x = copy ? read_buffer(e, s, s->reg[6], width) : s->reg[0];
+        if (e->reason || !write_buffer(e, s, s->reg[7], width, x))
+            return false;
+        if (copy)
+            s->reg[6].bits += step;
+        s->reg[7].bits += step;
+    }
+    s->reg[1] = scalar(0);
     return true;
 }
 
@@ -608,6 +831,21 @@ static bool xstep(Engine *e, State *s, const cs_insn *ins) {
     if (id == X86_INS_NOP || (id == X86_INS_XCHG && n == 2 && o->type == X86_OP_REG &&
                               o[1].type == X86_OP_REG && o->reg == o[1].reg))
         return true;
+    if (s->mem && ins->size == 1 && (id == X86_INS_CLD || id == X86_INS_STD)) {
+        s->direction = id == X86_INS_CLD ? 1 : -1;
+        return true;
+    }
+    if (s->mem && ins->size == 2 && ins->bytes[0] == 0xf3)
+        return xrepeat(e, s, ins->bytes[1]);
+    if (s->mem && id == X86_INS_MOV && n == 2 && o[0].type == X86_OP_MEM &&
+        o[0].size == 2 && o[1].type == X86_OP_REG && o[1].size == 2 &&
+        x->addr_size == 4 && !x->prefix[0] && !x->prefix[1] && !x->prefix[3]) {
+        int r = o[1].reg == X86_REG_AX ? 0 : o[1].reg == X86_REG_CX ? 1 :
+                o[1].reg == X86_REG_DX ? 2 : o[1].reg == X86_REG_BX ? 3 :
+                o[1].reg == X86_REG_SP ? 4 : o[1].reg == X86_REG_BP ? 5 :
+                o[1].reg == X86_REG_SI ? 6 : o[1].reg == X86_REG_DI ? 7 : -1;
+        return r >= 0 && xwrite(e, s, o, s->reg[r]);
+    }
     if (x->addr_size != 4 || x->prefix[0] || x->prefix[1] || x->prefix[2] || x->prefix[3])
         return false;
     if (id == X86_INS_RET && !n) {
@@ -648,6 +886,18 @@ static bool xstep(Engine *e, State *s, const cs_insn *ins) {
                 id16 == X86_REG_BX ? 3 : id16 == X86_REG_SP ? 4 : id16 == X86_REG_BP ? 5 :
                 id16 == X86_REG_SI ? 6 : id16 == X86_REG_DI ? 7 : -1;
         return r >= 0 && xwrite(e, s, o, binary(e, AND, s->reg[r], scalar(65535)));
+    }
+    if (id == X86_INS_SHRD && n == 3 && o->type == X86_OP_REG && o->size == 4 &&
+        o[1].type == X86_OP_REG && o[1].size == 4 && o[2].type == X86_OP_IMM) {
+        unsigned count = (unsigned)o[2].imm & 31;
+        if (!count)
+            return true;
+        Word lo = binary(e, SHR, xread(e, s, o), scalar(count));
+        Word hi = binary(e, SHL, xread(e, s, o + 1), scalar(32 - count));
+        Word v = binary(e, OR, lo, hi);
+        set_flags(e, s, OR, lo, hi, v, 4);
+        s->flags.defined &= Z | N;
+        return xwrite(e, s, o, v);
     }
     if (id == X86_INS_IMUL && (n == 2 || n == 3) && o->type == X86_OP_REG &&
         o->size == 4 && o[1].size == 4 && (n == 2 || o[2].type == X86_OP_IMM)) {
@@ -765,6 +1015,58 @@ static Word aread(Engine *e, State *s, const cs_arm_op *o) {
     return (Word){0};
 }
 
+/* ARM multiple and double-word transfers use the original base for
+ * all addresses. Only fixed, aligned ranges in a single object qualify. */
+static bool arm_transfer(Engine *e, State *s, const cs_arm *a, bool pair, bool write) {
+    unsigned n = a->op_count;
+    const cs_arm_op *o = a->operands;
+    int base;
+    uint32_t address, update;
+    if (pair) {
+        if ((n != 3 && n != 4) || o[2].type != ARM_OP_MEM ||
+            o[2].mem.index != ARM_REG_INVALID || (n == 4 && (!a->writeback ||
+            o[3].type != ARM_OP_IMM || o[2].mem.disp || o[3].subtracted)))
+            return false;
+        base = ar(o[2].mem.base);
+        if (base < 0 || base == 13 || base == 15 || !fixed(s->reg[base]))
+            return false;
+        address = s->reg[base].bits + o[2].mem.disp;
+        update = n == 4 ? address + o[3].imm : address;
+        n = 2;
+    } else {
+        if (n < 2 || o[0].type != ARM_OP_REG)
+            return false;
+        base = ar(o[0].reg);
+        if (base < 0 || base == 13 || base == 15 || !fixed(s->reg[base]))
+            return false;
+        ++o;
+        --n;
+        address = s->reg[base].bits;
+        update = address + 4 * n;
+    }
+    if ((address & 3) || locate(e, address, 4 * n, write) < 0)
+        return false;
+    int prev = -1;
+    for (unsigned j = 0; j < n; ++j) {
+        int r = o[j].type == ARM_OP_REG ? ar(o[j].reg) : -1;
+        if (r < 0 || r == 13 || r == 15 || (a->writeback && r == base) ||
+            (!pair && r <= prev) || (pair && !write && r == prev))
+            return false;
+        prev = r;
+        Word p = scalar(address + 4 * j);
+        if (write) {
+            if (!write_buffer(e, s, p, 4, s->reg[r]))
+                return false;
+        } else
+            s->reg[r] = read_buffer(e, s, p, 4);
+        if (e->reason)
+            return false;
+    }
+    if (a->writeback)
+        s->reg[base] = scalar(update);
+    return true;
+}
+
 static bool astep(Engine *e, State *s, const cs_insn *ins, bool predicated) {
     const cs_arm *a = &ins->detail->arm;
     const cs_arm_op *o = a->operands;
@@ -786,6 +1088,10 @@ static bool astep(Engine *e, State *s, const cs_insn *ins, bool predicated) {
         s->pc = o[n - 1].imm;
         return true;
     }
+    if (s->mem && (id == ARM_INS_LDRD || id == ARM_INS_STRD))
+        return arm_transfer(e, s, a, true, id == ARM_INS_STRD);
+    if (s->mem && (id == ARM_INS_LDM || id == ARM_INS_STM))
+        return arm_transfer(e, s, a, false, id == ARM_INS_STM);
     /* Thumb-2 POP {pc} can be decoded as LDR.W pc,[sp],#4. */
     if (id == ARM_INS_LDR && n == 3 && a->writeback &&
         o[0].type == ARM_OP_REG && o[0].reg == ARM_REG_PC &&
@@ -883,6 +1189,12 @@ static bool astep(Engine *e, State *s, const cs_insn *ins, bool predicated) {
             return store(e, s, p, 4, s->reg[d]);
         if (id == ARM_INS_STRB)
             return store(e, s, p, 1, s->reg[d]);
+        if (s->mem && id == ARM_INS_STRH)
+            return store(e, s, p, 2, s->reg[d]);
+        if (s->mem && id == ARM_INS_LDRH) {
+            s->reg[d] = load(e, s, p, 2);
+            return true;
+        }
         if (id != ARM_INS_LDR && id != ARM_INS_LDRB && id != ARM_INS_LDRSB)
             return false;
         Word w = load(e, s, p, id == ARM_INS_LDR ? 4 : 1);
@@ -943,6 +1255,10 @@ static bool astep(Engine *e, State *s, const cs_insn *ins, bool predicated) {
     case ARM_INS_CMP:
         op = SUB;
         w = binary(e, op, l, r);
+        break;
+    case ARM_INS_BIC:
+        r = binary(e, XOR, r, scalar(UINT32_MAX));
+        w = binary(e, AND, l, r);
         break;
     case ARM_INS_TST:
     case ARM_INS_AND:
@@ -1014,11 +1330,241 @@ static Word enabled(Engine *e, State *s, const cs_insn *ins) {
     return scalar(1);
 }
 
+/* Each source byte gets its own exhaustive column. Test the final bytes
+ * rather than unioning stores: a later overwrite can erase a dependence.
+ * The identity lane has to match both real snapshots and the return. */
+static bool finish_memory(Engine *e, const State *s) {
+    const TfFlowCall *t = e->call;
+    Memory *mem = e->memory;
+    bool concrete = e->source == CONCRETE;
+    if (concrete && (s->step != t->steps || !fixed(s->reg[0]) || s->reg[0].bits != t->value))
+        return reject(e, "value_mismatch");
+    for (unsigned k = 0; k < t->size; ++k) {
+        if (!ready(s->mem, k, s->live))
+            return reject(e, "partial_output");
+        if (concrete && (!fixed(s->mem->bytes[k]) || s->mem->bytes[k].bits != t->output[k]))
+            return reject(e, "snapshot_mismatch");
+    }
+    if (concrete)
+        return true;
+    for (unsigned i = 0; i < DOMAIN; ++i) {
+        if (!member(s->live, i))
+            continue;
+        if (member(e->covered, i))
+            return reject(e, "duplicate_lane");
+        include(&e->covered, i);
+        e->finished++;
+    }
+
+    /* Most output bytes are constants for this source. Only inspect the
+     * lanes of a differing scalar or a column, and stop at one witness.
+     * Always check the identity even if a sibling already found a witness. */
+    bool identity = member(s->live, e->identity);
+    for (unsigned k = 0; k < t->size + 4; ++k) {
+        Word x;
+        unsigned expected, shift = 0;
+        if (k < t->size) {
+            char role = t->buffer[mem->owner[k]].role;
+            if (role == 'r' || role == 'b')
+                continue;
+            x = s->mem->bytes[k];
+            expected = t->output[k];
+        } else {
+            x = s->reg[0];
+            shift = 8 * (k - t->size);
+            expected = (t->value >> shift) & 255;
+        }
+        if (!varying(x) && ((x.bits >> shift) & 255) == expected)
+            continue;
+        if (identity && ((lane(x, e->identity) >> shift) & 255) != expected)
+            return reject(e, "identity_lane");
+        if (mem->witness[k])
+            continue;
+        for (unsigned i = 0; i < DOMAIN; ++i)
+            if (member(s->live, i) && ((lane(x, i) >> shift) & 255) != expected) {
+                mem->witness[k] = i + 1;
+                break;
+            }
+    }
+    return true;
+}
+
+static bool save_row(Engine *e, unsigned source) {
+    Memory *m = e->memory;
+    for (unsigned k = 0; k < e->call->size + 4; ++k) {
+        if (!m->witness[k])
+            continue;
+        if (m->count == m->capacity) {
+            if (m->capacity == MEMORY_EDGES)
+                return reject(e, "edge_budget");
+            unsigned capacity = m->capacity ? m->capacity * 2 : 256;
+            Edge *p = g_try_realloc(m->edges, capacity * sizeof(*p));
+            if (!p)
+                return reject(e, "allocation");
+            m->edges = p;
+            m->capacity = capacity;
+        }
+        m->edges[m->count++] = (Edge){source, k, m->witness[k] - 1};
+        m->witness[k] = 0;
+    }
+    return true;
+}
+
+static bool memory_layout(const TfFlowCall *t) {
+    if (!t->buffers || t->buffers > TF_FLOW_BUFFERS || !t->output || !t->extended || t->batch)
+        return false;
+    if (t->argc > TF_FLOW_BUFFERS)
+        return false;
+    unsigned args = t->thumb ? 8 : 4 * (1 + (t->argc ? t->argc : t->buffers));
+    if ((t->sp & 3) || t->sp > UINT32_MAX - args ||
+        (t->base < t->sp + args && t->base + t->code_size > t->sp - TF_FLOW_STACK))
+        return false;
+    unsigned n = 0;
+    bool source = false, output = false;
+    for (unsigned j = 0; j < t->buffers; ++j) {
+        const TfFlowBuffer *b = &t->buffer[j];
+        if (!b->size || b->size > t->size - n || b->frozen >= b->size ||
+            (b->frozen && (b->role != 'r' || !t->argc)))
+            return false;
+        if (b->role == 'b') {
+            if (!t->argc || b->size != 1 || b->ptr)
+                return false;
+            source = true;
+            ++n;
+            continue;
+        }
+        if (!b->ptr || b->ptr > UINT32_MAX - b->size ||
+            (b->role != 'r' && b->role != 'm' && b->role != 'w'))
+            return false;
+        uint32_t end = b->ptr + b->size;
+        if ((b->ptr < t->sp + args && end > t->sp - TF_FLOW_STACK) ||
+            (b->ptr < t->base + t->code_size && end > t->base))
+            return false;
+        for (unsigned k = 0; k < j; ++k)
+            if (b->ptr < t->buffer[k].ptr + t->buffer[k].size && end > t->buffer[k].ptr)
+                return false;
+        source |= b->role != 'w';
+        output |= b->role != 'r';
+        n += b->size;
+    }
+    unsigned declared = 0;
+    for (unsigned j = 0; j < t->argc; ++j) {
+        const TfFlowArgument *a = &t->argv[j];
+        if (a->kind == 'i')
+            continue;
+        if (a->buffer >= t->buffers)
+            return false;
+        const TfFlowBuffer *b = &t->buffer[a->buffer];
+        if (a->kind == 'p') {
+            if (a->buffer >= declared || b->role == 'b')
+                return false;
+        } else if (a->kind != b->role || a->buffer != declared++)
+            return false;
+        if (a->kind != 'b' && (a->offset >= b->size || a->value != b->ptr + a->offset))
+            return false;
+    }
+    return n == t->size && source && (t->argc ? declared == t->buffers : output);
+}
+
+/* Allocate only the depths actually reached and reuse them across rows. */
+static bool memory_frame(Engine *e, State *s, unsigned depth) {
+    Shadow *m = &e->memory->frames[depth];
+    if (!m->bytes) {
+        m->bytes = g_try_malloc_n(e->call->size, sizeof(Word));
+        m->initialized = g_try_malloc_n(e->call->size, sizeof(Set));
+        if (!m->bytes || !m->initialized)
+            return reject(e, "allocation");
+    }
+    s->mem = m;
+    return true;
+}
+
+static void memory_init(Engine *e, State *s) {
+    const TfFlowCall *t = e->call;
+    unsigned k = 0;
+    for (unsigned j = 0; j < t->buffers; ++j) {
+        const TfFlowBuffer *b = &t->buffer[j];
+        if (!t->argc) {
+            if (t->thumb)
+                s->reg[j] = scalar(b->ptr);
+            else
+                s->stack[STACK_WORDS + 1 + j] = scalar(b->ptr);
+        }
+        for (unsigned off = 0; off < b->size; ++off, ++k) {
+            bool output_only = b->role == 'w';
+            s->mem->initialized[k] = output_only ? (Set){{0}} : s->live;
+            s->mem->bytes[k] = scalar(output_only ? 0 : t->input[k]);
+            if (e->source == (int)k)
+                s->mem->bytes[k] = (Word){0, UINT32_MAX, e->pool};
+        }
+    }
+    for (unsigned j = 0; j < t->argc; ++j) {
+        const TfFlowArgument *a = &t->argv[j];
+        Word v = scalar(a->value);
+        if (a->kind == 'b' && e->source >= 0 && e->memory->owner[e->source] == a->buffer)
+            v = replace_byte(e, v, s->mem->bytes[e->source], 0);
+        if (t->thumb)
+            s->reg[j] = v;
+        else
+            s->stack[STACK_WORDS + 1 + j] = v;
+    }
+}
+
+/* Buffer indices are zero-based. Destination -1 denotes a byte of the
+ * little-endian return value. An error never publishes partial edges. */
+static void report_memory(const Engine *e, bool ok, const char *input, const char *code) {
+    const TfFlowCall *t = e->call;
+    const Memory *m = e->memory;
+    char *output = g_compute_checksum_for_data(G_CHECKSUM_SHA256, t->output, t->size);
+    GString *line = g_string_sized_new(512);
+    g_string_append_printf(line,
+        "[DTA-MEM] {\"version\":%u,\"status\":\"%s\",\"entry\":%u,\"pc\":%u,"
+        "\"value\":%u,\"steps\":%u,\"at\":%u,\"work\":%u,\"splits\":%u,"
+        "\"exhaustive\":%u,\"peak_columns\":%u,\"collections\":%u,"
+        "\"input\":\"%s\",\"output\":\"%s\",\"code\":\"%s\",\"buffers\":[",
+        t->argc ? 2u : 1u, ok ? "verified" : e->reason ? e->reason : "unsupported",
+        t->entry, t->exit_pc,
+        t->value, t->steps, e->at, e->work, e->split, e->exhaustive, e->peak,
+        e->collections, input, output, code);
+    for (unsigned j = 0; j < t->buffers; ++j) {
+        const TfFlowBuffer *b = &t->buffer[j];
+        g_string_append_printf(line, "%s{\"role\":\"%c\",\"size\":%u,\"ptr\":%u}",
+                               j ? "," : "", b->role, b->size, b->ptr);
+    }
+    if (t->argc) {
+        g_string_append(line, "],\"arguments\":[");
+        for (unsigned j = 0; j < t->argc; ++j) {
+            const TfFlowArgument *a = &t->argv[j];
+            g_string_append_printf(line, "%s[\"%c\",%u,%u,%u]", j ? "," : "",
+                                   a->kind, a->value, a->buffer, a->offset);
+        }
+        g_string_append(line, "],\"frozen\":[");
+        for (unsigned j = 0; j < t->buffers; ++j)
+            g_string_append_printf(line, "%s%u", j ? "," : "", t->buffer[j].frozen);
+    }
+    g_string_append(line, "],\"edges\":[");
+    for (unsigned i = 0; ok && i < m->count; ++i) {
+        const Edge *edge = &m->edges[i];
+        unsigned a = edge->src, b = edge->dst;
+        int dest = b < t->size ? m->owner[b] : -1;
+        unsigned off = b < t->size ? m->offset[b] : b - t->size;
+        g_string_append_printf(line, "%s[%u,%u,%d,%u,%u]", i ? "," : "",
+                               (unsigned)m->owner[a], (unsigned)m->offset[a], dest, off,
+                               (unsigned)edge->value);
+    }
+    g_string_append(line, "]}");
+    fprintf(stderr, "%s\n", line->str);
+    g_string_free(line, true);
+    g_free(output);
+}
+
 static bool finish(Engine *e, const State *s) {
     const TfFlowCall *t = e->call;
     Word result = s->reg[0];
     if (s->it || s->depth || !known(result))
         return reject(e, "undefined_return");
+    if (s->mem)
+        return finish_memory(e, s);
     if (e->source == CONCRETE)
         return (s->step == t->steps && fixed(result) && result.bits == t->value) ||
                reject(e, "value_mismatch");
@@ -1066,16 +1612,85 @@ static bool execute_step(Engine *e, State *s, const cs_insn *ins, bool predicate
     return true;
 }
 
+/* A concrete checkpoint has no symbolic operands. Store its byte image
+ * packed, with 256 for an uninitialized output. A substitution cannot
+ * change the prefix before the first access (including a blind write). */
+static void checkpoint(Engine *e, const State *s) {
+    unsigned index = s->step / e->stride;
+    e->snapshots[index] = *s;
+    if (!s->mem)
+        return;
+    uint16_t *image = e->memory->images + index * e->call->size;
+    for (unsigned k = 0; k < e->call->size; ++k)
+        image[k] = member(s->mem->initialized[k], 0) ? s->mem->bytes[k].bits : DOMAIN;
+}
+
+static void restore_memory(Engine *e, State *s, unsigned source) {
+    Memory *m = e->memory;
+    unsigned first = m->first[source];
+    unsigned index = first ? (first - 1) / e->stride : 0;
+    *s = e->snapshots[index];
+    const uint16_t *image = m->images + index * e->call->size;
+    for (unsigned k = 0; k < e->call->size; ++k) {
+        s->mem->bytes[k] = scalar(image[k] & 255);
+        s->mem->initialized[k] = image[k] == DOMAIN ? (Set){{0}} : s->live;
+    }
+    s->mem->bytes[source] = (Word){0, UINT32_MAX, e->pool};
+}
+
+/* The concrete suffix is reusable only when the complete processor
+ * state matches and every byte it will touch is identical in all live
+ * lanes. Inductively, all remaining accesses and branches then match.
+ * Keep earlier changes to bytes outside the suffix, including mutations
+ * never read by the guest. Diverging lanes otherwise keep executing. */
+static bool reuse_suffix(const Engine *e, State *s) {
+    const TfFlowCall *t = e->call;
+    const Memory *m = e->memory;
+    unsigned index = s->step / e->stride;
+    const State *ref = &e->snapshots[index];
+    if (s->pc != ref->pc || s->it != ref->it || s->depth != ref->depth ||
+        s->direction != ref->direction ||
+        memcmp(s->reg, ref->reg, sizeof(s->reg)) ||
+        memcmp(&s->flags, &ref->flags, sizeof(s->flags)) ||
+        memcmp(s->stack, ref->stack, sizeof(s->stack)) ||
+        memcmp(s->ret, ref->ret, sizeof(s->ret)) ||
+        memcmp(s->frame, ref->frame, sizeof(s->frame)))
+        return false;
+    const uint16_t *image = m->images + index * t->size;
+    for (unsigned k = 0; k < t->size; ++k) {
+        if (m->last[k] <= s->step)
+            continue;
+        Word w = s->mem->bytes[k];
+        if (image[k] == DOMAIN) {
+            if (any(s->mem->initialized[k]))
+                return false;
+        } else if (!fixed(w) || w.bits != image[k] || !ready(s->mem, k, s->live))
+            return false;
+    }
+    for (unsigned k = 0; k < t->size; ++k) {
+        if (m->last[k] > s->step) {
+            s->mem->bytes[k] = scalar(t->output[k]);
+            s->mem->initialized[k] = s->live;
+        }
+    }
+    s->reg[0] = scalar(t->value);
+    s->depth = s->it = 0;
+    return true;
+}
+
 static bool walk(Engine *e, unsigned depth) {
     const TfFlowCall *t = e->call;
     State *s = &e->state[depth];
     unsigned floor = e->used;
     while (!s->returned) {
         e->at = s->pc;
-        if (s->step >= (t->extended ? TF_FLOW_WIDE_STEPS : TF_FLOW_STEPS) ||
-            ++e->work > (t->extended ? WIDE_WORK : WORK))
+        if (s->mem && e->snapshots && e->source >= 0 && s->step < t->steps &&
+            s->step % e->stride == 0 && s->step >= e->memory->first[e->source] &&
+            reuse_suffix(e, s))
+            return finish(e, s);
+        if (s->step >= e->step_limit || ++e->work > e->work_limit)
             return reject(e, "work_budget");
-        if (t->extended && e->used >= COLUMNS - 48)
+        if (t->extended && e->used >= e->columns - e->reserve)
             compact_columns(e, s, floor);
         uint32_t ix = s->pc - t->base;
         if (ix >= t->code_size || !e->op[ix])
@@ -1087,7 +1702,7 @@ static bool walk(Engine *e, unsigned depth) {
             /* Snapshot before PC advance, writeback and Thumb IT changes.
              * Concrete state contains no pointers into the column pool. */
             if (e->snapshots && s->step % e->stride == 0)
-                e->snapshots[s->step / e->stride] = *s;
+                checkpoint(e, s);
             if (e->seen[ix])
                 e->repeated++;
             e->seen[ix] = 1;
@@ -1126,9 +1741,15 @@ static bool walk(Engine *e, unsigned depth) {
                 State *child = &e->state[depth + 1];
                 /* Do not pin a nearly full arena for the whole child. The
                  * condition has been consumed and only State is live here. */
-                if (t->batch && e->used > COLUMNS / 2)
+                if ((t->batch || s->mem) && e->used > e->columns / 2)
                     compact_columns(e, s, floor);
                 *child = *s;
+                if (s->mem) {
+                    if (!memory_frame(e, child, depth + 1))
+                        return false;
+                    memcpy(child->mem->bytes, s->mem->bytes, t->size * sizeof(Word));
+                    memcpy(child->mem->initialized, s->mem->initialized, t->size * sizeof(Set));
+                }
                 child->live = take ? yes : no;
                 child->alternate = !member(child->live, e->identity);
                 s->live = take ? no : yes;
@@ -1176,9 +1797,19 @@ static bool run_column(Engine *e, int source) {
         s->stack[STACK_WORDS] = scalar(t->exit_pc);
         s->stack[STACK_WORDS + 1] = scalar(t->ptr);
     }
+    if (e->memory) {
+        if (!memory_frame(e, s, 0))
+            return false;
+        /* A scalar substitution starts in a register or argument slot,
+         * so there is no memory-access prefix to skip. */
+        if (source >= 0 && e->snapshots && t->buffer[e->memory->owner[source]].role != 'b')
+            restore_memory(e, s, source);
+        else
+            memory_init(e, s);
+    }
     /* Before a byte's first read, every substitution for it has the
      * concrete history. Keep absolute step counts for the path limit. */
-    if (source >= 0 && e->snapshots && e->first[source])
+    if (!e->memory && source >= 0 && e->snapshots && e->first[source])
         *s = e->snapshots[(e->first[source] - 1) / e->stride];
     if (!walk(e, 0))
         return false;
@@ -1190,8 +1821,29 @@ static bool analyze(Engine *e) {
     e->sp = t->thumb ? 13 : 4;
     for (unsigned i = 0; i < DOMAIN; ++i)
         e->pool[i] = i;
+    if (e->memory) {
+        unsigned k = 0;
+        for (unsigned j = 0; j < t->buffers; ++j)
+            for (unsigned off = 0; off < t->buffer[j].size; ++off, ++k) {
+                e->memory->owner[k] = j;
+                e->memory->offset[k] = off;
+            }
+    }
     if (!run_column(e, CONCRETE))
         return false;
+    if (e->memory) {
+        /* A mutable byte left untouched still affects its final value.
+         * Exhaust every source, even if the concrete path did not read it. */
+        for (unsigned k = 0; k < t->size; ++k) {
+            const TfFlowBuffer *b = &t->buffer[e->memory->owner[k]];
+            if (b->role == 'w' || e->memory->offset[k] >= b->size - b->frozen)
+                continue;
+            e->exhaustive++;
+            if (!run_column(e, k) || !save_row(e, k))
+                return false;
+        }
+        return true;
+    }
 
     /* Lane zero is the concrete input. Every other active lane changes
      * exactly one byte, consistently across repeated and indexed reads.
@@ -1269,11 +1921,13 @@ static void report_wide(const Engine *e, bool ok, const char *input, const char 
 void tf_flow_report(const TfFlowCall *t) {
     if (!t || !t->input || !t->code || !t->path || !t->code_size || t->sp < TF_FLOW_STACK ||
         t->sp > UINT32_MAX - 8 || t->base > UINT32_MAX - t->code_size ||
-        t->ptr > UINT32_MAX - t->size || !t->steps || !t->size || (t->batch && !t->extended) ||
-        t->size > (t->extended ? TF_FLOW_WIDE_BYTES : TF_FLOW_BYTES) ||
+        !t->steps || !t->size || (t->batch && !t->extended) ||
+        t->size > (t->buffers ? TF_FLOW_MEMORY_BYTES : t->extended ? TF_FLOW_WIDE_BYTES : TF_FLOW_BYTES) ||
         t->code_size > TF_FLOW_CODE ||
-        t->steps > (t->extended ? TF_FLOW_WIDE_STEPS : TF_FLOW_STEPS) ||
-        (t->ptr < t->base + t->code_size && t->base < t->ptr + t->size))
+        t->steps > (t->buffers ? TF_FLOW_MEMORY_STEPS : t->extended ? TF_FLOW_WIDE_STEPS : TF_FLOW_STEPS) ||
+        (t->buffers ? !memory_layout(t) :
+         (t->ptr > UINT32_MAX - t->size ||
+          (t->ptr < t->base + t->code_size && t->base < t->ptr + t->size))))
         return;
     csh decoder;
     if (cs_open(t->thumb ? CS_ARCH_ARM : CS_ARCH_X86, t->thumb ? CS_MODE_THUMB : CS_MODE_32,
@@ -1288,7 +1942,14 @@ void tf_flow_report(const TfFlowCall *t) {
         cs_close(&decoder);
         return;
     }
-    e->pool = g_try_malloc_n(COLUMNS, DOMAIN * sizeof(uint32_t));
+    bool large = t->buffers && t->size > TF_FLOW_WIDE_BYTES;
+    e->columns = large ? MEMORY_COLUMNS : COLUMNS;
+    /* At most four distinct bytes per lane in one indexed store. */
+    e->reserve = 48 + (t->buffers ? MIN(t->size, 4 * DOMAIN) : 0);
+    e->step_limit = t->buffers ? TF_FLOW_MEMORY_STEPS :
+                    t->extended ? TF_FLOW_WIDE_STEPS : TF_FLOW_STEPS;
+    e->work_limit = large ? MEMORY_WORK : t->extended ? WIDE_WORK : WORK;
+    e->pool = g_try_malloc_n(e->columns, DOMAIN * sizeof(uint32_t));
     if (!e->pool) {
         g_free(e);
         cs_close(&decoder);
@@ -1296,7 +1957,7 @@ void tf_flow_report(const TfFlowCall *t) {
     }
     e->call = t;
     /* A failed optional allocation falls back to replay from entry. */
-    if (t->batch && t->steps >= TF_FLOW_STEPS) {
+    if ((t->batch || large) && t->steps >= TF_FLOW_STEPS) {
         e->stride = (t->steps + SNAPSHOTS - 1) / SNAPSHOTS;
         e->snapshots = g_try_malloc_n(SNAPSHOTS, sizeof(State));
     }
@@ -1304,10 +1965,21 @@ void tf_flow_report(const TfFlowCall *t) {
     size_t n = cs_disasm(decoder, t->code, t->code_size, t->base, 0, &ops);
     for (size_t j = 0; j < n; ++j)
         e->op[ops[j].address - t->base] = ops + j;
-    bool ok = analyze(e);
+    if (t->buffers)
+        e->memory = g_try_malloc0(sizeof(*e->memory));
+    if (e->memory && e->snapshots) {
+        e->memory->images = g_try_malloc_n(SNAPSHOTS * t->size, sizeof(uint16_t));
+        if (!e->memory->images) {
+            g_free(e->snapshots);
+            e->snapshots = NULL;
+        }
+    }
+    bool ok = t->buffers && !e->memory ? reject(e, "allocation") : analyze(e);
     char *input = g_compute_checksum_for_data(G_CHECKSUM_SHA256, t->input, t->size);
     char *code = g_compute_checksum_for_data(G_CHECKSUM_SHA256, t->code, t->code_size);
-    if (t->extended)
+    if (t->buffers)
+        report_memory(e, ok, input, code);
+    else if (t->extended)
         report_wide(e, ok, input, code);
     else
         fprintf(stderr,
@@ -1326,6 +1998,15 @@ void tf_flow_report(const TfFlowCall *t) {
     g_free(code);
     if (ops)
         cs_free(ops, n);
+    if (e->memory) {
+        for (unsigned j = 0; j <= SPLITS; ++j) {
+            g_free(e->memory->frames[j].bytes);
+            g_free(e->memory->frames[j].initialized);
+        }
+        g_free(e->memory->images);
+        g_free(e->memory->edges);
+    }
+    g_free(e->memory);
     g_free(e->snapshots);
     g_free(e->pool);
     g_free(e);

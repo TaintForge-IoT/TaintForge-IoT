@@ -5,8 +5,8 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-/* Optional observation of one pure 32-bit function over a read-only
- * byte span. The ordinary data/address/condition labels remain intact. */
+/* Optional observation of one 32-bit call with explicit buffers.
+ * The ordinary data/address/condition labels remain intact. */
 extern bool tf_scalar_enabled;
 bool tf_scalar_configure(const qemu_info_t *info, const char *spec, bool flow);
 void tf_scalar_vcpu(unsigned cpu);
