@@ -2,6 +2,21 @@
 .section .text
 .globl _start
 _start:
+.ifdef ARCHIVE_PROBE
+    /* The unpacker's comparison case runs before the two Phase 2 attempts. */
+    cmpl $2, (%esp)
+    jne fork_test
+    mov $4, %eax
+    mov $1, %ebx
+    mov $archive_reply, %ecx
+    mov $archive_reply_size, %edx
+    int $0x80
+    cmp $archive_reply_size, %eax
+    jne invalid
+    xor %ebx, %ebx
+    jmp done
+fork_test:
+.endif
     mov $20, %eax               /* getpid */
     int $0x80
     mov %eax, %esi
@@ -94,6 +109,10 @@ done:
     int $0x80
 
 .section .rodata
+.ifdef ARCHIVE_PROBE
+archive_reply: .ascii "fork-file-v1\n"
+.set archive_reply_size, .-archive_reply
+.endif
 config_path: .asciz "/etc/device.conf"
 .ifdef PARENT_OUTPUT
 decoy: .ascii "PING:blue\n"

@@ -99,6 +99,16 @@ Each boot also runs one independent control. The first uses a parent that writes
 
 The host reads the claims, finalized plan, application receipt, ELF, file contents, Phase 1 events, per-PID traces and stdout from each powered-off disk. It reconstructs both process outcomes using the original descriptor paths, which include the boot nonce. Inspect `report.json` for `positive.attempts` and `control.attempts`. The original reports and traces are under `first/{positive,control}/` and `cold_restart/{positive,control}/`. The tracer package is pinned in `strace.lock`. Use `--accel tcg` to run the same acceptance with software emulation.
 
+## Rebuilt ELF and child-owned file repair
+
+`python3 -B scripts/check_outer_linux.py --profile rebuilt-fork-file --accel kvm` runs the file-repair check through the public `run --rebuilt-from` and `resume` entry points. Use `--accel tcg` for software emulation. The host requirements and package cache are the same as for the Linux guest above. This profile also installs UPX 5.2.0 from `linux/upx.lock` inside the offline guest.
+
+On each fresh boot the guest builds a fixed i386 test program, packs it with UPX and removes the build's plain ELF. Phase 1 captures the packed program, produces `rebuilt.elf` and compares packed and rebuilt output twice each with `--identity`. This comparison prints `fork-file-v1`. Phase 2 starts the rebuilt ELF with no extra argument. Its child reads `PING`, observes the missing `/etc/device.conf`, and the session pauses. On resume the child reads the supplied four bytes `blue` and writes `PING:blue\n`. The two invocations use different attempt directories.
+
+The host rereads the capture and command records from the powered-off disk and reconstructs the ELF from the saved dump. It compares those bytes with the archive, the executable retained by the session, and the executable in each attempt's rootfs. Both boots must produce the same packed and rebuilt hashes and distinct capture sessions. Each boot also rejects a one-byte change in the rebuilt ELF before the unified CLI publishes a session. The first boot checks the case where the parent writes the reply. The second withholds the child's terminal record and checks that the result is incomplete.
+
+In `report.json`, each boot records `positive.handoff`, `positive.attempts[].executed_elf_sha256`, `control` and `damaged_import`. The extracted archives and process records are under `first/` and `cold_restart/`. To recheck the archived evidence after the VM exits, set `TF_REBUILT_FORK_VM_RESULT` to the result directory and run `python3 -B -m unittest -v tests.test_outer_rebuilt_fork_file`. The profile covers this fixed static i386 fixture.
+
 ## NET-9 disk budget
 
 NET-9 uses the existing native capsule and network runners. The full matrix starts at `scripts/run_network_acceptance.py --profile full`. It estimates the space needed by the first stability round from earlier capsule suites, using a minimum estimate of 1 GiB. Later rounds also consider actual free-space decreases observed in earlier rounds. The default floor is 256 MiB. Configure them with `--round-estimate-mib` and `--min-free-mib`.

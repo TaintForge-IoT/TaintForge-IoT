@@ -7,19 +7,53 @@ import shutil
 import subprocess
 import sys
 
-from .fork_case import CASE, CONFIG, CONFIG_PATH, ELF_SHA256, JOBS, digest
+from .fork_case import (CASE, CONFIG, CONFIG_PATH, ELF_SHA256, JOBS, PACKED_SHA256,
+                        PROBE_CASE, PROBE_ELF_SHA256, REBUILT_JOBS, digest)
 
 
-def build_fixture(source, directory, writer):
+def build_fixture(source, directory, writer, *, archive_probe=False):
     binary = directory / (writer + ".elf")
     obj = directory / "fixture.o"
     flags = ["--defsym", "PARENT_OUTPUT=1"] if writer == "parent" else []
+    if archive_probe:
+        flags.extend(["--defsym", "ARCHIVE_PROBE=1"])
     subprocess.run(["as", "--32", "-mx86-used-note=no", *flags, "-o", obj, source], check=True)
     subprocess.run(["ld", "-m", "elf_i386", "-static", "-s", "--build-id=none",
                     "-z", "max-page-size=0x1000", "-o", binary, obj], check=True)
-    if digest(binary.read_bytes()) != ELF_SHA256[writer]:
+    expected = PROBE_ELF_SHA256 if archive_probe else ELF_SHA256
+    if digest(binary.read_bytes()) != expected[writer]:
         raise ValueError(f"unexpected {writer}-writer ELF")
     return binary
+
+
+def build_archive(source, directory, writer, qemu, plugin):
+    from unpacker import unpack
+
+    plain = build_fixture(source, directory, writer, archive_probe=True)
+    packed = directory / (writer + ".upx")
+    subprocess.run(["upx", "--best", "--no-progress", "-o", packed, plain], check=True)
+    if digest(packed.read_bytes()) != PACKED_SHA256[writer]:
+        raise ValueError(f"unexpected UPX-packed {writer} fixture")
+    plain.unlink()
+    archive = directory / ("unpack-" + writer)
+    unpack.unpack_sample(packed, archive, qemu=qemu, plugin=plugin, cases=[PROBE_CASE])
+    return archive
+
+
+def reject_changed_image(commands, work, archive, options):
+    bad = work / "damaged"
+    shutil.copytree(archive, bad)
+    image = bad / "rebuilt.elf"
+    data = image.read_bytes()
+    image.chmod(0o600)
+    image.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+    out = work / "rejected"
+    with (work / "rejection.log").open("w") as log:
+        result = subprocess.run([*commands, "run", "--rebuilt-from", bad, "--out", out, *options],
+                                stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode != 1 or out.exists():
+        raise ValueError("the damaged image was not rejected before publication")
+    return result.returncode
 
 
 def resume_without_terminal(out):
@@ -68,21 +102,26 @@ def execute(result, project, work, qemu, plugin):
     work = work / result["nonce"]
     work.mkdir()
     source = project / "tests/phase2_fork_file.S"
-    child = build_fixture(source, work, "child")
     case = work / "case.json"
     case.write_text(json.dumps(CASE))
     config = work / "supplied.conf"
     config.write_bytes(CONFIG)
-    parent_control = result["job"] == JOBS["first"]
+    rebuilt = result["job"] in REBUILT_JOBS.values()
+    parent_control = result["job"] in (JOBS["first"], REBUILT_JOBS["first"])
     commands = [sys.executable, "-B", "-m", "scripts.run_unified_pipeline"]
+    options = ["--qemu", str(qemu), "--plugin", str(plugin), "--network", "none", "--fork-case", str(case),
+               "--repair-file", f"{CONFIG_PATH}={config}", "--timeout", "60", "--max-iterations", "2", "--max-steps", "1"]
+    inputs = {}
+    for writer in (("child", "parent") if parent_control else ("child",)):
+        inputs[writer] = (build_archive(source, work, writer, qemu, plugin) if rebuilt else
+                          build_fixture(source, work, writer))
     checks = result["checks"] = {}
+    if rebuilt:
+        checks["damaged_exit"] = reject_changed_image(commands, work, inputs["child"], options)
     for name in ("positive", "control"):
         out = work / name
-        binary = build_fixture(source, work, "parent") if name == "control" and parent_control else child
-        args = ["run", "--binary", str(binary), "--qemu", str(qemu), "--plugin", str(plugin),
-                "--out", str(out), "--network", "none", "--fork-case", str(case),
-                "--repair-file", f"{CONFIG_PATH}={config}", "--timeout", "60",
-                "--max-iterations", "2", "--max-steps", "1"]
+        selected = inputs["parent" if name == "control" and parent_control else "child"]
+        args = ["run", "--rebuilt-from" if rebuilt else "--binary", str(selected), "--out", str(out), *options]
         # The unified reports and raw evidence are on the disk. Keep the serial console small.
         with (work / f"{name}.log").open("w") as log:
             first = subprocess.run([*commands, *args], stdout=log, stderr=subprocess.STDOUT).returncode

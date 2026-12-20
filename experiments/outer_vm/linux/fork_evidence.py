@@ -11,7 +11,7 @@ from taintforge_env import fork_observation
 from taintforge_env.attempt import AttemptContract, AttemptStore
 from taintforge_env.elf_runtime import canonical_hash
 from taintforge_env.network_acceptance import require
-from .fork_case import CASE, CONFIG, CONFIG_PATH, ELF_SHA256, INPUT, JOBS, REPLY, digest
+from .fork_case import CASE, CONFIG, CONFIG_PATH, ELF_SHA256, INPUT, JOBS, REBUILT_JOBS, REPLY, digest
 
 MIB = 1024 ** 2
 QEMU = "/usr/bin/qemu-i386"
@@ -110,10 +110,11 @@ def collect_attempt(disk, guest, local, attempt, session_id, index, mode, binary
                     ("attempt_id", "attempt_contract_sha256", "environment_tree_sha256"))
             and re.fullmatch(r"[a-f0-9]{64}", claim["environment_tree_sha256"]), "foreign attempt or tree")
     rootfs = src / "execution/rootfs"
+    executed_sha = digest(disk_file(disk, rootfs / "bin/sample.elf", 65536))
     require(manifest["execution_rootfs"] == str(rootfs) and manifest["network_mode"] == "none"
             and manifest["guest_binary"] == "/bin/sample.elf" and manifest["target_arch"] == "i386"
             and manifest["target_elf_sha256"] == manifest["host_binary_sha256"] == backend["target"]["sha256"] == binary
-            and digest(disk_file(disk, rootfs / "bin/sample.elf", 65536)) == binary, "unexpected executed ELF")
+            and executed_sha == binary, "unexpected executed ELF")
     config_bytes = disk_file(disk, rootfs / CONFIG_PATH.lstrip("/"), 32, missing=index == 0)
     require(not index or config_bytes == CONFIG, "wrong repaired rootfs contents")
     family = execution["process_family"]
@@ -135,15 +136,24 @@ def collect_attempt(disk, guest, local, attempt, session_id, index, mode, binary
                 "terminal-loss control changed more than the real child exit")
     summary = check_family(observed, index, mode, (run / "logs/runtime_stdout.log").read_bytes())
     return dict(summary, attempt_id=claim["attempt_id"], input_sha256=observed["input_sha256"],
+                executed_elf_sha256=executed_sha,
                 environment_tree_sha256=claim["environment_tree_sha256"], pid_namespace=observed["pid_namespace"])
 
 
-def collect_session(disk, boot, destination, name, mode, checks, runtime):
+def collect_session(disk, boot, destination, name, mode, checks, runtime, *, archive=None):
     guest, local = boot / name, destination / name
     paused = json.loads(save_file(disk, guest, local, "paused.json"))
     final = json.loads(save_file(disk, guest, local, "unified_report.json"))
-    binary = ELF_SHA256["parent" if mode == "parent" else "child"]
-    require(digest(disk_file(disk, guest / "input/sample.elf", 65536)) == binary, "wrong retained fixture")
+    if archive is None:
+        binary = ELF_SHA256["parent" if mode == "parent" else "child"]
+        filename = "input/sample.elf"
+    else:
+        import_receipt, handoff = archive
+        binary = import_receipt["rebuilt_sha256"]
+        filename = "input/rebuilt.elf"
+        require(all(report.get("launch_source") == "rebuilt_elf" and report.get("rebuilt_input") == import_receipt
+                    for report in (paused, final)), "unified session differs from the verified unpack archive")
+    require(digest(disk_file(disk, guest / filename, 65536)) == binary, "wrong retained fixture")
     a, b = final["fork_file_attempts"]
     require(paused["fork_file_attempts"] == [a] and paused["outcome"] == "paused"
             and paused["executions_this_invocation"] == final["executions_this_invocation"] == 1
@@ -176,15 +186,20 @@ def collect_session(disk, boot, destination, name, mode, checks, runtime):
             and checks["cleared_after_pause"] == [rows[0]["pid_namespace"]]
             and checks["cleared_pid_namespaces"] == sorted({r["pid_namespace"] for r in rows}),
             "unexpected session outcome or surviving namespace")
-    return {"mode": mode, "fixture_sha256": binary, "input_sha256": digest(INPUT),
-            "plan_sha256": receipt["plan_sha256"], "outcome": final["outcome"],
-            "stop_reason": final["stop_reason"], "attempts": rows}
+    result = {"mode": mode, "fixture_sha256": binary, "input_sha256": digest(INPUT),
+              "plan_sha256": receipt["plan_sha256"], "outcome": final["outcome"],
+              "stop_reason": final["stop_reason"], "attempts": rows}
+    if archive is not None:
+        result.update(launch_source="rebuilt_elf", handoff=handoff)
+    return result
 
 
 def collect_boot(disk, destination, data, row):
     nonce = row["nonce"]
+    rebuilt = row["job"] in REBUILT_JOBS.values()
+    jobs = REBUILT_JOBS if rebuilt else JOBS
     require(re.fullmatch(r"[0-9a-f]{32}", nonce) and data["nonce"] == nonce
-            and data["status"] == "completed" and data["job"] == row["job"] == JOBS[row["case"]]
+            and data["status"] == "completed" and data["job"] == row["job"] == jobs[row["case"]]
             and data["arch"] == "x86_64" and data["fresh_work_directory"] is True
             and data["interfaces_before"] == data["interfaces_after"] == ["lo"]
             and data["shared_mounts_before"] == data["shared_mounts_after"] == [], "wrong offline guest or boot")
@@ -196,7 +211,18 @@ def collect_boot(disk, destination, data, row):
     for path in (QEMU, PLUGIN, "/usr/bin/strace"):
         require(digest(disk_file(disk, path, 128 * MIB)) == runtime[path], f"wrong runtime on disk: {path}")
     mode = "parent" if row["case"] == "first" else "terminal"
-    results = {name: collect_session(disk, boot, destination, name, scenario, data["checks"][name], runtime)
-               for name, scenario in (("positive", "positive"), ("control", mode))}
+    if rebuilt:
+        from .rebuilt_fork_evidence import collect_archives, verify_rejection
+        require(digest(disk_file(disk, "/usr/bin/upx", 8 * MIB)) == runtime["/usr/bin/upx"], "wrong UPX on disk")
+        writers = ("child", "parent") if mode == "parent" else ("child",)
+        archives = collect_archives(disk, boot, destination, writers, runtime)
+        rejection = verify_rejection(disk, boot, destination, data["checks"]["damaged_exit"])
+    results = {}
+    for name, scenario in (("positive", "positive"), ("control", mode)):
+        archive = archives["parent" if scenario == "parent" else "child"] if rebuilt else None
+        results[name] = collect_session(disk, boot, destination, name, scenario, data["checks"][name], runtime,
+                                        archive=archive)
+    if rebuilt:
+        results["damaged_import"] = rejection
     return {"boot_id": data["boot_id"], "kernel": data["kernel"], "runtime_sha256": runtime,
-            "fixture_sha256": ELF_SHA256["child"], **results}
+            "fixture_sha256": results["positive"]["fixture_sha256"], **results}

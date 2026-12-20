@@ -112,16 +112,19 @@ def boot_files(root, directory):
     return release
 
 
-def build(directory, cache, out, *, pipeline=False, fork_file=False):
+def build(directory, cache, out, *, pipeline=False, fork_file=False, rebuilt_file=False):
     previous_mask = os.umask(0o022)
     try:
-        return build_image(directory, cache, out, pipeline=pipeline, fork_file=fork_file)
+        return build_image(directory, cache, out, pipeline=pipeline, fork_file=fork_file, rebuilt_file=rebuilt_file)
     finally:
         os.umask(previous_mask)
 
 
-def build_image(directory, cache, out, *, pipeline=False, fork_file=False):
+def build_image(directory, cache, out, *, pipeline=False, fork_file=False, rebuilt_file=False):
+    fork_file = fork_file or rebuilt_file
     inputs = fetch_all(cache)
+    if rebuilt_file:
+        inputs.extend(fetch_all(cache, HERE / "upx.lock"))
     if pipeline or fork_file:
         inputs.extend(fetch_all(cache, HERE / "strace.lock"))
     if pipeline:
@@ -156,6 +159,8 @@ def build_image(directory, cache, out, *, pipeline=False, fork_file=False):
                 staged.unlink()
             shutil.copyfile(HERE / "pipeline.lock", out / "pipeline.lock")
         runtime = [root / "usr/bin/qemu-i386"]
+        if rebuilt_file:
+            runtime.append(root / "usr/bin/upx")
         if fork_file:
             runtime.append(root / "usr/bin/strace")
         if plugin_build == "during_image_build":
@@ -201,6 +206,10 @@ def build_image(directory, cache, out, *, pipeline=False, fork_file=False):
     shutil.copyfile(HERE / "packages.lock", out / "packages.lock")
     if fork_file:
         info["recipe_sha256"]["fork_evidence.py"] = sha(HERE / "fork_evidence.py")
+    if rebuilt_file:
+        for name in ("upx.lock", "rebuilt_fork_evidence.py"):
+            info["recipe_sha256"][name] = sha(HERE / name)
+        shutil.copyfile(HERE / "upx.lock", out / "upx.lock")
     if pipeline or fork_file:
         info["recipe_sha256"]["strace.lock"] = sha(HERE / "strace.lock")
         shutil.copyfile(HERE / "strace.lock", out / "strace.lock")

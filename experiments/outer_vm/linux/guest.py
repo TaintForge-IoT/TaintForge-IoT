@@ -92,8 +92,10 @@ def execute(result):
         return wait_for_fault(result)
     if result["job"] == "pipeline":
         return pipeline(result)
-    if result["job"] not in ("tcp", "fork-file-parent", "fork-file-terminal"):
-        raise ValueError(f"unknown fixed guest job {result['job']}")
+    if result["job"] != "tcp":
+        from experiments.outer_vm.linux.fork_case import FORK_JOBS, REBUILT_JOBS
+        if result["job"] not in FORK_JOBS:
+            raise ValueError(f"unknown fixed guest job {result['job']}")
     build = Path("/opt/tf-runtime")
     result["built_plugins_in_guest"] = not build.exists()
     if result["built_plugins_in_guest"]:
@@ -109,10 +111,12 @@ def execute(result):
     result["runtime_sha256"] = {str(p): sha(p) for p in (qemu, phase1, observer)}
     result["runtime_metadata_sha256"] = {str(p): sha(p) for p in
         (header / "qemu-plugin.h", Path(str(phase1) + ".runtime.json"), Path(str(observer) + ".observer.json"))}
-    if result["job"].startswith("fork-file-"):
+    if result["job"] != "tcp":
         from experiments.outer_vm.linux import fork_guest
         tracer = Path("/usr/bin/strace")
         result["runtime_sha256"][str(tracer)] = sha(tracer)
+        if result["job"] in REBUILT_JOBS.values():
+            result["runtime_sha256"]["/usr/bin/upx"] = sha(Path("/usr/bin/upx"))
         result["versions"]["strace"] = subprocess.check_output([tracer, "--version"], text=True).splitlines()[0]
         fork_guest.execute(result, PROJECT, WORK, qemu, phase1)
         result.update(interfaces_after=interfaces(), shared_mounts_after=shared_mounts())
