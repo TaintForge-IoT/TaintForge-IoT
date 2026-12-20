@@ -516,6 +516,9 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                     execute = partial(run_fork_replay, plugin=runtime.plugin, payload_role=role)
                     if arm:
                         execute = partial(execute, file_limit=64 * 1024**2, output_limit=arm_image.OUTPUT_LIMIT)
+                if not arm:
+                    # RLIMIT_FSIZE also applies to the unpacker's internal memfd.
+                    execute = partial(execute, file_limit=2 * 1024**2, output_limit=1024**2)
                 for repeat in range(2):
                     command = [str(qemu), '-0', argv0, str(path), *case['argv']]
                     directory = output / 'runs' / f'case-{index:03d}' / name / str(repeat)

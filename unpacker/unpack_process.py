@@ -218,6 +218,7 @@ def run_process(command, case, directory, *, timeout=10, file_limit=1024**2,
         (directory / name).write_bytes(_decode(content))
     save(directory / 'command.json', {'argv': command, 'case': case, 'environment': env,
         'cwd': str(directory), 'timeout_seconds': timeout, 'file_limit_bytes': file_limit,
+        'output_limit_bytes': output_limit,
         'rss_limit_mib': rss_limit_mib, 'address_space_bytes': 8 * 1024**3,
         'close_fds': True, 'fresh_session': True, 'process_group_cleanup': True,
         'parent_death_guard': parent_death, 'wait_for_process_group': wait_for_group,

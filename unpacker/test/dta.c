@@ -1445,6 +1445,10 @@ static DtaTransferResult apply_logical_transfer(RegShadow *rs, const RegShadow *
         return DTA_TRANSFER_INCOMPLETE;
     }
     for (uint8_t out_byte = 0; out_byte < dst.width; out_byte++) {
+        if (meta->constant_byte_mask & (1u << out_byte)) {
+            write_slice_label(rs, dst, out_byte, PROV_LABEL_CLEAN);
+            continue;
+        }
         ProvLabelId inputs[MAX_INSN_REG_SLICES];
         uint32_t count = 0;
         for (uint8_t read_index = 0; read_index < meta->reg_read_count; read_index++) {
@@ -1540,7 +1544,7 @@ static DtaTransferResult apply_shift_rotate_transfer(RegShadow *rs, const RegSha
         return DTA_TRANSFER_NOT_APPLICABLE;
     if (meta->reg_read_count == 1 && meta->reg_write_count == 1 &&
         reg_slice_equal(meta->reg_reads[0], dst)) {
-        ProvLabelId input[MAX_REG_BYTES], output[MAX_REG_BYTES];
+        ProvLabelId input[MAX_REG_BYTES] = {0}, output[MAX_REG_BYTES];
         for (uint8_t byte = 0; byte < dst.width; ++byte)
             input[byte] = snapshot_slice_label(snapshot, dst, byte);
         if (immediate_shift_labels(snapshot, meta, input, dst.width, output)) {
@@ -1598,6 +1602,26 @@ DtaTransferResult dta_apply_reg_transfer(RegShadow *rs, const InsnMeta *meta) {
         return DTA_TRANSFER_NOT_APPLICABLE;
     }
     RegShadow snapshot = *rs;
+
+    if (meta->insn_id == X86_INS_BSWAP && meta->reg_write_count == 1 &&
+        !meta->reg_slice_detail_truncated && meta->reg_read_count == 1 &&
+        reg_slice_equal(meta->reg_reads[0], meta->reg_writes[0])) {
+        RegSlice dst = meta->reg_writes[0];
+        if (reg_slice_is_valid(dst) && (dst.width == 4 || dst.width == 8)) {
+            for (unsigned i = 0; i < dst.width; i++)
+                write_slice_label(rs, dst, i, snapshot_slice_label(&snapshot, dst, dst.width - 1 - i));
+            rs->src_ip[dst.reg_id] = 0;
+            return DTA_TRANSFER_EXACT;
+        }
+    }
+    /* IMUL r32,r32,imm truncates to 32 bits. Byte i only needs
+     * input bytes 0..i, just like ADD. This does not model IMUL flags
+     * or the implicit double-width result of the one-operand form. */
+    if (meta->insn_id == X86_INS_IMUL && meta->has_imm_operand &&
+        !meta->reg_slice_detail_truncated && meta->reg_read_count == 1 &&
+        meta->reg_write_count == 1 && meta->reg_reads[0].width == 4 &&
+        meta->reg_writes[0].width == 4)
+        return apply_arithmetic_transfer(rs, &snapshot, meta);
 
     switch (meta->family) {
     case DTA_FAMILY_DATA_MOVEMENT:
@@ -1878,6 +1902,14 @@ DtaTransferResult dta_apply_mem_read_labels(RegShadow *rs, const RegShadow *pre_
     if (!dta_effective_mem_read_labels(&snapshot, meta, mem_labels, mem_width, effective_mem)) {
         return write_incomplete_destination(rs, &snapshot, meta, dst, mem_labels, mem_width,
                                             PROV_INCOMPLETE_UNRESOLVED_MEMORY);
+    }
+    if (meta->insn_id == X86_INS_IMUL && meta->has_imm_operand &&
+        !meta->has_mem_write && !meta->reg_slice_detail_truncated &&
+        meta->reg_write_count == 1 && mem_width == 4 && dst.width == 4) {
+        for (unsigned i = 0; i < mem_width; i++)
+            write_slice_label(rs, dst, i, reg_join_many(&snapshot, effective_mem, i + 1));
+        rs->src_ip[dst.reg_id] = 0;
+        return DTA_TRANSFER_CONSERVATIVE;
     }
     bool address_tainted = snapshot_address_mask_has_taint(&snapshot, meta->mem_read_addr_reg_mask);
     ProvLabelId destination_before[MAX_REG_BYTES];
@@ -2821,6 +2853,18 @@ InsnMeta *meta_decode(const uint8_t *bytes, size_t size, uint64_t pc, csh handle
             ((insn->id == X86_INS_MOV || insn->id == X86_INS_POP) && x86->op_count &&
              x86->operands[0].type == X86_OP_REG && x86->operands[0].reg == X86_REG_ES))
             m->writes_es = true;
+        if ((insn->id == X86_INS_AND || insn->id == X86_INS_OR) && x86->op_count == 2 &&
+            x86->operands[0].type == X86_OP_REG && x86->operands[1].type == X86_OP_IMM &&
+            x86->operands[0].size <= MAX_REG_BYTES) {
+            uint64_t imm = (uint64_t)x86->operands[1].imm;
+            if (x86->encoding.imm_size == 1 && x86->operands[0].size > 1)
+                imm = (uint64_t)(int64_t)(int8_t)imm;
+            for (unsigned byte = 0; byte < x86->operands[0].size; ++byte) {
+                uint8_t part = (uint8_t)(imm >> (8 * byte));
+                if (part == (insn->id == X86_INS_AND ? 0 : UINT8_MAX))
+                    m->constant_byte_mask |= (uint8_t)(1U << byte);
+            }
+        }
         if (m->family == DTA_FAMILY_SHIFT_ROTATE && x86->op_count >= 2) {
             const cs_x86_op *count_op = &x86->operands[x86->op_count - 1];
             m->shift_operand_width = (uint8_t)(x86->operands[0].size * 8U);

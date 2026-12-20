@@ -73,6 +73,7 @@ static const char *i386_base64_image_sha256(void) {
     } images[] = {
         {2114856, "8b6e860e9706021344579bbe316b7fa0531eb0112f36a89e69c0eb0222a1728a"},
         {2142208, "8597364e774a6a7fe621a36cde205092e922ad16dacb00101bea9fbf0bfa0328"},
+        {2142208, "04bfaa60eebe41eb1ea3c4a948c220385c78e0c91769144b1fe54b4df996bbf6"},
     };
     if (!main_image_path_init())
         return NULL;
@@ -80,15 +81,17 @@ static const char *i386_base64_image_sha256(void) {
     if (fd < 0)
         return NULL;
     struct stat before, after;
-    const char *expected = NULL;
+    bool known_size = false;
     if (!fstat(fd, &before) && S_ISREG(before.st_mode)) {
         for (size_t i = 0; i < G_N_ELEMENTS(images); ++i) {
-            if (before.st_size == images[i].size)
-                expected = images[i].sha256;
+            if (before.st_size == images[i].size) {
+                known_size = true;
+                break;
+            }
         }
     }
     const char *result = NULL;
-    if (expected) {
+    if (known_size) {
         GChecksum *sha = g_checksum_new(G_CHECKSUM_SHA256);
         uint8_t bytes[8192];
         off_t remaining = before.st_size;
@@ -101,9 +104,15 @@ static const char *i386_base64_image_sha256(void) {
             g_checksum_update(sha, bytes, count);
             remaining -= count;
         }
-        if (!remaining && !fstat(fd, &after) && proc_executable_same(&before, &after) &&
-            !strcmp(g_checksum_get_string(sha), expected))
-            result = expected;
+        if (!remaining && !fstat(fd, &after) && proc_executable_same(&before, &after)) {
+            const char *digest = g_checksum_get_string(sha);
+            for (size_t i = 0; i < G_N_ELEMENTS(images); ++i) {
+                if (before.st_size == images[i].size && !strcmp(digest, images[i].sha256)) {
+                    result = images[i].sha256;
+                    break;
+                }
+            }
+        }
         g_checksum_free(sha);
     }
     close(fd);

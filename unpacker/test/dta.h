@@ -136,6 +136,7 @@ typedef struct {
 
     bool has_imm_operand;
     bool is_self_zeroing;
+    uint8_t constant_byte_mask;
 
     /* Decode once for occurrence-aware dependencies; no disassembly in slice. */
     bool shift_count_valid;

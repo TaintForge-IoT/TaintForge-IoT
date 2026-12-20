@@ -998,7 +998,8 @@ void dse_aux_destroy(DseAuxRing *ring) {
     if (!ring)
         return;
     if (ring->entries) {
-        for (uint32_t index = 0; index < ring->capacity; index++) {
+        /* Short traces never take ownership of the untouched tail. */
+        for (uint32_t index = 0; index < ring->initialized_end; index++) {
             dse_aux_release_string(ring, &ring->entries[index]);
         }
     }
@@ -1029,6 +1030,7 @@ InsnAux *dse_aux_record(DseAuxRing *r, const TraceBuffer *tb, const TraceEntry *
     uint32_t idx;
     if (!trace_entry_index(tb, entry, &idx) || idx >= r->capacity)
         return NULL;
+    if (r->initialized_end <= idx) r->initialized_end = idx + 1;
     InsnAux *stored = &r->entries[idx];
     const DseSourceObservation *source = dse_aux_sources(aux);
     /* Copy before releasing the destination: aux may be that same ring slot. */

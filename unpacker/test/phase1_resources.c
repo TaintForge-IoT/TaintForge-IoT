@@ -117,6 +117,7 @@ void *tf_alloc_calloc(size_t count, size_t size, const char *owner) {
         if (limit) fail("analysis_allocation_overflow");
         errno = ENOMEM; return NULL;
     }
+    if (!limit) return calloc(count, size);
     size_t total = count * size;
     void *data = tf_alloc_malloc(total, owner);
     if (data) memset(data, 0, total);

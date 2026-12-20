@@ -280,31 +280,31 @@ def _verify_saved_run(root_fd, case, row):
             raise ValueError(f"{case} replay {channel} differs from its saved bytes")
 
 
-def _arm_replays(root_fd, index, runs, case, argv0):
+def _verify_case_replays(root_fd, index, runs, case, argv0):
     stdin = base64.b64decode(case["stdin_base64"], validate=True)
     for name, group in runs.items():
         for repeat, row in enumerate(group):
             directory = f"runs/case-{index:03d}/{name}/{repeat}"
             _verify_saved_run(root_fd, directory, row)
             command = _json(root_fd, directory + "/command.json", limit=16 * 1024**2)
-            args = command.get("argv")
+            args = command.get("argv") if isinstance(command, dict) else None
             if (not isinstance(args, list) or len(args) != 4 + len(case["argv"])
                     or not isinstance(args[3], str) or args[1] != "-0" or not isinstance(args[2], str) or not args[2]
                     or "\0" in args[2] or len(os.fsencode(args[2])) > 4096
                     or Path(args[3]).name != name + ".elf" or args[4:] != case["argv"]
                     or command.get("case") != case or (argv0 is not None and args[2] != argv0)):
-                raise ValueError("ARM replay command differs from its input case")
+                raise ValueError("replay command differs from its input case")
             argv0 = args[2]
             if _digest(root_fd, directory + "/stdin.bin", len(stdin), expected_size=len(stdin)) != hashlib.sha256(stdin).hexdigest():
-                raise ValueError("ARM replay stdin differs from its input case")
+                raise ValueError("replay stdin differs from its input case")
             if set(row["output_files"]) != set(case["output_files"]):
-                raise ValueError("ARM replay output file set differs from its input case")
+                raise ValueError("replay output file set differs from its input case")
             for filename, item in row["output_files"].items():
                 if item["present"]:
                     if _digest(root_fd, directory + "/" + filename, item["bytes"], expected_size=item["bytes"]) != item["sha256"]:
-                        raise ValueError("ARM replay output file differs from its saved bytes")
+                        raise ValueError("replay output file differs from its saved bytes")
                 elif _exists(root_fd, directory + "/" + filename):
-                    raise ValueError("unexpected file in saved ARM replay")
+                    raise ValueError("unexpected file in saved replay")
             check_expected(case, row, name)
     return argv0
 
@@ -399,8 +399,11 @@ def _import_rebuilt(root_fd, destination, case_id):
             or summary["schema_version"] != 1 or summary.get("status") not in (STATUS, FORK_STATUS, ARM_STATUS, ARM_PACKED_LAYOUT_STATUS) or summary.get("all_selected_cases_match") is not True):
         raise ValueError("a completed unpack run with matching selected cases is required")
     arm = summary["status"] in (ARM_STATUS, ARM_PACKED_LAYOUT_STATUS)
-    if case_id is not None and not arm:
-        raise ValueError("--rebuilt-case requires an ARM32 unpack run")
+    if case_id is not None and summary["status"] == FORK_STATUS:
+        raise ValueError("use --fork-case for process-scoped i386 runs")
+    replay = arm or case_id is not None
+    if not arm and summary.get("architecture", "i386") != "i386":
+        raise ValueError("inconsistent i386 architecture")
     if not isinstance(rebuild, dict) or (not arm and rebuild.get("status") != "REBUILT_IMAGE"):
         raise ValueError("missing successful reconstruction receipt")
     rebuilt_hash = summary.get("rebuilt_sha256")
@@ -411,7 +414,7 @@ def _import_rebuilt(root_fd, destination, case_id):
         raise ValueError("packed input identity differs from the unpack summary")
 
     selection = None
-    cases = validate_cases(_json(root_fd, "cases.json", digests=digests)) if arm or summary["status"] == FORK_STATUS else None
+    cases = validate_cases(_json(root_fd, "cases.json", digests=digests)) if replay or summary["status"] == FORK_STATUS else None
     if summary["status"] == FORK_STATUS:
         selection = _fork_capture(root_fd, summary, rebuild, digests)
     elif "process_capture" in summary or _exists(root_fd, "process-capture.json"):
@@ -426,7 +429,7 @@ def _import_rebuilt(root_fd, destination, case_id):
         raise ValueError("incomplete unpack comparisons")
     if cases is not None and len(cases) != len(comparisons):
         raise ValueError("unpack case list and comparison count disagree")
-    if (selection or arm) and "original" in artifacts:
+    if (selection or replay) and "original" in artifacts:
         if _digest(root_fd, "inputs/original.elf", MAX_INPUT_ELF) != summary.get("original_sha256"):
             raise ValueError("original comparison ELF differs from the unpack summary")
     case_ids = set()
@@ -449,16 +452,17 @@ def _import_rebuilt(root_fd, destination, case_id):
         elif any("process_exits" in item for group in runs.values() for item in group):
             raise ValueError("ordinary unpack status conflicts with process-aware replays")
 
-        if arm:
-            argv0 = _arm_replays(root_fd, index, runs, cases[index], argv0)
+        if replay:
+            argv0 = _verify_case_replays(root_fd, index, runs, cases[index], argv0)
             if (case_id is None and index == 0) or row["id"] == case_id:
                 observed = runs["rebuilt"][0]
                 selected_case = {"case": cases[index], "argv0": argv0, "expected": {
                     key: observed[key] for key in ("returncode", "stdout_sha256", "stderr_sha256", "output_files")}}
 
+    if replay and selected_case is None:
+        label = "ARM " if arm else ""
+        raise ValueError(f"unknown {label}replay case: {case_id}")
     if arm:
-        if selected_case is None:
-            raise ValueError(f"unknown ARM replay case: {case_id}")
         report = _json(root_fd, "capture/arm-oep.json", digests=digests, limit=65536)
         verification = _json(root_fd, "capture-verification.json", digests=digests, limit=65536)
         if not isinstance(report, dict) or not isinstance(verification, dict):
@@ -481,6 +485,8 @@ def _import_rebuilt(root_fd, destination, case_id):
     result = {"source": "rebuilt_elf", "packed_sha256": packed_hash, "rebuilt_sha256": rebuilt_hash,
               "entry": target.entry_point, "cases": len(case_ids), "receipt_sha256": digests,
               "report_sha256": rebuild["report_sha256"], "dump_sha256": rebuild["dump_sha256"]}
+    if selected_case is not None:
+        result.update(architecture="i386", unpack_status=summary["status"], replay=selected_case)
     if selection:
         result["process_capture"] = selection
     return result

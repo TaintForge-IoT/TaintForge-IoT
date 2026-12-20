@@ -868,7 +868,7 @@ exit "$status"
                              stdout_path=stdout_path, stderr_path=stderr_path)
         else:
             collector = nullcontext()
-            if context.execution_plan.arm_coverage:
+            if context.execution_plan.arm_coverage and not context.execution_plan.arm_coverage_threads:
                 from .arm_coverage import capture
                 collector = capture(context.run_dir, context.host_binary, context.execution_plan.arm_coverage_file)
             with collector:
@@ -916,6 +916,9 @@ exit "$status"
         if guest_exit != result.returncode:
             raise PrebuiltRunnerError(
                 f"sandbox wrapper return code does not match guest exit status: wrapper={result.returncode}, guest={guest_exit}")
+        if context.execution_plan.arm_coverage_threads:
+            from .arm_thread_coverage import finish_capture
+            finish_capture(context, guest_exit)
         return guest_exit
 
     def _capture_observation(self,context: PreparedRunContext,phase: str) -> None:
@@ -969,10 +972,14 @@ exit "$status"
         if "fork_case" in runtime:
             from .fork_observation import collect
             execution["process_family"] = collect(context, runtime["fork_case"], guest_exit_code)
-        if "arm_cold" in runtime:
+        if "arm_cold" in runtime or "i386_cold" in runtime:
             from .arm_cold import observe
-            execution["arm_cold"] = observe(context, runtime["rebuilt_input"], guest_exit_code)
-            execution.update(stdout="logs/arm-stdout", stderr="logs/arm-stderr", timed_out=execution["arm_cold"]["timed_out"])
+            arch = context.execution_plan.target.arch
+            replay = observe(context, runtime["rebuilt_input"], guest_exit_code)
+            execution.update(cold_replay=replay, stdout=f"logs/{arch}-stdout",
+                             stderr=f"logs/{arch}-stderr", timed_out=replay["timed_out"])
+            if arch == "arm":
+                execution["arm_cold"] = replay  # Readable by older reports and target specifications.
         guard_path = context.run_dir / "config/network_guard_result.json"
         if guard_path.is_file():
             guard = _load_json_object(guard_path, "network guest guard result")

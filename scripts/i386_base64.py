@@ -1,4 +1,4 @@
-"""Read the native byte-shadow observations for the two pinned i386 BusyBox images."""
+"""Read native byte-shadow observations for pinned i386 BusyBox images."""
 
 import json
 import re
@@ -7,6 +7,7 @@ import re
 IMAGES = {
     'original': '8b6e860e9706021344579bbe316b7fa0531eb0112f36a89e69c0eb0222a1728a',
     'rebuilt': '8597364e774a6a7fe621a36cde205092e922ad16dacb00101bea9fbf0bfa0328',
+    'rebuilt_relro': '04bfaa60eebe41eb1ea3c4a948c220385c78e0c91769144b1fe54b4df996bbf6',
 }
 STDIO = re.compile(rb'^\s*\d+ (read\(0|write\(1),(0x[0-9a-f]+),\d+\)\s*=\s*(-?\d+)\b', re.MULTILINE)
 STDERR_WRITE = re.compile(rb'^\s*\d+ writev?\(2,', re.MULTILINE)

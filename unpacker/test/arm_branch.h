@@ -7,7 +7,7 @@
 
 /* One completed stdin read per single-vCPU, single-ISA model segment. */
 enum { ARM_BRANCH_BYTES = 64, ARM_BRANCH_STEPS = 256 };
-enum { ARM_OBSERVE_STEPS = 512, ARM_OBSERVE_STREAM_BYTES = 64 * 1024 };
+enum { ARM_OBSERVE_STEPS = 512, ARM_OBSERVE_MAX_STEPS = 4096, ARM_OBSERVE_STREAM_BYTES = 64 * 1024 };
 
 static inline unsigned tf_arm_trace_limit(bool observe) {
     return observe ? ARM_OBSERVE_STEPS : ARM_BRANCH_STEPS;
@@ -43,10 +43,13 @@ static inline unsigned tf_thumb_pop_list(const ArmBranchStep *s) {
         unsigned list = s->insn & 0xffu;
         return list | (s->insn & 0x100u ? THUMB_POP_PC : 0);
     }
-    /* Thumb LDMIA with SP writeback, low registers and LR. */
+    /* POP of PC alone aliases LDR.W pc,[sp],#4. Multi-register T2
+     * admits high registers, but not SP or a simultaneous LR and PC. */
+    if (s->size == 4 && s->insn == 0xfb04f85du) return THUMB_POP_PC;
     unsigned list = s->insn >> 16;
     if (s->size == 4 && (s->insn & 0xffffu) == 0xe8bd &&
-        (list & THUMB_STACK_LR) && (list & 0xffu) && !(list & ~(THUMB_STACK_LR | 0xffu)))
+        !(list & (1u << 13)) && !((list & THUMB_STACK_LR) && (list & THUMB_POP_PC)) &&
+        __builtin_popcount(list) >= 2 && __builtin_popcount(list) <= THUMB_POP_MAX_WORDS)
         return list;
     return 0;
 }
@@ -141,6 +144,7 @@ typedef struct {
 typedef struct {
     uint32_t address, length, initial[15], final[15], count, successor;
     bool thumb, mark_window_inputs;
+    uint32_t observation_steps; /* zero retains the normal 512-step window */
     uint32_t stream_offset;
     uint16_t retained, external_at_refill;
     ArmSources prior_sources[15];
@@ -152,8 +156,16 @@ typedef struct {
     const ArmByteMap *byte_map;
     uint8_t final_nzcv;
     uint8_t bytes[ARM_BRANCH_BYTES];
-    ArmBranchStep steps[ARM_OBSERVE_STEPS];
+    ArmBranchStep steps[ARM_OBSERVE_MAX_STEPS];
 } ArmBranchTrace;
+
+static inline unsigned tf_arm_window_limit(const ArmBranchTrace *t, bool observe) {
+    if (observe && t->observation_steps) {
+        if (!t->thumb || t->mark_window_inputs || t->observation_steps > ARM_OBSERVE_MAX_STEPS) return 0;
+        return t->observation_steps;
+    }
+    return tf_arm_trace_limit(observe);
+}
 
 static inline const uint8_t *tf_arm_read_bytes(const ArmBranchTrace *t) {
     return t->read_snapshot ? t->read_snapshot : t->bytes;
@@ -183,13 +195,13 @@ typedef struct {
 typedef struct {
     ArmSources registers[15];
     ArmSourceMap source_map;
-    ArmItPredicate predicates[ARM_OBSERVE_STEPS];
-    ArmCmnFlags cmn[ARM_OBSERVE_STEPS];
+    ArmItPredicate predicates[ARM_OBSERVE_MAX_STEPS];
+    ArmCmnFlags cmn[ARM_OBSERVE_MAX_STEPS];
     uint32_t count, cmn_count;
     uint16_t external_data; /* register bits with data from before the window */
     uint32_t carried_count, byte_access_count, byte_map_matches;
     ArmCarriedByte carried[ARM_BRANCH_BYTES];
-    ArmByteAccess byte_accesses[ARM_OBSERVE_STEPS];
+    ArmByteAccess byte_accesses[ARM_OBSERVE_MAX_STEPS];
 } ArmRegisterObservation;
 
 /* An unsupported observation clears the result buffer. */

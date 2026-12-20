@@ -70,6 +70,7 @@ class ExecutionPlan:
     analyzer_bundle_sha256: str | None = None
     arm_coverage: bool = False
     arm_coverage_file: str | None = None
+    arm_coverage_threads: bool = False
 
     @property
     def qemu_required(self) -> bool:
@@ -85,6 +86,8 @@ class ExecutionPlan:
         payload = asdict(self)
         if not self.arm_coverage:
             del payload["arm_coverage"]
+        if not self.arm_coverage_threads:
+            del payload["arm_coverage_threads"]
         if self.arm_coverage_file is None:
             del payload["arm_coverage_file"]
         payload["backend"] = self.backend.value
@@ -163,19 +166,27 @@ class ExecutionBackendResolver:
                 f"rootfs: {target.interpreter}"
             )
 
-        cold_arm = "arm_cold" in runtime
-        if "phase1" in runtime or cold_arm:
+        cold = [arch for arch in ("arm", "i386") if arch + "_cold" in runtime]
+        if len(cold) > 1 or (cold and "phase1" in runtime):
+            raise ExecutionBackendError("conflicting replay profiles")
+        arch = cold[0] if cold else None
+        if "phase1" in runtime or arch:
             from .elf_runtime import in_sysroot
             from .unified_runtime import verify_bundle
             try:
-                config = runtime["arm_cold" if cold_arm else "phase1"]
+                config = runtime[arch + "_cold" if arch else "phase1"]
                 if not isinstance(config, dict) or not isinstance(config.get("bundle_path"), str) or not isinstance(config.get("bundle_sha256"), str):
                     raise ExecutionBackendError("expected a bound runtime bundle")
                 bundle = Path(config["bundle_path"])
                 if not bundle.is_absolute() or bundle.resolve() != bundle:
                     raise ExecutionBackendError("analyzer bundle path must be absolute and canonical")
                 coverage_file = None
-                if cold_arm:
+                threaded = config.get("coverage_threads", False)
+                if type(threaded) is not bool or (threaded and (arch != "arm" or config.get("coverage") is not True)):
+                    raise ExecutionBackendError("thread coverage requires ARM32 cold coverage")
+                if arch:
+                    if arch != "arm" and (config.get("coverage") or "coverage_file" in config):
+                        raise ExecutionBackendError("coverage requires ARM32")
                     from . import arm_cold
                     if not isinstance(config.get("coverage", False), bool):
                         raise ExecutionBackendError("ARM coverage selection must be boolean")
@@ -184,11 +195,11 @@ class ExecutionBackendResolver:
                         coverage_file = normalize_file(config["coverage_file"])
                         if not config.get("coverage") or coverage_file != config["coverage_file"]:
                             raise ExecutionBackendError("invalid bound ARM coverage file")
-                    manifest = arm_cold.verify_bundle(bundle, config["bundle_sha256"])
+                    manifest = arm_cold.verify_bundle(bundle, config["bundle_sha256"], arch=arch, threads=threaded)
                     rebuilt = runtime.get("rebuilt_input", {})
-                    if ("phase1" in runtime or runtime.get("network_mode") != "none" or target.arch != "arm"
-                            or rebuilt.get("architecture") != "arm" or rebuilt.get("rebuilt_sha256") != target.sha256):
-                        raise ExecutionBackendError("ARM cold execution requires the verified rebuilt ELF and offline profile")
+                    if (runtime.get("network_mode") != "none" or target.arch != arch
+                            or rebuilt.get("architecture") != arch or rebuilt.get("rebuilt_sha256") != target.sha256):
+                        raise ExecutionBackendError("cold execution requires the verified rebuilt ELF and offline profile")
                 else:
                     manifest = verify_bundle(bundle, config["bundle_sha256"])
                     if target.arch != "i386":
@@ -200,13 +211,14 @@ class ExecutionBackendResolver:
                 if (root / _RESERVED_INTERNAL_DIR.lstrip("/")).exists() or (root / _RESERVED_INTERNAL_DIR.lstrip("/")).is_symlink():
                     raise ExecutionBackendError("execution rootfs contains reserved runner path /__taintforge")
                 qemu = bundle / manifest["qemu"]
-                return ExecutionPlan(backend=ExecutionBackendKind.QEMU_USER if cold_arm else ExecutionBackendKind.QEMU_PLUGIN,
+                return ExecutionPlan(backend=ExecutionBackendKind.QEMU_USER if arch else ExecutionBackendKind.QEMU_PLUGIN,
                     trace_backend=TraceBackend.QEMU_STRACE, host_arch=self.host_arch,
                     target=target, guest_binary=guest_binary, guest_interpreter=target.interpreter,
                     qemu_binary_name=qemu.name, qemu_host_path=str(qemu),
                     qemu_host_sha256=_sha256_file(qemu), qemu_guest_path="/__taintforge/" + manifest["qemu"],
                     analyzer_bundle_path=str(bundle), analyzer_bundle_sha256=manifest["bundle_sha256"],
-                    arm_coverage=cold_arm and config.get("coverage", False), arm_coverage_file=coverage_file)
+                    arm_coverage=arch == "arm" and config.get("coverage", False), arm_coverage_file=coverage_file,
+                    arm_coverage_threads=threaded)
             except (OSError, ValueError, RuntimeError) as exc:
                 raise ExecutionBackendError(f"invalid emulator execution backend: {exc}") from exc
 

@@ -39,9 +39,11 @@ typedef struct {
     ArmRegisterObservation *observation;
     GHashTable *written_bytes;
     GHashTable *bit_origins; /* SSA value to source slot + 1, or an unmodelled boundary value */
+    unsigned projection_visits;
+    bool opaque_reload;
     uint64_t mapped_source;
     uint8_t mapped_byte;
-    IrValueId predicate_ids[ARM_OBSERVE_STEPS];
+    IrValueId predicate_ids[ARM_OBSERVE_MAX_STEPS];
 } Model;
 
 static uint64_t all_sources(ArmSources s) {
@@ -206,14 +208,21 @@ static const IrInstSpec *value_definition(const Model *m, IrValueId id, unsigned
     return definition ? &definition->spec : NULL;
 }
 
-/* A bit is zero, one, or owned by one input slot. Admit only disjoint ORs. */
+/* A projected bit is zero, one, or owned by a single input slot. */
 static bool project_bits(Model *m, IrValueId id, uint8_t bits[32], unsigned depth) {
     if (depth >= ARM_OBSERVE_STEPS) return false;
+    if (!m->bit_origins && ++m->projection_visits > ARM_OBSERVE_STEPS) return false;
     unsigned width;
     const IrInstSpec *spec = value_definition(m, id, &width);
     if (!spec) return false;
     memset(bits, 0, 32);
-    unsigned origin = GPOINTER_TO_UINT(g_hash_table_lookup(m->bit_origins, GUINT_TO_POINTER(id)));
+    if (!m->bit_origins && spec->op == IR_OP_INPUT && width == 8 &&
+        spec->immediate && spec->immediate <= ARM_BRANCH_BYTES) {
+        memset(bits, (int)spec->immediate, width);
+        return true;
+    }
+    unsigned origin = m->bit_origins
+        ? GPOINTER_TO_UINT(g_hash_table_lookup(m->bit_origins, GUINT_TO_POINTER(id))) : 0;
     if (origin == BIT_ORIGIN_UNKNOWN) return false;
     if (origin) {
         memset(bits, origin, width);
@@ -233,6 +242,10 @@ static bool project_bits(Model *m, IrValueId id, uint8_t bits[32], unsigned dept
         bool carry = false;
         for (unsigned i = 0; i < width; i++) {
             if (spec->op == IR_OP_OR) {
+                if (!m->bit_origins && (left[i] == BIT_ONE || right[i] == BIT_ONE)) {
+                    bits[i] = BIT_ONE;
+                    continue;
+                }
                 if (left[i] && right[i]) return false;
                 bits[i] = left[i] | right[i];
             } else if (spec->op == IR_OP_AND) {
@@ -256,6 +269,15 @@ static bool project_bits(Model *m, IrValueId id, uint8_t bits[32], unsigned dept
         start = spec->op == IR_OP_SHL ? -(int)shift->immediate : (int)shift->immediate;
         break;
     }
+    case IR_OP_CONCAT: {
+        unsigned low;
+        if (m->bit_origins || !value_definition(m, spec->args[1], &low) || low >= width ||
+            !project_bits(m, spec->args[0], left, depth+1) ||
+            !project_bits(m, spec->args[1], right, depth+1)) return false;
+        memcpy(bits, right, low);
+        memcpy(bits + low, left, width - low);
+        return true;
+    }
     case IR_OP_EXTRACT:
         start = spec->immediate;
         break;
@@ -270,6 +292,23 @@ static bool project_bits(Model *m, IrValueId id, uint8_t bits[32], unsigned dept
         if (from >= 0 && from < 32) bits[i] = left[from];
     }
     return true;
+}
+
+static ArmSources register_sources(Model *m, Value value) {
+    ArmSources live = value.live;
+    /* Only project direct inputs. Refills may use a different input numbering. */
+    if (!m->trace->thumb || m->trace->mark_window_inputs || m->trace->retained || m->bit_origins ||
+        m->opaque_reload ||
+        !live.data || live.address || live.predicate || value.external_data) return live;
+    uint8_t bits[32];
+    m->projection_visits = 0;
+    if (!project_bits(m, value.id, bits, 0)) return live;
+    uint64_t data = 0;
+    for (unsigned i = 0; i < 32; i++) {
+        if (bits[i] && bits[i] <= ARM_BRANCH_BYTES) data |= UINT64_C(1) << (bits[i] - 1);
+    }
+    if (!(data & ~live.data)) live.data = data;
+    return live;
 }
 
 static bool record_byte_access(Model *m, const ArmBranchStep *s, Value v, bool store) {
@@ -341,6 +380,11 @@ static Value restored_word(Model *m, uint32_t address, Value value) {
      * original register expression, including its inputs, on the read. */
     if (first && first->spill) value.id = first->spill;
     value = with_stored_sources(m, value, address, 4);
+    /* Scalar stores with no recoverable SSA expression may still carry
+     * data labels. Never prune them based on the observed literal. */
+    if ((!first || !first->spill) && value.live.data &&
+        with_stored_sources(m, (Value){0}, address, 4).live.data)
+        m->opaque_reload = true;
     if (m->bit_origins && value.offsets && (!first || !first->spill))
         g_hash_table_insert(m->bit_origins, GUINT_TO_POINTER(value.id), GUINT_TO_POINTER(BIT_ORIGIN_UNKNOWN));
     return value;
@@ -593,6 +637,18 @@ static const char *observe_store(Model *m, const ArmBranchStep *s, uint8_t next_
     if (!supported_store_range(m, address, store.width)) return "store_range";
     if (s->nzcv != next_nzcv) return "store_changed_flags";
     Value base = m->regs[store.rn], value = m->regs[store.rt];
+    /* A frame pointer copied from the current SP is a stack base as well.
+     * Keep the same address, range, value and complete readback guards. */
+    if (!stack && executes && !pred.id && store.width == 4 && !(address & 3) &&
+        (uint64_t)address + 4 <= m->trace->initial[13] && m->trace->thumb) {
+        unsigned width;
+        const IrInstSpec *def = value_definition(m, base.id, &width);
+        if (base.id == m->regs[13].id) stack = true;
+        else if (def && def->op == IR_OP_ADD && def->args[0] == m->regs[13].id) {
+            const IrInstSpec *disp_def = value_definition(m, def->args[1], &width);
+            stack = disp_def && disp_def->op == IR_OP_CONST && !disp_def->immediate;
+        }
+    }
     if (base.offsets || (store.width == 4 && !stack && executes &&
         (pred.id ? (value.live.data | value.live.address) : value.offsets)))
         return "input_dependent_store";
@@ -681,9 +737,37 @@ static const char *check_readback(Model *m, const ArmBranchStep *s) {
     return NULL;
 }
 
+/* The barrel shifter is part of the second operand. A register-controlled
+ * shift or a carry-consuming rotation still needs a separate model. */
+static Value arithmetic_operand(Model *m, const cs_arm_op *op) {
+    if (!m->observation || !m->trace->thumb || op->shift.type == ARM_SFT_INVALID)
+        return operand(m, op);
+    int reg = op->type == ARM_OP_REG ? index_of(op->reg) : -1;
+    unsigned n = op->shift.value;
+    if (reg < 0 || reg == 13 || op->subtracted || !n || n > 32) return (Value){0};
+    IrOpcode code;
+    switch (op->shift.type) {
+    case ARM_SFT_LSL: code = IR_OP_SHL; break;
+    case ARM_SFT_LSR: code = IR_OP_LSHR; break;
+    case ARM_SFT_ASR: code = IR_OP_ASHR; break;
+    default: return (Value){0};
+    }
+    if (n == 32 && code != IR_OP_ASHR) return constant(m, 0);
+    return emit(m, code, 32, 0, m->regs[reg], constant(m, MIN(n, 31u)));
+}
+
 static const char *register_write(Model *m, const cs_insn *insn, int rd, Value *out) {
     const cs_arm *a = &insn->detail->arm;
     const cs_arm_op *op = a->operands;
+    if (m->observation && m->itstate && m->trace->thumb && insn->size == 2 &&
+        (insn->id == ARM_INS_LSR || insn->id == ARM_INS_LSL) && a->op_count == 3 &&
+        op[1].type == ARM_OP_REG && op[2].type == ARM_OP_IMM && op[2].imm > 0 && op[2].imm <= 32) {
+        Value src = operand(m, op+1);
+        if (!src.id || index_of(op[1].reg) >= 8) return "it_shift_source";
+        *out = op[2].imm == 32 ? constant(m, 0) :
+            emit(m, insn->id == ARM_INS_LSR ? IR_OP_LSHR : IR_OP_SHL, 32, 0, src, constant(m, op[2].imm));
+        return NULL;
+    }
     if ((insn->id == ARM_INS_MOV || insn->id == ARM_INS_MOVW) && a->op_count == 2) {
         *out = operand(m, op + 1);
         return out->id ? NULL : "move_operand";
@@ -696,6 +780,13 @@ static const char *register_write(Model *m, const cs_insn *insn, int rd, Value *
         *out = emit(m, IR_OP_AND, 32, 0, source, constant(m, 1));
         return NULL;
     }
+    if (m->observation && m->trace->thumb && insn->id == ARM_INS_MVN && a->op_count == 2 &&
+        rd != 13 && (op[1].type != ARM_OP_REG || op[1].reg != ARM_REG_SP)) {
+        Value rhs = arithmetic_operand(m, op + 1);
+        if (!rhs.id) return "mvn_operand";
+        *out = emit(m, IR_OP_NOT, 32, 0, rhs, (Value){0});
+        return NULL;
+    }
     if (insn->id == ARM_INS_MOVT && a->op_count == 2 && op[1].type == ARM_OP_IMM) {
         Value low = emit(m, IR_OP_AND, 32, 0, m->regs[rd], constant(m, 0xffff));
         *out = emit(m, IR_OP_OR, 32, 0, low, constant(m, (uint32_t)op[1].imm << 16));
@@ -705,10 +796,15 @@ static const char *register_write(Model *m, const cs_insn *insn, int rd, Value *
          (m->itstate && insn->id == ARM_INS_EOR)) &&
         (a->op_count == 3 || (m->trace->thumb && a->op_count == 2))) {
         Value left = a->op_count == 2 ? m->regs[rd] : operand(m, op + 1);
-        Value right = operand(m, op + a->op_count - 1);
+        Value right = arithmetic_operand(m, op + a->op_count - 1);
         if (!left.id || !right.id) return "arithmetic_operands";
         IrOpcode opcode = insn->id == ARM_INS_ADD ? IR_OP_ADD :
                           insn->id == ARM_INS_SUB ? IR_OP_SUB : IR_OP_XOR;
+        if (m->observation && m->trace->thumb && !m->itstate && opcode == IR_OP_SUB &&
+            left.id == right.id) {
+            *out = constant(m, 0);
+            return NULL;
+        }
         *out = emit(m, opcode, 32, 0, left, right);
         return NULL;
     }
@@ -740,7 +836,8 @@ static bool guard_cmp(Model *m, Value lhs, Value rhs, uint8_t nzcv) {
 static bool it_base_taken(unsigned base, uint8_t nzcv) {
     switch (base) {
     case 0: return (nzcv & 4) != 0;                    /* EQ */
-    case 2: return (nzcv & 2) != 0;                    /* HS */
+    case 2: return (nzcv & 2) != 0;
+    case 4: return (nzcv & 8) != 0;                    /* HS */
     case 8: return (nzcv & 6) == 2;                    /* HI: C && !Z */
     case 10: return !!(nzcv & 8) == !!(nzcv & 1);       /* GE: N == V */
     case 12: return !(nzcv & 4) && !!(nzcv & 8) == !!(nzcv & 1); /* GT */
@@ -756,6 +853,7 @@ static const char *start_it(Model *m, const ArmBranchStep *s, uint32_t next, uin
     switch (base) {
     case 0: cc = ARM_CC_EQ; break;
     case 2: cc = ARM_CC_HS; break;
+    case 4: cc = ARM_CC_MI; break;
     case 8: cc = ARM_CC_HI; break;
     case 10: cc = ARM_CC_GE; break;
     case 12: cc = ARM_CC_GT; break;
@@ -764,7 +862,8 @@ static const char *start_it(Model *m, const ArmBranchStep *s, uint32_t next, uin
     if (base >= 8 && s->nzcv != next_nzcv) return "it_header_changed_flags";
     m->it_flag = condition(m, cc);
     if (!m->it_flag.id) return "unknown_it_flags";
-    if (base && (!m->left.id || !m->right.id || !guard_cmp(m, m->left, m->right, s->nzcv)))
+    if (base == 4 && (!m->shift_negative.id || s->nzcv != next_nzcv)) return "it_negative_flags";
+    if (base && base != 4 && (!m->left.id || !m->right.id || !guard_cmp(m, m->left, m->right, s->nzcv)))
         return "it_compare_flags";
     m->itstate = s->insn & 255;
     m->it_flag_set = it_base_taken(base, s->nzcv);
@@ -824,7 +923,9 @@ static const char *it_slot(Model *m, const cs_insn *insn, const ArmBranchStep *s
         a->writeback || a->cc != ARM_CC_AL || !a->op_count || a->operands[0].type != ARM_OP_REG)
         return "unsupported_it_slot";
     int rd = index_of(a->operands[0].reg);
-    if (rd < 0 || rd >= 13) return "unsupported_it_destination";
+    bool lr_result = m->observation && rd == 14 && insn->id == ARM_INS_EOR &&
+                     insn->size == 4 && !a->update_flags;
+    if (rd < 0 || (rd >= 13 && !lr_result)) return "unsupported_it_destination";
     /* Even conditions test the flag, odd conditions test its complement. */
     bool positive = !(m->itstate & 16);
     bool executed = positive == m->it_flag_set;
@@ -932,9 +1033,17 @@ static const char *observe_add_flags(Model *m, const cs_arm *a, const ArmBranchS
 
 static const char *observe_shift_flags(Model *m, const ArmBranchStep *s, uint8_t next_nzcv, bool right) {
     /* LSL 1..31 or LSR 1..32. V is preserved. */
-    unsigned shift = (s->insn >> 6) & 31;
+    unsigned shift = (s->insn >> 6) & 31, src = (s->insn >> 3) & 7, dst = s->insn & 7;
+    if (s->size == 4) {
+        unsigned second = s->insn >> 16;
+        src = second & 15;
+        dst = (second >> 8) & 15;
+        shift = ((second >> 10) & 28) | ((second >> 6) & 3);
+        if (src == 13 || src == 15 || dst == 13 || dst == 15 || (!right && !shift))
+            return "unsupported_shift_register";
+    }
     if (!shift) shift = 32; /* LSR encodes #32 as zero. */
-    Value source = m->regs[(s->insn >> 3) & 7];
+    Value source = m->regs[src];
     Value result = emit(m, right ? IR_OP_LSHR : IR_OP_SHL, 32, 0, source, constant(m, shift));
     Value n = emit(m, IR_OP_EXTRACT, 1, 31, result, (Value){0});
     Value z = emit(m, IR_OP_EQ, 1, 0, result, constant(m, 0));
@@ -947,7 +1056,7 @@ static const char *observe_shift_flags(Model *m, const ArmBranchStep *s, uint8_t
     m->result_carry = c;
     m->shift_negative = n;
     m->result_nzcv = next_nzcv;
-    m->regs[s->insn & 7] = result;
+    m->regs[dst] = result;
     return NULL;
 }
 
@@ -965,6 +1074,75 @@ static const char *observe_logical_flags(Model *m, const ArmBranchStep *s, uint8
     m->result_carry = carry;
     m->result_nzcv = next_nzcv;
     return NULL;
+}
+
+static const char *observe_bitwise(Model *m, const cs_insn *insn) {
+    const cs_arm *a = &insn->detail->arm;
+    const cs_arm_op *op = a->operands;
+    if (a->op_count != 3 || op[0].type != ARM_OP_REG || op[1].type != ARM_OP_REG)
+        return "bitwise_operands";
+    int rd = index_of(op[0].reg), rn = index_of(op[1].reg);
+    if (rd < 0 || rn < 0 || rd == 13 || rn == 13 ||
+        (op[2].type == ARM_OP_REG && op[2].reg == ARM_REG_SP)) return "bitwise_register";
+    Value lhs = operand(m, op + 1), rhs = arithmetic_operand(m, op + 2);
+    if (!lhs.id || !rhs.id) return "bitwise_operand";
+    IrOpcode code = insn->id == ARM_INS_EOR ? IR_OP_XOR :
+                    insn->id == ARM_INS_AND ? IR_OP_AND : IR_OP_OR;
+    m->regs[rd] = code == IR_OP_XOR && lhs.id == rhs.id ?
+        constant(m, 0) : emit(m, code, 32, 0, lhs, rhs);
+    return NULL;
+}
+
+static const char *observe_integer(Model *m, const cs_insn *insn, const ArmBranchStep *s,
+                                   uint8_t nzcv) {
+    const cs_arm *a = &insn->detail->arm;
+    const cs_arm_op *op = a->operands;
+    if (a->op_count < 2 || a->op_count > 4 || op[0].type != ARM_OP_REG) return "integer_operands";
+    int rd = index_of(op[0].reg);
+    if (rd < 0 || rd == 13) return "integer_destination";
+    for (unsigned i = 1; i < a->op_count; i++)
+        if (op[i].shift.type != ARM_SFT_INVALID || op[i].subtracted ||
+            (op[i].type == ARM_OP_REG && (index_of(op[i].reg) < 0 || op[i].reg == ARM_REG_SP)))
+            return "integer_operand";
+    bool narrow = s->size == 2;
+    if (a->update_flags ? !narrow : s->nzcv != nzcv) return "integer_flags";
+    Value v = {0};
+    if (insn->id == ARM_INS_UBFX || insn->id == ARM_INS_SBFX) {
+        if (a->op_count != 4 || op[1].type != ARM_OP_REG ||
+            op[2].type != ARM_OP_IMM || op[3].type != ARM_OP_IMM) return "extract_operands";
+        unsigned lsb = op[2].imm, len = op[3].imm;
+        if (!len || lsb >= 32 || len > 32-lsb || a->update_flags) return "extract_range";
+        v = emit(m, IR_OP_EXTRACT, len, lsb, operand(m, op+1), (Value){0});
+        if (len < 32)
+            v = emit(m, insn->id == ARM_INS_SBFX ? IR_OP_SEXT : IR_OP_ZEXT, 32, 0, v, (Value){0});
+    } else if (insn->id == ARM_INS_REV) {
+        if (a->op_count != 2 || op[1].type != ARM_OP_REG || a->update_flags) return "rev_form";
+        Value source = operand(m, op+1);
+        for (unsigned i = 0; i < 4; i++) {
+            Value b = emit(m, IR_OP_EXTRACT, 8, 8*i, source, (Value){0});
+            v = i ? emit(m, IR_OP_CONCAT, 8*(i+1), 0, v, b) : b;
+        }
+    } else if (insn->id == ARM_INS_MUL || insn->id == ARM_INS_MLA) {
+        bool acc = insn->id == ARM_INS_MLA;
+        if (acc ? (a->op_count != 4 || a->update_flags) :
+            (a->op_count != 3 && !(narrow && a->op_count == 2))) return "multiply_form";
+        for (unsigned i = 1; i < a->op_count; i++)
+            if (op[i].type != ARM_OP_REG) return "multiply_operands";
+        Value lhs = a->op_count == 2 ? m->regs[rd] : operand(m, op+2);
+        v = emit(m, IR_OP_MUL, 32, 0, lhs, operand(m, op+1));
+        if (acc) v = emit(m, IR_OP_ADD, 32, 0, v, operand(m, op+3));
+    } else {
+        /* Two-register Thumb logical instructions update only N and Z. */
+        if (!narrow || a->op_count != 2 || op[1].type != ARM_OP_REG ||
+            !a->update_flags) return "logical_form";
+        Value lhs = m->regs[rd], rhs = operand(m, op+1);
+        IrOpcode code = insn->id == ARM_INS_EOR ? IR_OP_XOR :
+                        insn->id == ARM_INS_AND ? IR_OP_AND : IR_OP_OR;
+        if (insn->id == ARM_INS_MVN) v = emit(m, IR_OP_NOT, 32, 0, rhs, (Value){0});
+        else v = code == IR_OP_XOR && lhs.id == rhs.id ? constant(m, 0) : emit(m, code, 32, 0, lhs, rhs);
+    }
+    m->regs[rd] = v;
+    return a->update_flags ? observe_logical_flags(m, s, nzcv, v) : NULL;
 }
 
 static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
@@ -1009,6 +1187,38 @@ static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
         Value result = emit(m, IR_OP_AND, 32, 0, m->regs[rn], constant(m, (s->insn >> 16) & 255));
         m->regs[rd] = result;
         return observe_logical_flags(m, s, next_nzcv, result);
+    }
+    if (m->observation && m->trace->thumb && next == s->pc + s->size) {
+        /* MOVS.W with an immediate LSL or LSR, including the shift aliases. */
+        if (s->size == 4 && (s->insn & 0x8020ffffu) == 0xea5f)
+            return observe_shift_flags(m, s, next_nzcv, (s->insn >> 20) & 1);
+        if (insn->id == ARM_INS_MUL || insn->id == ARM_INS_MLA || insn->id == ARM_INS_REV ||
+            insn->id == ARM_INS_UBFX || insn->id == ARM_INS_SBFX ||
+            (s->size == 2 && (insn->id == ARM_INS_AND || insn->id == ARM_INS_EOR ||
+                              insn->id == ARM_INS_ORR || insn->id == ARM_INS_MVN)))
+            return observe_integer(m, insn, s, next_nzcv);
+        /* RSB immediate T1 computes 0 - Rm (the NEG alias), with NZCV. */
+        if (s->size == 2 && (s->insn & 0xffc0u) == 0x4240u) {
+            Value zero = constant(m, 0), src = m->regs[(s->insn >> 3) & 7];
+            if (!guard_cmp(m, zero, src, next_nzcv)) return "negate_flags";
+            m->left = zero;
+            m->right = src;
+            m->compare_pc = s->pc;
+            m->cmn_hi = m->result_zero = m->result_carry = m->shift_negative = (Value){0};
+            m->regs[s->insn & 7] = emit(m, IR_OP_SUB, 32, 0, zero, src);
+            return NULL;
+        }
+        if (s->size == 2 && (s->insn & 0xf800u) == 0x3800 && insn->id == ARM_INS_SUB) {
+            unsigned dst = (s->insn >> 8) & 7;
+            Value lhs = m->regs[dst], rhs = constant(m, s->insn & 255);
+            if (!guard_cmp(m, lhs, rhs, next_nzcv)) return "subtract_flags";
+            m->left = lhs;
+            m->right = rhs;
+            m->compare_pc = s->pc;
+            m->cmn_hi = m->result_zero = m->result_carry = m->shift_negative = (Value){0};
+            m->regs[dst] = emit(m, IR_OP_SUB, 32, 0, lhs, rhs);
+            return NULL;
+        }
     }
     bool cmn = m->observation && insn->id == ARM_INS_CMN;
     bool adds = m->observation && s->size == 2 &&
@@ -1072,7 +1282,7 @@ static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
         bool lsr = first == 0xea4f && (second & 0x8030) == 0x0010;
         if (invert_reg || lsr) {
             unsigned rd = (second >> 8) & 15, rm = second & 15;
-            if (rd >= 13 || rm >= 13) return "unsupported_shift_register";
+            if (rd == 13 || rd == 15 || rm == 13 || rm == 15) return "unsupported_shift_register";
             if (s->nzcv != next_nzcv) return "register_changed_flags";
             unsigned shift = ((second >> 10) & 28) | ((second >> 6) & 3);
             Value src = m->regs[rm];
@@ -1135,17 +1345,27 @@ static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
         m->regs[rd] = emit(m, IR_OP_AND, 32, 0, source, keep);
         return NULL;
     }
-    if (m->observation && insn->id == ARM_INS_ORR && insn->size == 4 && !a->update_flags &&
-        a->op_count == 3 && op[2].type == ARM_OP_REG && op[2].shift.type == ARM_SFT_LSL &&
-        op[2].shift.value > 0 && op[2].shift.value < 32 && !op[2].subtracted) {
-        if (s->nzcv != next_nzcv) return "register_changed_flags";
-        Value left = operand(m, op + 1);
-        int rm = index_of(op[2].reg);
-        if (op[1].type != ARM_OP_REG || !left.id || rm < 0 || rm == 13 || rd == 13 || op[1].reg == ARM_REG_SP)
-            return "or_shift_operands";
-        Value shifted = emit(m, IR_OP_SHL, 32, 0, m->regs[rm], constant(m, op[2].shift.value));
-        m->regs[rd] = emit(m, IR_OP_OR, 32, 0, left, shifted);
+    if (m->observation && m->trace->thumb && insn->id == ARM_INS_SMLABB) {
+        /* SMLABB uses the signed bottom halfwords. Only the GPR result is observed. */
+        if (a->op_count != 4 || insn->size != 4 || s->nzcv != next_nzcv)
+            return "smlabb_operands";
+        for (unsigned i = 0; i < 4; ++i) {
+            if (op[i].type != ARM_OP_REG || index_of(op[i].reg) < 0 ||
+                op[i].reg == ARM_REG_SP || op[i].shift.type != ARM_SFT_INVALID || op[i].subtracted)
+                return "smlabb_register";
+        }
+        Value lo1 = emit(m, IR_OP_EXTRACT, 16, 0, operand(m, op + 1), (Value){0});
+        Value lo2 = emit(m, IR_OP_EXTRACT, 16, 0, operand(m, op + 2), (Value){0});
+        Value product = emit(m, IR_OP_MUL, 32, 0,
+            emit(m, IR_OP_SEXT, 32, 0, lo1, (Value){0}),
+            emit(m, IR_OP_SEXT, 32, 0, lo2, (Value){0}));
+        m->regs[rd] = emit(m, IR_OP_ADD, 32, 0, product, operand(m, op + 3));
         return NULL;
+    }
+    if (m->observation && m->trace->thumb && insn->size == 4 && !a->update_flags &&
+        (insn->id == ARM_INS_ORR || insn->id == ARM_INS_EOR || insn->id == ARM_INS_AND)) {
+        if (s->nzcv != next_nzcv) return "register_changed_flags";
+        return observe_bitwise(m, insn);
     }
     if (insn->id == ARM_INS_LDRB && a->op_count == 2) return load_byte(m, op + 1, s, rd, a->writeback);
     if (scalar && a->op_count == 2 && op[1].type == ARM_OP_MEM && op[1].mem.base == ARM_REG_PC)
@@ -1220,7 +1440,7 @@ static void observe_registers(Model *m) {
     for (unsigned i = 0; i < G_N_ELEMENTS(m->regs); i++) {
         IrBits value = ir_eval_value(eval, m->regs[i].id).bits;
         if (!ir_bits_complete(value, 32) || value.value != m->trace->final[i]) goto done;
-        out->registers[i] = m->regs[i].live;
+        out->registers[i] = register_sources(m, m->regs[i]);
         if (m->regs[i].external_data) out->external_data |= (uint16_t)(1u << i);
     }
     if (!export_carried(m)) { m->result.reason = "carried_byte_limit"; goto done; }
@@ -1239,7 +1459,7 @@ static ArmBranchResult run_model(const ArmBranchTrace *t, ArmRegisterObservation
         observation->carried_count = observation->byte_access_count = observation->byte_map_matches = 0;
     }
     unsigned limit = t->read_snapshot ? ARM_OBSERVE_STREAM_BYTES : ARM_BRANCH_BYTES;
-    if (!t->count || t->count > tf_arm_trace_limit(observation != NULL) || !t->length || t->length > limit ||
+    if (!t->count || t->count > tf_arm_window_limit(t, observation != NULL) || !t->length || t->length > limit ||
         t->stream_offset > limit - t->length || t->prior_map.count > ARM_BRANCH_BYTES ||
         (uint64_t)t->address + t->length > (UINT64_C(1) << 32) ||
         ((t->read_snapshot || t->stream_offset || t->retained) && !(observation && t->mark_window_inputs)) ||
