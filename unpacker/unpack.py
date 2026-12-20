@@ -362,7 +362,7 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                     'UNSUPPORTED_PROFILE', 'Require a static little-endian ARM32 ET_EXEC')
             require(not diagnose_mappings, 'UNSUPPORTED_PROFILE', 'Mapping diagnosis requires the i386 profile')
         else:
-            ct_elf.read_elf(packed)
+            packed_image = ct_elf.read_elf(packed, packed_input=True)
         qemu = regular(qemu, 512 * 1024**2, 'QEMU executable')
         require(os.access(qemu, os.X_OK), 'INVALID_RUNTIME', 'Selected QEMU is not executable')
         runtime = Phase1Runtime.load(Path(plugin))
@@ -376,6 +376,8 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
         copied.chmod(0o700)
         packed_sha256 = file_digest(copied)
         require(packed_sha256 == file_digest(packed), 'IDENTITY_CHANGED', 'Packed input changed while copying')
+        if not arm:
+            require(packed_image['sha256'] == packed_sha256, 'IDENTITY_CHANGED', 'Packed ELF changed after validation')
         shutil.copyfile(runtime.manifest, output / 'runtime-manifest.json')
         save(output / 'runtime.json', dict(qemu=identity, plugin_path=str(runtime.plugin),
             plugin_sha256=runtime.plugin_sha256, plugin_build_id=runtime.build_id,
@@ -453,6 +455,10 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                                 selected_candidate_id=report['capture_candidate_id'],
                                 capture_trace_seq=report['capture_trace_seq'],
                                 observed_capture_bytes=run.paths['dump'].stat().st_size)
+            if 'mapped_zero_tail_bytes' in packed_image:
+                entry_fields['packed_zero_tail_bytes'] = packed_image['mapped_zero_tail_bytes']
+            if 'gnu_stack_evidence' in reconstruction:
+                entry_fields['gnu_stack_evidence'] = reconstruction['gnu_stack_evidence']
         artifacts = {'packed': copied, 'rebuilt': rebuilt}
         artifact_hashes = {'packed': packed_sha256, 'rebuilt': reconstruction['elf_sha256']}
         require(file_digest(rebuilt) == artifact_hashes['rebuilt'],

@@ -355,7 +355,25 @@ def _tls_segment(headers, loads, file_size):
     return dict(address=address, offset=offset, filesz=filesz, memsz=memsz, flags=flags, align=align)
 
 
-def read_elf(path, *, allow_tls=False):
+def _packed_page_tail(headers, size, entry):
+    """Recognize a partial file page mapped twice, once as data and once as code."""
+    loads = [h for h in headers if h[0] == PT_LOAD]
+    if not (0 < size < PAGE and len(loads) == 2 and
+            all(h[0] in (PT_LOAD, PT_GNU_STACK) for h in headers)):
+        return 0
+    data, code = loads
+    # Only the RW alias requests the zero-filled tail. The executable alias,
+    # including the entry point, must be entirely backed by actual file bytes.
+    if (data[1] == code[1] == 0 and data[7] == code[7] == PAGE
+            and data[6] == 6 and data[4] == PAGE and data[5] >= PAGE
+            and code[2] == (data[2] + data[5] + PAGE - 1) // PAGE * PAGE
+            and code[6] == 5 and code[4] == code[5] <= size
+            and code[2] <= entry < code[2] + code[4]):
+        return PAGE - size
+    return 0
+
+
+def read_elf(path, *, allow_tls=False, packed_input=False):
     path = Path(path)
     if not ELF_HEADER.size <= path.stat().st_size <= MAX_BYTES:
         raise CaptureError('UNSUPPORTED_PROFILE', 'ELF size is outside the supported budget')
@@ -365,10 +383,14 @@ def read_elf(path, *, allow_tls=False):
     tls = [p for p in headers if p[0] == PT_TLS]
     if any(p[0] in (PT_DYNAMIC, PT_INTERP) for p in headers) or (tls and not allow_tls):
         raise CaptureError('UNSUPPORTED_PROFILE', 'Require a static ELF and an enabled profile for TLS')
-    loads = _load_segments(headers, len(data))
+    tail = _packed_page_tail(headers, len(data), entry) if packed_input else 0
+    loads = _load_segments(headers, len(data) + tail)
     if not any(p['flags'] & 1 and p['address'] <= entry < p['address'] + p['memsz'] for p in loads):
         raise CaptureError('INVALID_ELF', 'Entry is outside executable PT_LOAD memory')
     image = dict(entry=entry, loads=loads, data=data, sha256=hashlib.sha256(data).hexdigest())
+    if tail:
+        image['mapped_zero_tail_bytes'] = tail
+        loads[0]['filesz'] -= tail
     if tls:
         image['tls'] = _tls_segment(tls, loads, len(data))
     return image
@@ -533,13 +555,57 @@ def _relocated_gnu_header(header, loads):
     return kind, offset, address, paddr, filesz, memsz, flags, align
 
 
+def _stack_from_mapped_image(report, regions, entry, address, size):
+    """Handle a zero AT_PHDR table at e_phoff in a pure BSS mapping."""
+    def require(ok):
+        if not ok:
+            raise CaptureError('INVALID_GNU_PHDR', 'Zero AT_PHDR is not bound to a verified static image')
+
+    first = regions[0]
+    base = first['address']
+    require(first['prot'] == 1 and integer(report.get('base'), 'base') == base)
+    header = first['data'][:PAGE]
+    mapped_entry, end, headers = _program_headers(header, MAX_REGIONS)
+    phoff = ELF_HEADER.unpack_from(header)[5]
+    require(mapped_entry == entry and end - phoff == size)
+    # A mapped header may be stale. Accept only the simple static layout
+    # with a single RW stack, no TLS, interpreter, or other auxiliary ranges.
+    stack = [h for h in headers if h[0] == PT_GNU_STACK]
+    loads = _load_segments(headers, MAX_BYTES)
+    require(len(stack) == 1 and len(loads) + 1 == len(headers))
+    _, off, va, pa, filesz, memsz, flags, align = stack[0]
+    require(not (off or va or pa or filesz) and flags == 6 and not (align & (align - 1)))
+    require(_mapped_file_offset(loads, base, end) == 0)
+    require(any(p['flags'] == 5 and p['address'] <= entry < p['address'] + p['filesz']
+                for p in loads))
+    # Match the entire page layout, including permissions and the zero-fill
+    # segment that also maps file offset zero. No guest address is guessed.
+    pages = {a: r['prot'] for r in regions
+             for a in range(r['address'], r['address'] + r['size'], PAGE)}
+    confirmed = False
+    for p in loads:
+        start, length = p['address'], p['memsz']
+        require(start % PAGE == p['offset'] % PAGE == 0 and 0 < length <= MAX_BYTES)
+        require(p['flags'] in (4, 5, 6))
+        prot = {4: 1, 5: 5, 6: 3}[p['flags']]
+        for page in range(start, start + length, PAGE):
+            require(pages.pop(page, None) == prot)
+        if p['filesz'] == 0:
+            require(not confirmed and p['flags'] == 6 and p['offset'] == 0 and
+                    address == start + phoff and end <= length and
+                    not any(captured_bytes(regions, start, length)))
+            confirmed = True
+    require(confirmed and not pages)
+    return (memsz, align), dict(source='mapped_elf_zero_auxv', table_address=base + phoff,
+                                auxv_address=address, table_bytes=size)
+
+
 def _captured_gnu_headers(report, regions, entry):
-    # The mapped image can retain an old ELF header after the packer changes
-    # AT_PHDR. Only the table observed on this candidate's stack is authoritative.
+    # A nonempty active table always takes precedence over mapped headers.
     stack = (0, 16)
     aux = report.get('entry_auxv')
     if aux is None:
-        return [], stack
+        return [], stack, None
     if (report.get('capture_method') != 'candidate_entry_before_instruction' or report.get('capture_pc') != entry
             or report.get('main_image_verified') is not True or not isinstance(aux, dict)
             or any(type(aux.get(k)) is not int for k in ('phdr', 'phent', 'phnum', 'entry'))
@@ -565,9 +631,12 @@ def _captured_gnu_headers(report, regions, entry):
         lo, hi = max(start, address), min(start + region['size'], address + size)
         if lo < hi and table[lo-address:hi-address] != region['data'][lo-start:hi-start]:
             raise CaptureError('INVALID_CAPTURE', 'Active program headers differ from the image snapshot')
+    if not any(table):
+        stack, evidence = _stack_from_mapped_image(report, regions, entry, address, size)
+        return [], stack, evidence
     headers = list(PROGRAM_HEADER.iter_unpack(table))
     if any(p[0] in (PT_INTERP, PT_DYNAMIC) for p in headers):
-        return [], stack
+        return [], stack, None
     loads = _load_segments(headers, MAX_BYTES)
     table_offset = _segment_offset(loads, address, size, size)
     if not any(p['flags'] & 1 and p['address'] <= entry < p['address'] + p['filesz'] for p in loads):
@@ -592,7 +661,7 @@ def _captured_gnu_headers(report, regions, entry):
             if filesz and relocated[1] != offset:
                 raise CaptureError('INVALID_GNU_PHDR', 'GNU segment file offset disagrees with PT_LOAD')
             ranges.append(p)
-    return ranges, stack
+    return ranges, stack, None
 
 
 def _validate_zero_fill(report, regions, selected):
@@ -623,7 +692,7 @@ def rebuild(report_path, dump_path, output):
     report, regions = load_capture(report_path, dump_path)
     entry = integer(report['oep'], 'oep')
     tls = _captured_tls(report, regions, entry)
-    gnu_ranges, (stack_size, stack_align) = _captured_gnu_headers(report, regions, entry)
+    gnu_ranges, (stack_size, stack_align), stack_source = _captured_gnu_headers(report, regions, entry)
     zero = report.get('observed_zero_fill')
     groups = []
     for region in regions:
@@ -722,6 +791,8 @@ def rebuild(report_path, dump_path, output):
                 process_snapshot=False, oep_proof='NOT_ESTABLISHED')
     if tls_receipt is not None:
         receipt['tls'] = tls_receipt
+    if stack_source is not None:
+        receipt['gnu_stack_evidence'] = stack_source
     if zero:
         receipt['observed_zero_fill'] = zero
     return receipt
