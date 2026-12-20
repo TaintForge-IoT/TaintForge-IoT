@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run an i386 analysis or cold-start a verified ARM32 rebuilt ELF in Phase 2."""
+"""Run i386 analysis, offline i386/ARM32 replay or single-call tf-flow diagnostics."""
 from __future__ import annotations
 
 import argparse
@@ -153,7 +153,14 @@ def prepare(args) -> dict:
         raise ValueError("--capsule-case requires --capsule-probe")
     if getattr(args, "rebuilt_case", None) is not None and not args.rebuilt_from:
         raise ValueError("--rebuilt-case requires --rebuilt-from")
-    selected = None if args.rebuilt_from else check_runtime_inputs(PROJECT_ROOT, qemu=args.qemu, plugin=args.plugin)
+    flow = getattr(args, "tf_flow", None)
+    if flow is not None:
+        if not args.plugin:
+            raise ValueError("--tf-flow requires --plugin")
+        if (coverage or args.phase1_option or fork_case or args.network != "none" or capsule_config
+                or args.network_observer or args.target_spec or args.network_policy or args.network_repair_policy):
+            raise ValueError("--tf-flow requires an offline single-call profile without other observers")
+    selected = None if args.rebuilt_from or flow is not None else check_runtime_inputs(PROJECT_ROOT, qemu=args.qemu, plugin=args.plugin)
     if receipt is not None:
         from taintforge_env.capsule_strict import read_receipt
         read_receipt(receipt, selected['qemu']['sha256'])
@@ -237,10 +244,15 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
         binary = stage / "input/rebuilt.elf"
         rebuilt = import_rebuilt(args.rebuilt_from, binary, case_id=getattr(args, "rebuilt_case", None))
     cold_arch = rebuilt["architecture"] if rebuilt and "replay" in rebuilt else None
+    flow_spec = flow_input = None
+    if getattr(args, "tf_flow", None) is not None:
+        from taintforge_env.flow_pipeline import configure
+        flow_spec, flow_input = configure(args.tf_flow.expanduser(), binary, rebuilt)
+        cold_arch = flow_spec.arch
     cold_key = f"{cold_arch}_cold" if cold_arch else None
     if coverage and cold_arch != "arm":
         raise ValueError("ARM coverage requires an ARM32 --rebuilt-from run")
-    if cold_arch and (args.network != "none" or fork_case or args.plugin or args.phase1_option or bundle_options):
+    if cold_arch and (args.network != "none" or fork_case or (args.plugin and not flow_spec) or args.phase1_option or bundle_options):
         raise ValueError("case replay requires --network none and the guest emulator without Phase 1 options")
     if not cold_arch and selected is None:
         selected = check_runtime_inputs(PROJECT_ROOT, qemu=args.qemu, plugin=args.plugin)
@@ -255,7 +267,7 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
                                      binary_guest_path=guest, library_dirs=args.library_dir, extra_libraries=args.extra_library)
     if fork_case and (not guest_runtime["target"]["static"] or guest_runtime["target"]["file_type_id"] != 2):
         raise ValueError("--fork-case requires a static i386 ET_EXEC")
-    if args.retire_phase1 or (fork_case and rebuilt is None):
+    if args.retire_phase1 or flow_input or (fork_case and rebuilt is None):
         # Keep a stable original input for every fresh attempt and later resume.
         # The caller may move the source after preparation; captured memory is
         # never used as the next executable.
@@ -270,7 +282,8 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
     if cold_arch:
         from taintforge_env import arm_cold
         bundle_path = config / (cold_arch + "_runtime")
-        bundle = arm_cold.build_bundle(bundle_path, args.qemu, arch=cold_arch)
+        options = {"flow_plugin": args.plugin} if flow_spec else {}
+        bundle = arm_cold.build_bundle(bundle_path, args.qemu, arch=cold_arch, **options)
     else:
         bundle_path = config / "analyzer_runtime"
         qemu, plugin = Path(selected["qemu"]["path"]), Path(selected["plugin"])
@@ -309,7 +322,11 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
                "network_mode": args.network, "allow_internet": False}
     binding = {"bundle_path": published(bundle_path), "bundle_sha256": bundle["bundle_sha256"]}
     if cold_arch:
-        arm_cold.seed_files(rootfs, rebuilt["replay"]["case"])
+        arm_cold.seed_files(rootfs, (flow_input or rebuilt)["replay"]["case"])
+        if flow_spec:
+            binding.update(tf_flow=flow_spec.as_dict(), plugin_sha256=bundle["flow_plugin"]["sha256"])
+        if flow_input:
+            runtime["flow_input"] = flow_input
         binding.update(coverage)
         runtime[cold_key] = binding
     else:
@@ -317,7 +334,12 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
     target_spec = args.target_spec.expanduser().resolve() if args.target_spec else None
     if cold_arch and target_spec is None:
         target_spec = config / (cold_key + "_goal.json")
-        write_json(target_spec, arm_cold.TARGET)
+        goal = arm_cold.TARGET
+        if flow_spec:
+            goal = dict(goal, goal_id="tf_flow", description="Match replay and verify the selected call",
+                        rules=[*goal["rules"], {"id": "verified", "type": "json_field_equals",
+                               "source": "execution", "field": "tf_flow.verified", "equals": True}])
+        write_json(target_spec, goal)
     if fork_case:
         from taintforge_env.fork_observation import TARGET
         runtime["fork_case"] = fork_case
@@ -445,7 +467,10 @@ def run_session(out: Path, launch: dict, *, max_steps: int, initialize_only=Fals
                                ("finalization", "config/finalization_status.json")):
             report[name] = _saved_result(directory / relative)
         if "arm_cold" in runtime or "i386_cold" in runtime:
-            report["phase1"] = {"status": "imported", "unpack_status": rebuilt["unpack_status"]}
+            report["phase1"] = ({"status": "imported", "unpack_status": rebuilt["unpack_status"]}
+                                if rebuilt else {"status": "not_requested"})
+            if "tf_flow" in report["execution"]:
+                report["tf_flow"] = report["execution"]["tf_flow"]
         if (directory / "config/capsule_binding.json").is_file():
             report["capsule"] = _saved_result(directory / "config/capsule_result.json")
             if 'analysis_quality' in report['capsule']:
@@ -464,6 +489,8 @@ def run_session(out: Path, launch: dict, *, max_steps: int, initialize_only=Fals
         failed |= replay.get("matched") is not True
         if runtime.get("arm_cold", {}).get("coverage"):
             failed |= replay.get("coverage", {}).get("status") != "complete"
+    if not initialize_only and any("tf_flow" in runtime.get(k, {}) for k in ("arm_cold", "i386_cold")):
+        failed |= report["outcome"] != LoopOutcome.COMPLETED or report.get("tf_flow", {}).get("verified") is not True
     return report, int(failed)
 
 
@@ -485,6 +512,8 @@ def parser():
     run.add_argument("--rebuilt-from", type=Path, metavar="UNPACK_DIR",
                      help="cold-start a verified i386 or ARM32 ELF from unpacker.unpack")
     run.add_argument("--rebuilt-case", help="offline i386 or ARM32 case ID from the unpack run (default on ARM32: first case)")
+    run.add_argument("--tf-flow", type=Path, metavar="JSON",
+                     help="observe one i386/Thumb function with --plugin; supply spec and, for --binary, argv0 and case")
     run.add_argument("--arm-coverage", action="store_true",
                      help="report ARM32 payload TB addresses and edges after the first successful stdin read")
     run.add_argument("--arm-coverage-threads", action="store_true",
@@ -524,8 +553,8 @@ def parser():
     run.add_argument("--capsule-pause-ms", type=int, default=5000)
     run.add_argument("--capsule-total-ms", type=int, default=30000)
     run.add_argument("--out", type=Path, required=True)
-    run.add_argument("--plugin", type=Path, help="Phase 1 plugin; defaults to TAINTFORGE_QEMU_PLUGIN or build/libtaintforge_ir.so")
-    run.add_argument("--qemu", help="qemu-i386 for Phase 1, or qemu-arm / qemu-arm-static for an ARM cold replay")
+    run.add_argument("--plugin", type=Path, help="plugin for --tf-flow or Phase 1 (Phase 1 defaults to TAINTFORGE_QEMU_PLUGIN or build/libtaintforge_ir.so)")
+    run.add_argument("--qemu", help="QEMU user emulator for the selected architecture; plugins require dynamic QEMU")
     run.add_argument("--sysroot", type=Path, default=Path("/"), help="source of matching guest loader/libraries; never executed")
     run.add_argument("--library-dir", action="append", default=[], help="additional absolute search path inside --sysroot")
     run.add_argument("--repair-file", action="append", default=[], metavar="/GUEST/PATH=HOST_FILE",
@@ -550,6 +579,9 @@ def parser():
     resume = commands.add_parser("resume", help="advance using the bound settings and hashes")
     resume.add_argument("--out", type=Path, required=True)
     resume.add_argument("--max-steps", type=int, default=1)
+    compare = commands.add_parser("compare-flow", help="compare two completed tf-flow observations")
+    compare.add_argument("--left", type=Path, required=True)
+    compare.add_argument("--right", type=Path, required=True)
     for name in ("status", "verify"):
         commands.add_parser(name).add_argument("--out", type=Path, required=True)
     check = commands.add_parser("check-runtime", help="verify QEMU/plugin input files without executing the guest or creating a session")
@@ -565,6 +597,13 @@ def main():
         if args.command == "check-runtime":
             print(json.dumps(check_runtime_inputs(PROJECT_ROOT, qemu=args.qemu, plugin=args.plugin), indent=2))
             return 0
+        if args.command == "compare-flow":
+            from taintforge_env.flow_pipeline import compare
+            sessions = [EnvironmentSynthesisLoop.verify_session(path.expanduser() / "session")
+                    for path in (args.left, args.right)]
+            report = compare(*(v.get("tf_flow") for v in sessions))
+            print(json.dumps(report, indent=2))
+            return int(not report["matched"])
         out = args.out.expanduser().resolve()
         if args.command in {"status", "verify"}:
             action = EnvironmentSynthesisLoop.status if args.command == "status" else EnvironmentSynthesisLoop.verify_session

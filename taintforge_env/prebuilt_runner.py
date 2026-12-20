@@ -925,7 +925,7 @@ exit "$status"
         error = None
         try:
             self.executor.run(
-                ["sudo", "env", f"PYTHONPATH={self.config.project_root}", sys.executable,
+                ["sudo", "env", f"PYTHONPATH={self.config.project_root}", sys.executable, "-B",
                  "scripts/capture_runtime_observations.py", phase,
                  "--run-dir", str(context.run_dir), "--rootfs", str(context.execution_rootfs),
                  "--allow-external-rootfs"],
@@ -975,7 +975,12 @@ exit "$status"
         if "arm_cold" in runtime or "i386_cold" in runtime:
             from .arm_cold import observe
             arch = context.execution_plan.target.arch
-            replay = observe(context, runtime["rebuilt_input"], guest_exit_code)
+            source = runtime.get("flow_input") or runtime["rebuilt_input"]
+            replay = observe(context, source, guest_exit_code)
+            binding = runtime[arch + "_cold"]
+            if "tf_flow" in binding:
+                from .flow_pipeline import collect
+                execution["tf_flow"] = collect(context.run_dir, binding, replay, context.execution_plan.target.sha256)
             execution.update(cold_replay=replay, stdout=f"logs/{arch}-stdout",
                              stderr=f"logs/{arch}-stderr", timed_out=replay["timed_out"])
             if arch == "arm":

@@ -4,9 +4,11 @@
 
 #include <capstone/capstone.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /* Bounded value-sensitive shadow for pure leaf functions. A value is either
  * an immutable term plus an additive constant, a pointer relative to the
@@ -522,6 +524,8 @@ static struct {
     uint32_t entry, code_size, exit_pc, size, sp, base, path[TF_FLOW_MEMORY_STEPS];
     unsigned count;
     uint8_t input[TF_FLOW_MEMORY_BYTES], code[TF_FLOW_CODE];
+    FILE *report;
+    struct qemu_plugin_register *cpsr;
 } run;
 
 /* A longer call can outlive the independent ARM register observer. */
@@ -599,6 +603,7 @@ bool tf_scalar_configure(const qemu_info_t *info, const char *spec, bool flow) {
     run.buffers = run.argc = 0;
     run.extended = run.batch = false;
     run.flow = flow;
+    run.report = stderr;
     if (!info || info->system_emulation || !info->target_name || !spec) return false;
     run.thumb = !strcmp(info->target_name, "arm");
     if (!run.thumb && strcmp(info->target_name, "i386")) return false;
@@ -648,6 +653,7 @@ void tf_scalar_vcpu(unsigned cpu) {
             run.sp_valid = true;
             run.sp_handle = desc.handle;
         }
+        if (run.thumb && !g_ascii_strcasecmp(desc.name, "cpsr")) run.cpsr = desc.handle;
         if (run.flow && run.thumb && (!g_ascii_strcasecmp(desc.name, "lr") ||
                                       !g_ascii_strcasecmp(desc.name, "r14"))) {
             run.lr_valid = true;
@@ -687,7 +693,7 @@ static bool reg32(GByteArray *buf, struct qemu_plugin_register *reg, uint32_t *o
 static void capture_failure(const char *reason) {
     run.finished = true;
     if (run.buffers)
-        fprintf(stderr, "[DTA-MEM] {\"status\":\"%s\",\"buffers\":[],\"edges\":[]}\n", reason);
+        fprintf(run.report, "[DTA-MEM] {\"status\":\"%s\",\"buffers\":[],\"edges\":[]}\n", reason);
 }
 
 static bool snapshot(GByteArray *buf, uint8_t *dst) {
@@ -713,7 +719,11 @@ static const char *begin_call(GByteArray *buf) {
     if (!run.sp_valid || !run.value_valid || !reg32(buf, run.sp_handle, &run.sp) ||
         run.sp < stack || run.sp > UINT32_MAX-frame || (run.sp & 3)) return "stack";
     if (run.thumb) {
-        uint32_t lr;
+        uint32_t lr, cpsr;
+        /* The standalone observer has no separate ARM instruction monitor. */
+        if (run.report != stderr && (!run.cpsr || !reg32(buf, run.cpsr, &cpsr) ||
+            !(cpsr & (1u << 5)) || (cpsr & ((1u << 24) | (1u << 9)))))
+            return "unsupported_isa";
         if (!reg32(buf, run.value_handle, &values[0])) return "argument_register";
         for (unsigned i = 1; i < count; ++i)
             if (!run.arg_valid[i] || !reg32(buf, run.arg_handle[i], &values[i]))
@@ -783,7 +793,7 @@ static void end_call(GByteArray *buf) {
             .code_size = run.code_size, .size = run.size, .steps = run.count,
             .code = code, .input = input, .path = run.path,
             .buffers = run.buffers, .output = run.buffers ? final : NULL,
-            .argc = run.argc
+            .argc = run.argc, .report = run.report
         };
         memcpy(call.buffer, run.buffer, sizeof(call.buffer));
         memcpy(call.argv, run.argv, sizeof(call.argv));
@@ -841,4 +851,38 @@ void tf_scalar_step(unsigned cpu, uint32_t pc) {
         return;
     }
     run.path[run.count++] = pc;
+}
+
+/* Standalone observation keeps guest stderr intact on both architectures. */
+static void flow_cpu(qemu_plugin_id_t id, unsigned cpu) {
+    (void)id;
+    tf_scalar_vcpu(cpu);
+}
+
+static void flow_step(unsigned cpu, void *pc) {
+    tf_scalar_step(cpu, GPOINTER_TO_UINT(pc));
+}
+
+static void flow_translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
+    (void)id;
+    size_t count = qemu_plugin_tb_n_insns(tb);
+    for (size_t i = 0; i < count; ++i) {
+        struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
+        uint32_t pc = qemu_plugin_insn_vaddr(insn);
+        qemu_plugin_register_vcpu_insn_exec_cb(insn, flow_step, QEMU_PLUGIN_CB_R_REGS, GUINT_TO_POINTER(pc));
+    }
+}
+
+bool tf_flow_attach(qemu_plugin_id_t id, const char *descriptor) {
+    unsigned fd;
+    struct stat st;
+    if (!tf_scalar_enabled || !run.flow || !decimal(&descriptor, &fd) || *descriptor ||
+        fd < 3 || fd > 1023 || fstat(fd, &st) || !S_ISREG(st.st_mode)) return false;
+    int flags = fcntl(fd, F_GETFL);
+    if (flags < 0 || (flags & O_ACCMODE) == O_RDONLY) return false;
+    run.report = fdopen(fd, "w");
+    if (!run.report || setvbuf(run.report, NULL, _IONBF, 0)) return false;
+    TfQemuPluginCallbacks callbacks = {.vcpu_init = flow_cpu, .translate = flow_translate};
+    tf_qemu_register_callbacks(id, &callbacks);
+    return true;
 }

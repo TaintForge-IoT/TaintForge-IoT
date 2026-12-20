@@ -48,7 +48,10 @@ class ElfImage:
                 kind, offset, address, _, file_size, memory_size, flags, alignment = struct.unpack_from(self.order + "8I", self.data, at)
             else:
                 kind, flags, offset, address, _, file_size, memory_size, alignment = struct.unpack_from(self.order + "II6Q", self.data, at)
-            if offset + file_size > len(self.data):
+            # A sectionless ARM image ends at the last file-backed load.
+            # A BSS-only PT_LOAD has no file bytes to read at its aligned offset.
+            bss = kind == 1 and not file_size and memory_size and self.target.arch == "arm"
+            if not bss and offset + file_size > len(self.data):
                 raise ElfRuntimeError(f"ELF segment exceeds file bounds: {self.path}")
             self.segments.append(Segment(kind, flags, offset, address, file_size, memory_size, alignment))
 

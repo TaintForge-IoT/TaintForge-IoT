@@ -8287,7 +8287,14 @@ QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_
                                            char **argv) {
     const char scalar[] = "tf-scalar=";
     const char flow[] = "tf-flow=";
+    const char flow_fd[] = "tf-flow-fd=";
     bool use_flow = argc && g_str_has_prefix(argv[argc-1], flow);
+    for (int i = 0; i < argc; ++i) {
+        if (!g_str_has_prefix(argv[i], "tf-flow-fd")) continue;
+        if (i || argc != 2 || !use_flow || !g_str_has_prefix(argv[0], flow_fd) ||
+            !tf_scalar_configure(info, argv[1] + sizeof(flow) - 1, true)) return -1;
+        return tf_flow_attach(id, argv[0] + sizeof(flow_fd) - 1) ? 0 : -1;
+    }
     if (use_flow || (argc && g_str_has_prefix(argv[argc-1], scalar))) {
         const char *spec = argv[argc-1] + (use_flow ? sizeof(flow) : sizeof(scalar)) - 1;
         if (!tf_scalar_configure(info, spec, use_flow)) return -1;

@@ -196,10 +196,22 @@ class ExecutionBackendResolver:
                         if not config.get("coverage") or coverage_file != config["coverage_file"]:
                             raise ExecutionBackendError("invalid bound ARM coverage file")
                     manifest = arm_cold.verify_bundle(bundle, config["bundle_sha256"], arch=arch, threads=threaded)
-                    rebuilt = runtime.get("rebuilt_input", {})
+                    original = "flow_input" in runtime
+                    flow = "tf_flow" in config
+                    if (flow != ("flow_plugin" in manifest) or (original and not flow)
+                            or original == ("rebuilt_input" in runtime)):
+                        raise ExecutionBackendError("inconsistent cold execution profile")
+                    source = runtime["flow_input" if original else "rebuilt_input"]
+                    identity = "binary_sha256" if original else "rebuilt_sha256"
                     if (runtime.get("network_mode") != "none" or target.arch != arch
-                            or rebuilt.get("architecture") != arch or rebuilt.get("rebuilt_sha256") != target.sha256):
-                        raise ExecutionBackendError("cold execution requires the verified rebuilt ELF and offline profile")
+                            or source.get("architecture") != arch or source.get(identity) != target.sha256):
+                        raise ExecutionBackendError("cold execution requires a bound ELF and offline profile")
+                    if flow:
+                        from .flow_pipeline import checked_spec
+                        checked_spec(config["tf_flow"], host_binary)
+                        if (config.get("coverage") or "replay" not in source
+                                or config.get("plugin_sha256") != manifest["flow_plugin"]["sha256"]):
+                            raise ExecutionBackendError("invalid tf-flow binding")
                 else:
                     manifest = verify_bundle(bundle, config["bundle_sha256"])
                     if target.arch != "i386":

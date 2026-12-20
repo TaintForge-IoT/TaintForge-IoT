@@ -500,10 +500,20 @@ class EnvironmentSynthesisLoop:
             if _sha256_file(qemu_host) != qemu_digest:
                 raise SynthesisLoopError("bound QEMU executable was modified")
 
+        cold = None
         if binding.get("analyzer_bundle_path") is not None:
             from .unified_runtime import verify_bundle
             try:
-                verify_bundle(Path(binding["analyzer_bundle_path"]), binding["analyzer_bundle_sha256"])
+                bundle = Path(binding["analyzer_bundle_path"])
+                runtime = json.loads(template_runtime.read_bytes())
+                arch = binding["target_arch"]
+                cold = runtime.get(arch + "_cold")
+                if cold is None:
+                    verify_bundle(bundle, binding["analyzer_bundle_sha256"])
+                else:
+                    from . import arm_cold
+                    arm_cold.verify_bundle(bundle, binding["analyzer_bundle_sha256"], arch=arch,
+                                           threads=cold.get("coverage_threads", False))
             except (OSError, ValueError, RuntimeError) as exc:
                 raise SynthesisLoopError(f"bound analyzer runtime changed: {exc}") from exc
 
@@ -578,7 +588,7 @@ class EnvironmentSynthesisLoop:
                 "non-replay session contains an unexpected replay store binding"
             )
 
-        return {
+        report = {
             "session_id": manifest.session_id,
             "session_state": manifest.state.value,
             "stop_reason": manifest.stop_reason,
@@ -586,6 +596,13 @@ class EnvironmentSynthesisLoop:
             "binding_verified": True,
             "artifacts_verified": True,
         }
+        if cold is not None and "tf_flow" in cold and manifest.state == SessionState.COMPLETED:
+            from .flow_pipeline import verify_result
+            try:
+                report["tf_flow"] = verify_result(session, manifest.iterations[-1].index, runtime, binding)
+            except (OSError, KeyError, TypeError, ValueError, IndexError) as exc:
+                raise SynthesisLoopError(f"tf-flow observation failed verification: {exc}") from exc
+        return report
 
     def _open_or_initialize(
         self,

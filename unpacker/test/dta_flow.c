@@ -1553,7 +1553,7 @@ static void report_memory(const Engine *e, bool ok, const char *input, const cha
                                (unsigned)edge->value);
     }
     g_string_append(line, "]}");
-    fprintf(stderr, "%s\n", line->str);
+    fprintf(t->report, "%s\n", line->str);
     g_string_free(line, true);
     g_free(output);
 }
@@ -1914,7 +1914,7 @@ static void report_wide(const Engine *e, bool ok, const char *input, const char 
         if (member(e->witnessed, i))
             g_string_append_printf(line, "%s[%u,%u]", count++ ? "," : "", i, e->witness[i]);
     g_string_append(line, "]}");
-    fprintf(stderr, "%s\n", line->str);
+    fprintf(t->report, "%s\n", line->str);
     g_string_free(line, true);
 }
 
@@ -1982,7 +1982,7 @@ void tf_flow_report(const TfFlowCall *t) {
     else if (t->extended)
         report_wide(e, ok, input, code);
     else
-        fprintf(stderr,
+        fprintf(t->report,
             "[DTA-FLOW] {\"entry\":%u,\"pc\":%u,\"steps\":%u,\"value\":%u,"
             "\"input\":\"%s\",\"code\":\"%s\",\"status\":\"%s\",\"at\":%u,"
             "\"calls\":%u,\"depth\":%u,\"repeated\":%u,\"work\":%u,\"splits\":%u,"

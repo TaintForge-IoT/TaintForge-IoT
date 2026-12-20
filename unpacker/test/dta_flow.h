@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 enum {
     TF_FLOW_CODE = 4096,
@@ -46,6 +47,7 @@ typedef struct {
     const uint8_t *output;
     unsigned argc; /* zero retains the one-pointer-per-buffer convention */
     TfFlowArgument argv[TF_FLOW_BUFFERS];
+    FILE *report;
 } TfFlowCall;
 
 void tf_flow_report(const TfFlowCall *call);

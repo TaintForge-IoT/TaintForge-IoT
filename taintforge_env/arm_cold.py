@@ -28,7 +28,7 @@ TARGET = {"schema_version": 1, "goal_id": "cold_replay", "description": "Reprodu
                                     "field": "cold_replay.matched", "equals": True}]}
 
 
-def build_bundle(directory, selected, *, arch="arm"):
+def build_bundle(directory, selected, *, arch="arm", flow_plugin=None):
     if arch not in KINDS:
         raise ValueError("unsupported cold replay target")
     name = "qemu-" + arch
@@ -68,6 +68,9 @@ def build_bundle(directory, selected, *, arch="arm"):
     manifest = {"schema_version": 1, "kind": KINDS[arch], "host_arch": host, "target_arch": arch,
                 "qemu": relative, "loader": loader, "library_path": runtime["library_path"],
                 "files": sorted(files, key=lambda row: row["path"])}
+    if flow_plugin is not None:
+        from .flow_bundle import add_plugin
+        add_plugin(directory, manifest, flow_plugin)
     manifest["bundle_sha256"] = canonical_hash(manifest)
     write_json(directory / "bundle.json", manifest)
     return verify_bundle(directory, manifest["bundle_sha256"], arch=arch)
@@ -86,6 +89,9 @@ def verify_bundle(directory, expected, *, arch="arm", threads=False):
     libraries = manifest.get("library_path")
     if not isinstance(libraries, list) or any(":" in path or guest_path(path) != path for path in libraries):
         raise ValueError("invalid QEMU library search path")
+    if "flow_plugin" in manifest:
+        from .flow_bundle import verify_plugin
+        verify_plugin(directory, manifest, names)
     if threads and loader and not any(
             (PurePosixPath(path) / THREAD_UNWINDER).relative_to("/").as_posix() in names
             for path in libraries):
@@ -109,7 +115,9 @@ def sandbox_fragments(context, temporary):
     bundle = config / (arch + "_runtime")
     shutil.copytree(plan.analyzer_bundle_path, bundle, symlinks=True)
     manifest = verify_bundle(bundle, plan.analyzer_bundle_sha256, arch=arch, threads=plan.arm_coverage_threads)
-    replay = json.loads(context.template_runtime_path.read_bytes())["rebuilt_input"]["replay"]
+    runtime = json.loads(context.template_runtime_path.read_bytes())
+    replay = (runtime.get("flow_input") or runtime["rebuilt_input"])["replay"]
+    binding = runtime[arch + "_cold"]
     case = validate_cases([replay["case"]])[0]
     (config / f"{arch}-stdin.bin").write_bytes(base64.b64decode(case["stdin_base64"], validate=True))
     mount = shlex.quote(str(context.execution_rootfs / GUEST_TOOL_DIR.lstrip("/")))
@@ -122,6 +130,15 @@ def sandbox_fragments(context, temporary):
         libraries = ":".join(GUEST_TOOL_DIR + path for path in manifest["library_path"])
         command.extend([GUEST_TOOL_DIR + manifest["loader"], "--inhibit-cache", "--library-path", libraries])
     command.append(GUEST_TOOL_DIR + "/" + manifest["qemu"])
+    flow_redirect = ""
+    if "tf_flow" in binding:
+        from .flow_pipeline import FlowSpec, LOG, plugin_argument
+        plugin = manifest["flow_plugin"]
+        if plugin["sha256"] != binding["plugin_sha256"]:
+            raise ValueError("tf-flow bundle changed")
+        command.extend(["-plugin", plugin_argument(GUEST_TOOL_DIR + "/" + plugin["path"],
+                                                   FlowSpec(**binding["tf_flow"]))])
+        flow_redirect = " 4> " + shlex.quote(str(run / LOG))
     thread_export = ""
     if plan.arm_coverage_threads:
         from .arm_thread_coverage import sandbox_logs
@@ -146,7 +163,7 @@ def sandbox_fragments(context, temporary):
     redirect = shlex.quote('exec "$@" 2>"$0"')
     execution = (f'timeout --verbose --signal=TERM --kill-after=2s "$TIMEOUT_SECONDS" bash -c {redirect} {stderr} '
                  f'env -i {shlex.join(GUEST_ENV)} '
-                 f'"$CHROOT" "$ROOTFS" {shlex.join(command)} < {stdin} > {stdout} 2> {monitor}{log_redirect}')
+                 f'"$CHROOT" "$ROOTFS" {shlex.join(command)} < {stdin} > {stdout} 2> {monitor}{log_redirect}{flow_redirect}')
     execution += f'\nguest_status=$?\n{thread_export}cat {stdout}\ncat {stderr} >&2\ncat {monitor} >&2\n(exit "$guest_status")'
     return setup, cleanup, execution
 
@@ -197,8 +214,9 @@ def replay_result(rebuilt, observed, *, qemu_sha256, stdin_sha256, timed_out,
     arch = rebuilt.get("architecture", "arm")
     if arch not in KINDS or profile not in ("plain_qemu", "isolated_qemu"):
         raise ValueError("unknown replay profile")
+    identity = "binary_sha256" if rebuilt.get("source") == "original_elf" else "rebuilt_sha256"
     if any(not isinstance(value, str) or not re.fullmatch(r"[a-f0-9]{64}", value)
-           for value in (qemu_sha256, stdin_sha256, rebuilt["rebuilt_sha256"])):
+           for value in (qemu_sha256, stdin_sha256, rebuilt[identity])):
         raise ValueError("invalid replay identity")
     expected = replay["expected"]
     fields = {"returncode", "stdout_sha256", "stderr_sha256", "output_files"}
@@ -210,7 +228,7 @@ def replay_result(rebuilt, observed, *, qemu_sha256, stdin_sha256, timed_out,
     return {"schema_version": 1, "profile": profile, "architecture": arch, "argv0": replay.get("argv0"),
             "case_sha256": canonical_hash({"case": case, "argv0": replay.get("argv0")}),
             "matched": matched, "timed_out": timed_out, "case_id": case["id"], "observed": observed,
-            "expected": expected, "rebuilt_sha256": rebuilt["rebuilt_sha256"],
+            "expected": expected, identity: rebuilt[identity],
             "qemu_sha256": qemu_sha256, "stdin_sha256": stdin_sha256}
 
 
