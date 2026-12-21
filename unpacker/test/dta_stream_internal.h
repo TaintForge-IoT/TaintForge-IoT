@@ -19,6 +19,7 @@ typedef struct {
 } State;
 Tag tf_stream_load(uint32_t addr);
 void tf_stream_store(uint32_t addr, Tag value);
+void tf_stream_x86_condition(const State *s, const cs_insn *ins, void (*emit)(bool, Tag));
 bool tf_stream_x86(State *s, const cs_insn *ins);
 unsigned tf_stream_count_register(const cs_insn *ins);
 bool tf_stream_arm(State *s, const cs_insn *ins);

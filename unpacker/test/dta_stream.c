@@ -40,6 +40,9 @@ static struct {
     FILE *fd;
     GChecksum *in_hash, *out_hash;
     Tag outputs[OUTPUT];
+    GChecksum *trace; /* v2 only, independent of the selected input window */
+    unsigned window, branches, tagged_branches, selects, tagged_selects, accesses;
+    Tag branch_mask, select_mask;
     struct {uint32_t addr, size;} vec[VECTORS];
     unsigned count, capacity;
     uint8_t buffer[OUTPUT];
@@ -95,6 +98,48 @@ static bool passes(unsigned cc, uint32_t flags) {
     return cc >= 14 || (test[cc >> 1] != (bool)(cc & 1));
 }
 
+/* Conditions are measured at use. They do not become output labels. */
+static void condition(bool branch, Tag mask) {
+    if (branch) {
+        ++stream.branches;
+        stream.tagged_branches += mask != 0;
+        stream.branch_mask |= mask;
+    } else {
+        ++stream.selects;
+        stream.tagged_selects += mask != 0;
+        stream.select_mask |= mask;
+    }
+}
+
+static void record_condition(const cs_insn *ins, bool thumb, bool predicated) {
+    if (!stream.arm) {
+        tf_stream_x86_condition(&stream.state, ins, condition);
+        return;
+    }
+    const cs_arm *a = &ins->detail->arm;
+    if (ins->id == ARM_INS_CBZ || ins->id == ARM_INS_CBNZ) {
+        if (!a->op_count || a->operands[0].type != ARM_OP_REG ||
+            a->operands[0].reg < ARM_REG_R0 || a->operands[0].reg > ARM_REG_R7) {
+            fail("condition_register");
+            return;
+        }
+        Tag *r = stream.state.reg[a->operands[0].reg - ARM_REG_R0];
+        condition(true, r[0] | r[1] | r[2] | r[3]);
+    } else if (predicated || (thumb && ins->id == ARM_INS_B &&
+                              a->cc > ARM_CC_INVALID && a->cc < ARM_CC_AL)) {
+        bool branch = ins->id == ARM_INS_B || ins->id == ARM_INS_BL ||
+                      ins->id == ARM_INS_BX || ins->id == ARM_INS_BLX;
+        condition(branch, stream.state.flags);
+    }
+}
+
+/* Fixed fields, no host pointers, padding or source labels. */
+static void trace_record(uint8_t kind, uint32_t address, uint32_t detail) {
+    uint32_t words[] = {GUINT32_TO_LE(address), GUINT32_TO_LE(detail)};
+    g_checksum_update(stream.trace, &kind, 1);
+    g_checksum_update(stream.trace, (const guchar *)words, sizeof(words));
+}
+
 static void execute(unsigned cpu, void *userdata) {
     if (cpu || !stream.active || stream.failure) return;
     retire();
@@ -102,7 +147,8 @@ static void execute(unsigned cpu, void *userdata) {
     if (++stream.steps > MAX_STEPS) { fail("step_limit"); return; }
     Instruction *i = userdata;
     stream.state.nmem = 0;
-    bool thumb = false;
+    stream.accesses = 0;
+    bool thumb = false, predicated = false, taken = true;
     uint32_t flags = 0;
     if (stream.arm) {
         if (!stream.psr_found || !tf_qemu_read_register_exact(stream.psr, stream.scratch, 4)) {
@@ -113,19 +159,30 @@ static void execute(unsigned cpu, void *userdata) {
         if (thumb && stream.it) {
             unsigned cc = stream.it >> 4;
             stream.it = (stream.it & 7) ? ((stream.it & 0xe0) | ((stream.it << 1) & 31)) : 0;
-            if (!passes(cc, flags)) { ++stream.skipped; return; }
+            predicated = true;
+            taken = passes(cc, flags);
         }
         if (!thumb) {
             stream.it = 0;
             if (i->size != 4) { fail("arm_mode"); return; }
-            if (!passes(i->bytes[3] >> 4, flags)) { ++stream.skipped; return; }
+            predicated = (i->bytes[3] >> 4) < 14;
+            taken = passes(i->bytes[3] >> 4, flags);
         }
+    }
+    if (stream.trace) {
+        trace_record('I', i->pc, i->size | (thumb << 8) | (taken << 9));
+        g_checksum_update(stream.trace, i->bytes, i->size);
+    } else if (!taken) {
+        ++stream.skipped;
+        return;
     }
     if (!i->decoded[thumb] &&
         (!cs_disasm(stream.cs[thumb], i->bytes, i->size, i->pc, 1, &i->decoded[thumb]) ||
          i->decoded[thumb]->size != i->size)) {
         fail("decode"); return;
     }
+    if (stream.trace) record_condition(i->decoded[thumb], thumb, predicated);
+    if (!taken) { ++stream.skipped; return; }
     stream.last = i->decoded[thumb];
     if (thumb && stream.last->id == ARM_INS_IT) stream.it = i->bytes[0];
     if (stream.arm) {
@@ -133,6 +190,8 @@ static void execute(unsigned cpu, void *userdata) {
         stream.state.shift_known = n < 15 && (stream.gpr_mask & (1u << n)) &&
             tf_qemu_read_register_exact(stream.gpr[n],stream.scratch,4);
         if (stream.state.shift_known) stream.state.shift_count = stream.scratch->data[0];
+        if (stream.trace && n < 15)
+            trace_record('K', n, stream.state.shift_known ? stream.state.shift_count : 256u);
     }
 }
 
@@ -141,10 +200,23 @@ static void memory_event(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr
     if (cpu || !stream.active || stream.failure) return;
     State *s = &stream.state;
     unsigned shift = qemu_plugin_mem_size_shift(info);
-    if (!stream.last || s->nmem >= G_N_ELEMENTS(s->mem) || shift > 6 ||
+    /* QEMU may report an entire REP as one instruction. Drain complete
+     * iterations in order, preserving overlapping memory copies. */
+    if (stream.trace && !stream.arm && stream.last && s->nmem == G_N_ELEMENTS(s->mem)) {
+        const cs_x86 *x = &stream.last->detail->x86;
+        unsigned op = x->opcode[0];
+        if (x->prefix[0] == X86_PREFIX_REP &&
+            (op == 0xa4 || op == 0xa5 || op == 0xaa || op == 0xab || op == 0xac || op == 0xad)) {
+            if (!tf_stream_x86(s, stream.last)) { fail("rep_access"); return; }
+            s->nmem = 0;
+        }
+    }
+    if (!stream.last || ++stream.accesses > 2 * OUTPUT ||
+        s->nmem >= G_N_ELEMENTS(s->mem) || shift > 6 ||
         addr > UINT32_MAX - ((UINT64_C(1) << shift) - 1)) {
         fail("memory_event"); return;
     }
+    if (stream.trace) trace_record(qemu_plugin_mem_is_store(info) ? 'W' : 'R', addr, 1u << shift);
     s->mem[s->nmem++] = (Access){(uint32_t)addr, 1u << shift, qemu_plugin_mem_is_store(info)};
 }
 
@@ -241,18 +313,24 @@ static void leave_io(qemu_plugin_id_t id, unsigned cpu, int64_t num, int64_t ret
     (void)id; (void)num;
     if (cpu || stream.failure || !stream.pending) return;
     stream.pending = false;
+    if (stream.trace) {
+        trace_record(stream.source ? 'S' : stream.reading ? 'F' : 'O', num, ret);
+        for (unsigned i = 0; i < stream.count; ++i)
+            trace_record('V', stream.vec[i].addr, stream.vec[i].size);
+    }
     if (ret <= 0) return;
     if (ret > stream.capacity || ret > OUTPUT ||
-        (stream.source && ret > INPUT-stream.nread)) { fail("input_limit"); return; }
+        (stream.source && ret > (stream.trace ? OUTPUT : INPUT)-stream.nread)) { fail("input_limit"); return; }
     unsigned offset = 0;
     for (unsigned i=0; i<stream.count && offset < (unsigned)ret; ++i) {
         uint32_t base = stream.vec[i].addr;
         unsigned n = MIN(stream.vec[i].size,(unsigned)ret-offset);
         if (stream.source && !copy_bytes(base,stream.buffer+offset,n)) { fail("read_memory"); return; }
         for (unsigned j=0; j<n; ++j) {
-            if (stream.reading)
-                tf_stream_store(base+j,stream.source ? (Tag)1 << (stream.nread+offset+j) : 0);
-            else stream.outputs[stream.nwritten+offset+j] = tf_stream_load(base+j);
+            if (stream.reading) {
+                unsigned bit = stream.nread + offset + j - stream.window;
+                tf_stream_store(base+j, stream.source && bit < INPUT ? (Tag)1 << bit : 0);
+            } else stream.outputs[stream.nwritten+offset+j] = tf_stream_load(base+j);
         }
         offset += n;
     }
@@ -280,11 +358,11 @@ static void finish(qemu_plugin_id_t id, void *unused) {
     if (g_atomic_int_get(&stream.other_cpu)) fail("multiple_cpus");
     if (stream.pending) fail("incomplete_io");
     const char *status = stream.failure ? stream.failure : stream.unknown ? "partial" : "observed";
-    fprintf(stream.fd,"{\"version\":1,\"arch\":\"%s\",\"policy\":\"%s\",\"status\":\"%s\","
+    fprintf(stream.fd,"{\"version\":%d,\"arch\":\"%s\",\"policy\":\"%s\",\"status\":\"%s\","
             "\"stdin\":\"%s\",\"stdout\":\"%s\",\"consumed\":%u,\"produced\":%u,"
             "\"reads\":%u,\"writes\":%u,\"calls\":%u,\"across_calls\":%u,\"steps\":%u,"
             "\"unsupported\":%u,\"first\":\"%s\",\"skipped\":%u,\"labels\":[",
-            stream.arm?"arm":"i386",stream.state.address?"address":"data",status,
+            stream.trace ? 2 : 1, stream.arm?"arm":"i386",stream.state.address?"address":"data",status,
             g_checksum_get_string(stream.in_hash),g_checksum_get_string(stream.out_hash),
             stream.nread,stream.nwritten,stream.reads,stream.writes,stream.calls,stream.carried,
             stream.steps,stream.unknown,stream.unsupported,stream.skipped);
@@ -292,7 +370,19 @@ static void finish(qemu_plugin_id_t id, void *unused) {
         for (unsigned i=0; i<stream.nwritten; ++i)
             fprintf(stream.fd,"%s\"%016" PRIx64 "%016" PRIx64 "\"",i?",":"",
                     (uint64_t)(stream.outputs[i] >> 64), (uint64_t)stream.outputs[i]);
-    fputs("]}\n",stream.fd);
+    fputc(']', stream.fd);
+    if (stream.trace) {
+        fprintf(stream.fd, ",\"window\":%u,\"fingerprint\":\"%s\","
+                "\"branches\":%u,\"tagged_branches\":%u,\"branch_mask\":\"%016" PRIx64 "%016" PRIx64 "\","
+                "\"selects\":%u,\"tagged_selects\":%u,\"select_mask\":\"%016" PRIx64 "%016" PRIx64 "\"",
+                stream.window, g_checksum_get_string(stream.trace),
+                stream.branches, stream.tagged_branches,
+                (uint64_t)(stream.branch_mask >> 64), (uint64_t)stream.branch_mask,
+                stream.selects, stream.tagged_selects,
+                (uint64_t)(stream.select_mask >> 64), (uint64_t)stream.select_mask);
+        g_checksum_free(stream.trace);
+    }
+    fputs("}\n",stream.fd);
     fclose(stream.fd);
     g_byte_array_free(stream.scratch,true);
     g_checksum_free(stream.in_hash);
@@ -304,7 +394,7 @@ static void finish(qemu_plugin_id_t id, void *unused) {
 
 int tf_stream_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, char **argv) {
     const char *prefix = "tf-stream-fd=";
-    if (argc != 2 || !info || info->system_emulation || !info->target_name ||
+    if ((argc != 2 && argc != 3) || !info || info->system_emulation || !info->target_name ||
         !g_str_has_prefix(argv[0],prefix) || (strcmp(argv[1],"tf-stream=data") && strcmp(argv[1],"tf-stream=address")))
         return -1;
     stream.arm = !strcmp(info->target_name,"arm");
@@ -316,6 +406,15 @@ int tf_stream_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, ch
     struct stat st;
     if (*end || fd < 3 || fd > 1023 || fstat((int)fd,&st) || !S_ISREG(st.st_mode) ||
         st.st_size != 0 || (fcntl((int)fd,F_GETFL)&O_ACCMODE) == O_RDONLY) return -1;
+    if (argc == 3) {
+        const char *opt = "tf-window=";
+        if (!g_str_has_prefix(argv[2], opt)) return -1;
+        const char *number = argv[2] + strlen(opt);
+        if (!g_ascii_isdigit(*number)) return -1;
+        uint64_t window = g_ascii_strtoull(number, &end, 10);
+        if (*end || window >= OUTPUT || window % INPUT) return -1;
+        stream.window = window;
+    }
     stream.fd = fdopen((int)fd,"w");
     if (!stream.fd) return -1;
     stream.state.address = !strcmp(argv[1],"tf-stream=address");
@@ -325,6 +424,7 @@ int tf_stream_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, ch
             cs_option(stream.cs[j],CS_OPT_DETAIL,CS_OPT_ON) != CS_ERR_OK) return -1;
     }
     stream.scratch = g_byte_array_new();
+    if (argc == 3) stream.trace = g_checksum_new(G_CHECKSUM_SHA256);
     stream.in_hash = g_checksum_new(G_CHECKSUM_SHA256);
     stream.out_hash = g_checksum_new(G_CHECKSUM_SHA256);
     stream.pages = g_hash_table_new_full(g_direct_hash,g_direct_equal,NULL,g_free);

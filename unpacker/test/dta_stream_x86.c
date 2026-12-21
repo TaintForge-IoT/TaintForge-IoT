@@ -29,6 +29,32 @@ static Tag combine(const Tag *b, unsigned n) {
     return t;
 }
 
+/* CF survives INC/DEC, so predicates testing both CF and ZF need both slots. */
+static Tag predicate_flags(const State *s, unsigned id) {
+    switch (id) {
+    case X86_INS_JAE: case X86_INS_JB: case X86_INS_SETAE: case X86_INS_SETB:
+    case X86_INS_CMOVAE: case X86_INS_CMOVB:
+        return s->reg[CF][0];
+    case X86_INS_JA: case X86_INS_JBE: case X86_INS_SETA: case X86_INS_SETBE:
+    case X86_INS_CMOVA: case X86_INS_CMOVBE:
+        return s->flags | s->reg[CF][0];
+    default:
+        return s->flags;
+    }
+}
+
+void tf_stream_x86_condition(const State *s, const cs_insn *ins, void (*emit)(bool, Tag)) {
+    unsigned id = ins->id;
+    if (id == X86_INS_JCXZ || id == X86_INS_JECXZ) {
+        emit(true, combine(s->reg[CX], id == X86_INS_JCXZ ? 2 : 4));
+    } else if (id >= X86_INS_JAE && id <= X86_INS_JS && id != X86_INS_JMP) {
+        emit(true, predicate_flags(s, id));
+    } else if ((id >= X86_INS_SETAE && id <= X86_INS_SETS && id != X86_INS_SETSSBSY) ||
+               (id >= X86_INS_CMOVA && id <= X86_INS_CMOVS && ins->mnemonic[0] == 'c')) {
+        emit(false, predicate_flags(s, id));
+    }
+}
+
 static Tag all(Word w) { return combine(w.b, 4); }
 
 static void flags(State *s, Tag t) {
