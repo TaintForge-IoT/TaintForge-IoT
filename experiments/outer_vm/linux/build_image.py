@@ -34,7 +34,7 @@ def copy_sources(root, pipeline=False, *, fork_file=False):
         guest_files.update({"experiments/outer_vm/linux/fork_guest.py", "experiments/outer_vm/linux/fork_case.py"})
         names.update({"tests/phase2_fork_file.S", "taintforge_env/fork_file.py",
                       "unpacker/unpack.py", "unpacker/unpack_process.py", "unpacker/arm_image.py",
-                      "unpacker/mvp/ct_elf.py"})
+                      "unpacker/phase_timing.py", "unpacker/text_score.py", "unpacker/mvp/ct_elf.py"})
     names.update(guest_files)
     hashes = {}
     for name in sorted(names):

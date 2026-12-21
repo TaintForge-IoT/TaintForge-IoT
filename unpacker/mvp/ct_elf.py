@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import struct
 import tempfile
+from time import monotonic
 
 PAGE = 4096
 MAX_BYTES = 256 * 1024 * 1024
@@ -687,7 +688,7 @@ def _validate_zero_fill(report, regions, selected):
         raise CaptureError('INVALID_CAPTURE', 'Unbound or overlapping zero-fill mapping')
 
 
-def rebuild(report_path, dump_path, output):
+def rebuild(report_path, dump_path, output, *, timing=None):
     output = Path(output)
     report, regions = load_capture(report_path, dump_path)
     entry = integer(report['oep'], 'oep')
@@ -749,6 +750,7 @@ def rebuild(report_path, dump_path, output):
     if output.exists():
         raise CaptureError('OUTPUT_EXISTS', f'Refusing to overwrite {output}')
     output.parent.mkdir(parents=True, exist_ok=True)
+    write_start = monotonic()
     fd, temporary = tempfile.mkstemp(prefix=output.name + '.', dir=output.parent)
     tls_receipt = None
     try:
@@ -762,6 +764,8 @@ def rebuild(report_path, dump_path, output):
             stream.flush()
             os.fsync(stream.fileno())
         os.chmod(temporary, 0o755)
+        if timing is not None:
+            timing.elf_write_seconds = monotonic() - write_start
         verified = read_elf(temporary, allow_tls=tls is not None)
         if verified.get('tls') != tls:
             raise CaptureError('REBUILD_MISMATCH', 'Rebuilt PT_TLS differs from the capture')

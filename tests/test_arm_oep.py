@@ -64,13 +64,23 @@ class ArmOepStoreTests(unittest.TestCase):
                                      capture_output=True, timeout=20)
                 self.assertEqual(run.returncode, code, run.stdout + run.stderr)
                 summary = json.loads((output / "summary.json").read_bytes())
+                timings = summary["timings"]
+                self.assertIsNone(summary["text_score"]["score"])
+                marks = timings["plugin_elapsed_seconds"]
+                self.assertLessEqual(marks["oep_observed"], marks["oep_selected"])
                 if name == "small":
                     self.assertEqual(summary["reason"], "ARM_IMAGE_UNAVAILABLE")
+                    self.assertNotIn("image_captured", marks)
+                    self.assertEqual(timings["failed_stage"], "verify_capture")
                     self.assertFalse((output / "rebuilt.elf").exists())
                 else:
                     replay = json.loads((output / "runs/case-000/rebuilt/0/result.json").read_bytes())
                     self.assertEqual(replay["returncode"], 42)
+                    self.assertIsNotNone(timings["elf_write_seconds"])
+                    self.assertIn("image_captured", marks)
                     if name == "blind":
+                        self.assertAlmostEqual(sum(timings["stage_seconds"].values()), timings["total_seconds"])
+                        self.assertEqual(set(timings["replay_process_seconds"]), {"packed", "rebuilt"})
                         self.assertEqual(summary["status"], "PASS_WITH_ARM32_IMAGE_AND_SELECTED_CASE_EQUIVALENCE")
                         self.assertIsNone(summary["original_program_headers_recovered"])
                         self.assertEqual(summary["compared_artifacts"], ["packed", "rebuilt"])

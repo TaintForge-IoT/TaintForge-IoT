@@ -30,6 +30,8 @@ if str(PROJECT) not in sys.path:
 from taintforge_env.elf_runtime import ElfImage
 from taintforge_env.elf_target import ElfTargetError
 from unpacker import arm_image
+from unpacker.phase_timing import PhaseTiming
+from unpacker.text_score import text_score
 from taintforge_env.phase1_runtime import Phase1Run, Phase1Runtime, Phase1RuntimeError
 
 try:
@@ -177,9 +179,9 @@ def _validate_stream(run, follow_fork=False):
     return events, verification
 
 
-def validate_capture(run):
+def validate_capture(run, timing=None):
     events, verification = _validate_stream(run)
-    report, regions = validate_candidate_image(run, events)
+    report, regions = validate_candidate_image(run, events, timing=timing)
     return report, regions, verification
 
 
@@ -189,7 +191,7 @@ def private_fork_transition(fork):
              (fork['syscall_nr'] == 120 and (fork['clone_flags'] & ~0x01200000) == 17)))
 
 
-def select_fork_capture(parent, captured_process, receipt_path):
+def select_fork_capture(parent, captured_process, receipt_path, timing=None):
     parent_events, parent_check = _validate_stream(parent, follow_fork=True)
     streams = [('parent', parent, parent_events, parent_check)]
     directory = parent.directory / 'child'
@@ -231,7 +233,8 @@ def select_fork_capture(parent, captured_process, receipt_path):
     require(bool(available), 'NO_PROCESS_CAPTURE', 'No process produced a candidate-entry image')
     require(len(available) == 1, 'AMBIGUOUS_PROCESS_CAPTURE', 'Both processes produced a candidate-entry image')
     role, run, events, verification = available[0]
-    report, regions = validate_candidate_image(run, events)
+    report, regions = validate_candidate_image(run, events, timing=timing,
+                                               origin=parent_events[0].get('monotonic_us'))
     receipt.update(selected_role=role, selected_directory=str(run.directory.relative_to(parent.directory.parent)),
                    selected_instance=run.analysis_instance_id)
     if role == 'child':
@@ -252,7 +255,7 @@ def select_fork_capture(parent, captured_process, receipt_path):
     return run, report, regions, verification, receipt, [s[1] for s in streams]
 
 
-def validate_candidate_image(run, events, *, trace_archive=False):
+def validate_candidate_image(run, events, *, trace_archive=False, timing=None, origin=None):
     """Check the selected candidate's identity, bytes and event chain."""
     try:
         report, regions = ct_elf.load_capture(run.paths['report'], run.paths['dump'])
@@ -308,6 +311,9 @@ def validate_candidate_image(run, events, *, trace_archive=False):
             and captured[0]['data'].get('capture_trace_seq') == sequence
             and captured[0]['data'].get('bytes') == run.paths['dump'].stat().st_size,
             'INVALID_CAPTURE', 'Candidate capture event does not identify the retained image')
+    if timing is not None:
+        start = events[0].get('monotonic_us') if origin is None else origin
+        timing.i386(start, observed[0], captured[0], selected[-1])
     return report, regions
 
 
@@ -341,6 +347,8 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
     output = Path(output).resolve()
     output.mkdir(parents=True, exist_ok=False)
     scope = SCOPE
+    timing = PhaseTiming()
+    score = dict(score=None, reason='no reference' if oracle is None else 'comparison not reached')
     try:
         require(type(timeout) in (int, float) and math.isfinite(timeout) and 0 < timeout <= 300,
                 'INVALID_BUDGET', 'Timeout must be positive and at most 300 seconds')
@@ -385,11 +393,11 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             host_runtime_trusted=True, control_channel_protection='unverified'))
         sources = output / 'source'
         sources.mkdir()
-        source_files = (ROOT / 'unpack.py', ROOT / 'unpack_process.py',
-                        ROOT / 'mvp/ct_elf.py', PROJECT / 'taintforge_env/phase1_runtime.py')
+        source_files = (ROOT / 'unpack.py', ROOT / 'unpack_process.py', ROOT / 'phase_timing.py', ROOT / 'text_score.py',
+                        ROOT / 'mvp/ct_elf.py', PROJECT / 'taintforge_env/phase1_runtime.py',
+                        PROJECT / 'taintforge_env/elf_runtime.py', PROJECT / 'taintforge_env/elf_target.py')
         if arm:
-            source_files += (ROOT / 'arm_image.py', PROJECT / 'taintforge_env/elf_runtime.py',
-                             PROJECT / 'taintforge_env/elf_target.py')
+            source_files += (ROOT / 'arm_image.py',)
         if diagnose_mappings:
             source_files += (ROOT / 'unpack_mapping.py',)
         source_hashes = {}
@@ -402,7 +410,7 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
         rebuilt = output / 'rebuilt.elf'
         if arm:
             report, reconstruction, evidence_paths, first_replay, family = arm_image.capture(
-                copied, output, qemu, runtime.plugin, argv0, cases[0], capture_bytes,
+                copied, output, qemu, runtime.plugin, argv0, cases[0], capture_bytes, timing=timing,
                 timeout=timeout, rss_limit_mib=rss_limit_mib, environment=environment, follow_fork=follow_fork)
             entry_fields = dict(architecture='arm', isa=report['isa'], entry=int(report['selected_oep'], 16),
                                 runtime_pc=int(report['runtime_pc'], 16), capture_trace_seq=report['exec_seq'],
@@ -434,21 +442,31 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             option = run.plugin_argument(ir=False, extra=extras)
             command = [str(qemu), '-plugin', option, '-0', argv0, str(copied), *cases[0]['argv']]
             print('capture: new packed-ELF run; automatic candidate selection', flush=True)
+            timing.enter('capture')
             captured_process = run_process(command, cases[0], output / 'capture-process',
                 timeout=timeout, file_limit=64 * 1024**2, rss_limit_mib=rss_limit_mib,
                 environment=environment, wait_for_group=follow_fork)
+            timing.captured(captured_process)
+            if captured_process['timed_out'] or captured_process['rss_limit_hit']:
+                try:
+                    timing.partial(run.events(final=False))
+                except (OSError, ValueError, Phase1RuntimeError):
+                    pass  # The failure verdict does not depend on a readable event prefix.
             save(output / 'capture-process.json', captured_process)
             require(compare_results([captured_process]), 'CAPTURE_PROCESS_FAILED',
                     'Capture run signaled, timed out or exceeded a resource budget')
+            timing.enter('verify_capture')
             family = None
             if follow_fork:
                 run, report, regions, verification, family, process_runs = select_fork_capture(
-                    run, captured_process, output / 'process-capture.json')
+                    run, captured_process, output / 'process-capture.json', timing=timing)
             else:
                 process_runs = [run]
-                report, regions, verification = validate_capture(run)
+                report, regions, verification = validate_capture(run, timing=timing)
             save(output / 'capture-verification.json', verification)
-            reconstruction = ct_elf.rebuild(run.paths['report'], run.paths['dump'], rebuilt)
+            timing.enter('rebuild')
+            reconstruction = ct_elf.rebuild(run.paths['report'], run.paths['dump'], rebuilt, timing=timing)
+            timing.enter('verify_image')
             save(output / 'rebuild.json', reconstruction)
             evidence_paths = [path for process in process_runs for path in process.paths.values() if path.is_file()]
             entry_fields = dict(entry=ct_elf.integer(report['oep'], 'oep'),
@@ -467,7 +485,9 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
         oracle_receipt = None
         # No original ELF is examined until after reconstruction from observed RAM.
         if oracle is not None:
+            timing.enter('oracle')
             original = regular(oracle, MAX_INPUT_ELF, 'Original comparison oracle')
+            score = text_score(original, rebuilt)
             if arm:
                 try:
                     entry = arm_image.check_reference(report, original)
@@ -507,6 +527,7 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             artifact_hashes['original'] = original_sha
             require(file_digest(oracle_copy) == artifact_hashes['original'],
                     'IDENTITY_CHANGED', 'Copied original differs from its oracle identity')
+        timing.enter('replay')
         comparisons = []
         for index, case in enumerate(cases):
             row = {'id': case['id'], 'executions': {}, 'matched': False}
@@ -533,6 +554,7 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                         result = first_replay
                     else:
                         result = execute(command, case, directory, **limits)
+                        timing.replay(name, result)
                     executions.append(result)
                     results.append(result)
                     save(output / 'comparisons.json', comparisons)
@@ -566,6 +588,7 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
             row['matched'] = True
             save(output / 'comparisons.json', comparisons)
             print('unpack: matched ' + case['id'], flush=True)
+        timing.enter('finalize')
         require(file_digest(copied) == packed_sha256 and file_digest(packed) == packed_sha256,
                 'IDENTITY_CHANGED', 'Packed input changed during execution')
         require(all(file_digest(path) == artifact_hashes[name] for name, path in artifacts.items()),
@@ -605,11 +628,14 @@ def unpack_sample(packed, output, *, qemu, plugin, cases, oracle=None, timeout=1
                 save(output / 'process-capture.json', family)
             summary['process_capture'] = family
             summary['comparison_fields'].append('process_exits')
+        summary.update(text_score=score, timings=timing.finish())
         save(output / 'summary.json', summary)
         return summary
     except (UnpackError, ct_elf.CaptureError, ElfTargetError, Phase1RuntimeError, OSError, ValueError,
             KeyError, TypeError, subprocess.SubprocessError) as error:
-        save(output / 'summary.json', _failure(error, scope))
+        failure = _failure(error, scope)
+        failure.update(text_score=score, timings=timing.finish(failed=True))
+        save(output / 'summary.json', failure)
         raise
 
 

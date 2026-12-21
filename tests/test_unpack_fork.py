@@ -282,6 +282,32 @@ class ForkCapture(unittest.TestCase):
         self.assertIsNone(summary['process_capture']['fork'])
         self.assertTrue(read(out / 'oracle.json')['complete_exact_match'])
         self.assertTrue(read(out / 'oracle.json')['entry_exact'])
+        self.assertEqual(summary['text_score']['score'], 1.0)
+        timings = summary['timings']
+        self.assertAlmostEqual(sum(timings['stage_seconds'].values()), timings['total_seconds'])
+        self.assertLessEqual(timings['elf_write_seconds'], timings['stage_seconds']['rebuild'])
+        marks = timings['plugin_elapsed_seconds']
+        self.assertLessEqual(marks['oep_observed'], marks['image_captured'])
+        self.assertLessEqual(marks['image_captured'], marks['oep_selected'])
+        self.assertEqual(set(timings['replay_process_seconds']), {'original', 'packed', 'rebuilt'})
+
+    def test_partial_text_does_not_weaken_reference_check(self):
+        corpus = Path(__file__).resolve().parents[1] / 'unpacker/mvp/corpus'
+        out = self.root / self._testMethodName
+        reference = out.with_suffix('.elf')
+        image = unpack.ElfImage(corpus / 'jsmn.original')
+        original = unpack.text_score(image.path, image.path)
+        changed = bytearray(image.data)
+        changed[image.offset_for(int(original['address'], 16), 1)] ^= 1
+        reference.write_bytes(changed)
+        with self.assertRaises(unpack.UnpackError) as raised:
+            unpack.unpack_sample(corpus / 'jsmn.upx', out, qemu=self.qemu, plugin=self.plugin,
+                                 oracle=reference, cases=[{'id': 'json', 'stdin_base64': 'e30K'}])
+        self.assertEqual(raised.exception.reason, 'REFERENCE_IMAGE_MISMATCH')
+        summary = read(out / 'summary.json')
+        self.assertEqual(summary['timings']['failed_stage'], 'oracle')
+        self.assertEqual(summary['text_score']['unequal_bytes'], 1)
+        self.assertEqual(summary['text_score']['equal_bytes'], original['expected_bytes'] - 1)
 
     def test_single_process_in_fork_profile(self):
         summary = self.capture('NO_FORK')

@@ -169,15 +169,23 @@ def _capture(args, output):
 
 
 def _reference(args, output):
-    _, packed, report, regions = _capture_inputs(args)
+    directory, packed, report, regions = _capture_inputs(args)
     # The original is first opened only after capture geometry/identity checks.
-    original = reference_image(_required(args, 'original', maximum=unpack.MAX_INPUT_ELF))
+    path = _required(args, 'original', maximum=unpack.MAX_INPUT_ELF)
+    original = reference_image(path)
+    try:
+        rebuilt = checked(directory / 'rebuilt.elf', maximum=64 * 1024**2)
+    except (OSError, ValueError):
+        score = dict(score=None, reason='no regular rebuilt ELF')
+    else:
+        score = unpack.text_score(path, rebuilt)
     target = ct_elf.integer(report['oep'], 'candidate entry')
     oracle = ct_elf.code_oracle(regions, target, original)
     success = oracle['entry_exact'] is True and oracle['complete_exact_match'] is True
     output.mkdir(parents=True)
     return dict(status='PASS_REFERENCE_ENTRY_AND_CODE_MATCH' if success else
                 'REFERENCE_ENTRY_OR_CODE_MISMATCH', success=success, oracle=oracle,
+                text_score=score,
                 packed_sha256=digest(packed), original_sha256=original['sha256'], target=target,
                 reference_TLS_metadata_only=original['TLS_metadata_present'],
                 original_read_after_capture=True, original_used_as_reconstruction_input=False,

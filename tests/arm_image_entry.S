@@ -157,7 +157,11 @@ main_thread_exit:
     cmp r0, #0x5a
     moveq r0, #77
     movne r0, #42
+.if SCENARIO == 11
+    mov r7, #248                     /* keep the parent's verdict if the early worker exits last */
+.else
     mov r7, #1
+.endif
     svc #0
 .if SCENARIO >= 10
 thread_failed:

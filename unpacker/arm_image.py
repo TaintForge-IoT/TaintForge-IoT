@@ -5,6 +5,7 @@ from pathlib import Path
 
 from taintforge_env.elf_runtime import ElfImage
 from taintforge_env.phase1_runtime import read_json
+from unpacker.phase_timing import PhaseTiming
 from unpacker.unpack_process import (UnpackError, compare_results, run_fork_replay, run_observed_process,
                                     run_process, save)
 
@@ -207,7 +208,8 @@ def capture_metadata(report, image, packed, budget):
     return verification, reconstruction
 
 
-def capture(packed, output, qemu, plugin, argv0, case, budget, *, follow_fork=False, **limits):
+def capture(packed, output, qemu, plugin, argv0, case, budget, *, follow_fork=False, timing=None, **limits):
+    timing = timing or PhaseTiming()
     directory = output / "capture"
     directory.mkdir()
     report_path = directory / "arm-oep.json"
@@ -219,11 +221,13 @@ def capture(packed, output, qemu, plugin, argv0, case, budget, *, follow_fork=Fa
     argument = ",".join(part.replace(",", ",,") for part in options)
     command = [str(qemu), "-0", argv0, str(packed), *case["argv"]]
     family = None
+    timing.enter('capture')
     evidence_paths = [report_path]
     if follow_fork:
         result = run_observed_process(command, case, output / 'capture-process',
             plugin_option=argument + ',tf-arm-follow-fork=', file_limit=64 * 1024**2,
             output_limit=OUTPUT_LIMIT, **limits)
+        timing.captured(result)
         save(output / 'capture-process.json', result)
         report, observed, family, evidence_paths = _select_process(report_path, observed, result)
         result['payload_role'] = family['selected_role']
@@ -231,11 +235,14 @@ def capture(packed, output, qemu, plugin, argv0, case, budget, *, follow_fork=Fa
     else:
         command[1:1] = ['-plugin', argument]
         result = run_guest(command, case, output / "capture-process", **limits)
+        timing.captured(result)
     save(output / "capture-process.json", result)
     if not compare_results([result]) or not report_path.is_file():
         raise UnpackError("ARM_CAPTURE_FAILED", "Capture failed; inspect capture-process/stderr and capture-process.json")
+    timing.enter('verify_capture')
     if not follow_fork:
         report = read_json(report_path, 64 * 1024)
+    timing.arm(report)
     if report.get("status") != "selected":
         raise UnpackError("ARM_OEP_UNAVAILABLE", f"ARM detector status: {report.get('status')}")
     if report.get("image_status") != "rebuilt":
@@ -247,6 +254,7 @@ def capture(packed, output, qemu, plugin, argv0, case, budget, *, follow_fork=Fa
     save(output / "rebuild.json", reconstruction)
     if follow_fork:
         os.link(observed, rebuilt)
+    timing.enter('replay')
     first_dir = output / "runs" / "case-000" / "rebuilt" / "0"
     command = [str(qemu), "-0", argv0, str(rebuilt), *case["argv"]]
     if follow_fork:
@@ -254,6 +262,8 @@ def capture(packed, output, qemu, plugin, argv0, case, budget, *, follow_fork=Fa
                                  file_limit=64 * 1024**2, output_limit=OUTPUT_LIMIT, **limits)
     else:
         replay = run_guest(command, case, first_dir, **limits)
+    timing.replay('rebuilt', replay)
     if not compare_results([result, replay]):
         raise UnpackError("SELECTED_CASE_MISMATCH", "Capture and first standalone replay differ on " + case["id"])
+    timing.enter('verify_image')
     return report, reconstruction, evidence_paths, replay, family

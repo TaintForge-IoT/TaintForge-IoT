@@ -225,6 +225,7 @@ def audit_capture(corpus, prior, output, *, qemu, qemu_include, repetitions=3,
     input_paths = [plain(path) for path in (qemu, include / 'qemu-plugin.h', ROOT / 'capture_audit.py',
                  ROOT / 'external_worker.py', ROOT / 'external_eval.py', ROOT / 'external_process.py',
                  ROOT / 'unpack.py', ROOT / 'unpack_process.py', ROOT / 'mvp/ct_elf.py',
+                 ROOT / 'phase_timing.py', ROOT / 'text_score.py',
                  ROOT.parent / 'taintforge_env/phase1_runtime.py')]
     output = plain(output)
     require(not output.exists() and all(not output.is_relative_to(Path(name)) and

@@ -272,6 +272,7 @@ def evaluate(manifest, output, *, qemu, qemu_include, guest_timeout=30,
             (qemu_include/'qemu-plugin.h').is_file(), 'QEMU executable and matching SDK are required')
     pins.update({str(qemu): digest(qemu), str(qemu_include/'qemu-plugin.h'): digest(qemu_include/'qemu-plugin.h')})
     for path in [*ROOT.glob('external_*.py'), ROOT/'unpack.py', ROOT/'unpack_proof.py',
+                 ROOT/'phase_timing.py', ROOT/'text_score.py',
                  ROOT/'unpack_audit.py', ROOT/'unpack_smt.py', ROOT/'oep_smt.py',
                  ROOT/'oep_schedule.py', ROOT/'mvp/ct_elf.py', ROOT/'rep_callbacks.py',
                  ROOT/'mvp/run_rep_audit.py', ROOT/'mvp/rep_fixtures.py',

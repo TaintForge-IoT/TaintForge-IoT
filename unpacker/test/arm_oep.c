@@ -82,6 +82,7 @@ static uint64_t fork_seq;
 static int64_t fork_syscall;
 static char *report_path;
 static Candidate selected;
+static gint64 started_us, observed_us, captured_us;
 static bool ambiguous;
 static unsigned handoffs;
 static char *image_path;
@@ -426,7 +427,11 @@ static void consider(uint32_t pc, unsigned size, bool original_mapping) {
                           ((selected.cpsr ^ c.cpsr) & 32))) ambiguous = true;
     if (!selected.size) {
         selected = c;
-        if (image_path) image_status = capture_image(&c);
+        if (image_path) {
+            observed_us = g_get_monotonic_time();
+            image_status = capture_image(&c);
+            captured_us = g_get_monotonic_time();
+        }
     }
 }
 
@@ -712,6 +717,7 @@ static void finish(qemu_plugin_id_t id, void *data) {
     bool incomplete = state == UNSUPPORTED || state == THREAD_PENDING || g_atomic_int_get(&pending_clone3);
     const char *status = incomplete ? "unsupported_profile" :
                          ambiguous ? "ambiguous" : selected.saw_successor ? "selected" : "no_candidate";
+    gint64 decision_us = g_get_monotonic_time();
     fprintf(report, "{\"schema_version\":1,\"status\":\"%s\",\"handoffs_checked\":%u,"
                     "\"selected_oep\":", status, handoffs);
     if (strcmp(status, "selected")) {
@@ -755,7 +761,18 @@ static void finish(qemu_plugin_id_t id, void *data) {
     }
     if (image_path) {
         if (strcmp(status, "selected")) image_status = "no_selected_oep";
-        else if (image_bytes) image_status = publish_image();
+        else {
+            fprintf(report, ",\"timing_us\":{\"oep_observed\":%" G_GINT64_FORMAT
+                    ",\"oep_selected\":%" G_GINT64_FORMAT,
+                    observed_us - started_us, decision_us - started_us);
+            if (image_bytes) {
+                gint64 start = g_get_monotonic_time();
+                image_status = publish_image();
+                fprintf(report, ",\"image_captured\":%" G_GINT64_FORMAT ",\"elf_write\":%" G_GINT64_FORMAT,
+                        captured_us - started_us, g_get_monotonic_time() - start);
+            }
+            fputc('}', report);
+        }
         fprintf(report, ",\"image_status\":\"%s\"", image_status);
         if (strcmp(image_status, "rebuilt") == 0) {
             fprintf(report, ",\"image_size\":%zu,\"load_count\":%zu,\"bss_bytes\":%zu",
@@ -805,6 +822,7 @@ int tf_arm_oep_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, c
     }
     if (!info || !info->target_name || info->system_emulation || strcmp(info->target_name, "arm") ||
         !output || !*output || (image && !*image)) return -1;
+    started_us = g_get_monotonic_time();
     owner = root_pid = getpid();
     if (fork_channel >= 0) {
         if (!tf_process_event(fork_channel, 'S', 0, 0)) return -1;
