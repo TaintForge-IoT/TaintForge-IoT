@@ -66,7 +66,7 @@ typedef struct {
     unsigned depth, step, it;
     Set live, moved;
     bool alternate, returned;
-    int direction; /* zero until an explicit CLD or STD */
+    int direction; /* zero if unknown, +1 forward, -1 backward */
 } State;
 
 typedef struct {
@@ -383,6 +383,7 @@ static int xcond(unsigned id) {
     case X86_INS_JL:
         return 11;
     case X86_INS_JG:
+    case X86_INS_SETG:
         return 12;
     case X86_INS_JLE:
         return 13;
@@ -796,12 +797,12 @@ static bool xwrite(Engine *e, State *s, const cs_x86_op *o, Word v) {
 /* Linux i386 flat-address string instructions. A REP callback covers
  * the complete instruction. Execute in architectural order so that a
  * later iteration observes any aliases written by an earlier one. */
-static bool xrepeat(Engine *e, State *s, uint8_t opcode) {
+static bool xstring(Engine *e, State *s, uint8_t opcode, bool rep) {
     bool copy = opcode == 0xa4 || opcode == 0xa5;
-    if ((!copy && opcode != 0xaa && opcode != 0xab) || !fixed(s->reg[1]))
+    if ((!copy && opcode != 0xaa && opcode != 0xab) || (rep && !fixed(s->reg[1])))
         return false;
     unsigned width = (opcode & 1) ? 4 : 1;
-    unsigned n = s->reg[1].bits;
+    unsigned n = rep ? s->reg[1].bits : 1;
     if (!n)
         return true;
     if (!s->direction || !fixed(s->reg[7]) || (copy && !fixed(s->reg[6])))
@@ -820,7 +821,8 @@ static bool xrepeat(Engine *e, State *s, uint8_t opcode) {
             s->reg[6].bits += step;
         s->reg[7].bits += step;
     }
-    s->reg[1] = scalar(0);
+    if (rep)
+        s->reg[1] = scalar(0);
     return true;
 }
 
@@ -836,7 +838,9 @@ static bool xstep(Engine *e, State *s, const cs_insn *ins) {
         return true;
     }
     if (s->mem && ins->size == 2 && ins->bytes[0] == 0xf3)
-        return xrepeat(e, s, ins->bytes[1]);
+        return xstring(e, s, ins->bytes[1], true);
+    if (s->mem && ins->size == 1 && ins->bytes[0] == 0xa4)
+        return xstring(e, s, ins->bytes[0], false);
     if (s->mem && id == X86_INS_MOV && n == 2 && o[0].type == X86_OP_MEM &&
         o[0].size == 2 && o[1].type == X86_OP_REG && o[1].size == 2 &&
         x->addr_size == 4 && !x->prefix[0] && !x->prefix[1] && !x->prefix[3]) {
@@ -846,7 +850,14 @@ static bool xstep(Engine *e, State *s, const cs_insn *ins) {
                 o[1].reg == X86_REG_SI ? 6 : o[1].reg == X86_REG_DI ? 7 : -1;
         return r >= 0 && xwrite(e, s, o, s->reg[r]);
     }
-    if (x->addr_size != 4 || x->prefix[0] || x->prefix[1] || x->prefix[2] || x->prefix[3])
+    if (x->addr_size != 4 || x->prefix[0] || x->prefix[2] || x->prefix[3])
+        return false;
+    /* A CS override on identity LEA padding does not access memory. */
+    if (id == X86_INS_LEA && n == 2 && (!x->prefix[1] || x->prefix[1] == X86_PREFIX_CS) &&
+        o->type == X86_OP_REG && o->size == 4 && o[1].type == X86_OP_MEM &&
+        o[1].mem.base == o->reg && o[1].mem.index == X86_REG_INVALID && !o[1].mem.disp)
+        return true;
+    if (x->prefix[1])
         return false;
     if (id == X86_INS_RET && !n) {
         Word pc = pop(e, s);
@@ -928,19 +939,17 @@ static bool xstep(Engine *e, State *s, const cs_insn *ins) {
     bool inc = id == X86_INS_INC || id == X86_INS_DEC;
     if (n != (inc ? 1u : 2u) || (o->size != 1 && o->size != 4))
         return false;
-    if (id == X86_INS_LEA) {
-        if (o->type == X86_OP_REG && o[1].type == X86_OP_MEM && o[1].mem.base == o->reg &&
-            o[1].mem.index == X86_REG_INVALID && o[1].mem.disp == 0)
-            return true;
+    if (id == X86_INS_LEA)
         return xwrite(e, s, o, xaddr(e, s, o + 1));
-    }
     if (id == X86_INS_XOR && o->type == X86_OP_REG && o[1].type == X86_OP_REG &&
         o->reg == o[1].reg) {
         s->flags = scalar(Z);
         return xwrite(e, s, o, scalar(0));
     }
     Word b = inc ? scalar(1) : xread(e, s, o + 1);
-    if (id == X86_INS_MOV || (id == X86_INS_MOVZX && o[1].size == 1))
+    if (id == X86_INS_MOVSX && o->size == 4 && o[1].size == 1)
+        return xwrite(e, s, o, extend(e, b));
+    if (id == X86_INS_MOV || id == X86_INS_CMOVB || (id == X86_INS_MOVZX && o[1].size == 1))
         return xwrite(e, s, o, b);
     Word a = xread(e, s, o);
     Binary op;
@@ -1092,14 +1101,14 @@ static bool astep(Engine *e, State *s, const cs_insn *ins, bool predicated) {
         return arm_transfer(e, s, a, true, id == ARM_INS_STRD);
     if (s->mem && (id == ARM_INS_LDM || id == ARM_INS_STM))
         return arm_transfer(e, s, a, false, id == ARM_INS_STM);
-    /* Thumb-2 POP {pc} can be decoded as LDR.W pc,[sp],#4. */
+    /* A single-register Thumb-2 POP can decode as LDR.W Rt,[sp],#4. */
     if (id == ARM_INS_LDR && n == 3 && a->writeback &&
-        o[0].type == ARM_OP_REG && o[0].reg == ARM_REG_PC &&
+        o[0].type == ARM_OP_REG &&
         o[1].type == ARM_OP_MEM && o[1].mem.base == ARM_REG_SP &&
         o[1].mem.index == ARM_REG_INVALID && !o[1].mem.disp &&
         o[2].type == ARM_OP_IMM && o[2].imm == 4 && !o[2].subtracted) {
-        Word pc = pop(e, s);
-        return leave(e, s, pc);
+        id = ARM_INS_POP;
+        n = 1;
     }
     if (id == ARM_INS_PUSH || id == ARM_INS_POP) {
         for (unsigned j = 0; j < n; ++j) {
@@ -1298,6 +1307,18 @@ static bool astep(Engine *e, State *s, const cs_insn *ins, bool predicated) {
 static Word enabled(Engine *e, State *s, const cs_insn *ins) {
     if (!e->call->thumb) {
         const cs_x86 *x = &ins->detail->x86;
+        /* A memory-source CMOV also reads when the condition is false.
+         * Only the register form can use the existing lane predicate. */
+        if (ins->id == X86_INS_CMOVB) {
+            const cs_x86_op *o = x->operands;
+            if (x->op_count != 2 || o[0].type != X86_OP_REG || o[1].type != X86_OP_REG ||
+                o[0].size != 4 || o[1].size != 4 || x->addr_size != 4 ||
+                x->prefix[0] || x->prefix[1] || x->prefix[2] || x->prefix[3]) {
+                reject(e, "unsupported_operation");
+                return (Word){0};
+            }
+            return condition(e, s->flags, 2);
+        }
         int cc = xcond(ins->id);
         if (cc >= 0 && x->op_count == 1 && x->operands->type == X86_OP_IMM)
             return condition(e, s->flags, cc);
@@ -1794,6 +1815,10 @@ static bool run_column(Engine *e, int source) {
         s->reg[0] = scalar(t->ptr);
         s->reg[14] = scalar(t->exit_pc | 1);
     } else {
+        /* SysV i386 requires DF clear on entry to an ABI call. Leave the
+         * direction unknown for raw memory profiles until CLD or STD. */
+        if (t->argc)
+            s->direction = 1;
         s->stack[STACK_WORDS] = scalar(t->exit_pc);
         s->stack[STACK_WORDS + 1] = scalar(t->ptr);
     }
