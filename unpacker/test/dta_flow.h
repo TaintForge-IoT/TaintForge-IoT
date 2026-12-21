@@ -34,6 +34,26 @@ typedef struct {
     char kind; /* r/m/w define storage, p aliases it, i/b are scalars */
 } TfFlowArgument;
 
+/* The optional helper is a second, disjoint executable interval. Its
+ * bytes follow the primary region in the snapshot, never the gap. */
+typedef struct {
+    uint32_t base, length;
+} TfFlowHelper;
+
+static inline bool tf_flow_overlaps(TfFlowHelper h, uint32_t begin, uint32_t end) {
+    return h.length && begin < h.base + h.length && h.base < end;
+}
+
+static inline bool tf_flow_valid_helper(TfFlowHelper h, uint32_t base, unsigned length,
+                                        uint32_t exit_pc, bool thumb, unsigned argc) {
+    if (!h.length)
+        return !h.base;
+    return argc && h.base && length <= TF_FLOW_CODE && h.length <= TF_FLOW_CODE - length &&
+           base <= UINT32_MAX - length && h.base <= UINT32_MAX - h.length &&
+           !(thumb && ((h.base | h.length) & 1)) &&
+           !tf_flow_overlaps(h, base, base + length) && exit_pc - h.base >= h.length;
+}
+
 /* A zero buffer count selects the original single-input model. Otherwise
  * input and output are concatenated entry and exit snapshots in ABI order. */
 typedef struct {
@@ -48,6 +68,9 @@ typedef struct {
     unsigned argc; /* zero retains the one-pointer-per-buffer convention */
     TfFlowArgument argv[TF_FLOW_BUFFERS];
     FILE *report;
+    TfFlowHelper helper;
+    bool ecx_edx, word_tail;
+    uint8_t tail[3]; /* fixed bytes in the last aligned word, outside the input */
 } TfFlowCall;
 
 void tf_flow_report(const TfFlowCall *call);

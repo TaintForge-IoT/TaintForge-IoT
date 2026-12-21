@@ -515,6 +515,9 @@ bool tf_scalar_enabled;
 static struct {
     bool thumb, entered, finished, sp_valid, value_valid, lr_valid, flow, extended, batch;
     bool arg_valid[TF_FLOW_BUFFERS];
+    TfFlowHelper helper;
+    bool ecx_edx, word_tail;
+    uint8_t tail[3];
     gint other_cpu;
     struct qemu_plugin_register *sp_handle, *value_handle, *lr_handle;
     struct qemu_plugin_register *arg_handle[TF_FLOW_BUFFERS];
@@ -549,6 +552,20 @@ static bool decimal(const char **cursor, unsigned *out) {
  * observes a fixed integer argument. A b argument contributes one
  * source byte. The last four bytes of r20~4 are readable constants. */
 static bool configure_buffers(const char *p, bool abi) {
+    if (abi && g_str_has_prefix(p, "ecx-edx:")) {
+        run.ecx_edx = true;
+        p += sizeof("ecx-edx:") - 1;
+    }
+    if (abi && g_str_has_prefix(p, "word-tail:")) {
+        run.word_tail = true;
+        p += sizeof("word-tail:") - 1;
+    }
+    if (abi && g_str_has_prefix(p, "helper=")) {
+        p += sizeof("helper=") - 1;
+        if (!decimal(&p, &run.helper.base) || *p++ != '/' ||
+            !decimal(&p, &run.helper.length) || !run.helper.length || *p++ != ':')
+            return false;
+    }
     bool source = false, output = false, storage = false;
     unsigned total = 0;
     for (unsigned j = 0;; ++j) {
@@ -590,6 +607,9 @@ static bool configure_buffers(const char *p, bool abi) {
         if (!*p) break;
         if (*p++ != '+') return false;
     }
+    if (run.ecx_edx && (run.thumb || run.argc < 2)) return false;
+    if (run.word_tail && (run.buffers != 1 || run.buffer[0].role != 'r' ||
+                          run.buffer[0].frozen != 1)) return false;
     return storage && source && (abi || output) && total == run.size &&
            run.code_size <= TF_FLOW_CODE;
 }
@@ -601,6 +621,8 @@ static unsigned argument_count(void) {
 bool tf_scalar_configure(const qemu_info_t *info, const char *spec, bool flow) {
     tf_scalar_enabled = false;
     run.buffers = run.argc = 0;
+    run.ecx_edx = run.word_tail = false;
+    run.helper = (TfFlowHelper){0};
     run.extended = run.batch = false;
     run.flow = flow;
     run.report = stderr;
@@ -634,6 +656,8 @@ bool tf_scalar_configure(const qemu_info_t *info, const char *spec, bool flow) {
                          run.extended ? TF_FLOW_WIDE_BYTES :
                          flow ? TF_FLOW_BYTES : LEAF_MAX_INPUT;
     if (run.size > max_bytes ||
+        !tf_flow_valid_helper(run.helper, run.base, run.code_size, run.exit_pc,
+                              run.thumb, run.argc) ||
         run.code_size > UINT32_MAX - run.base || run.entry < run.base ||
         run.entry >= run.base + run.code_size ||
         (run.thumb && ((run.entry | run.base | run.code_size | run.exit_pc) & 1)) ||
@@ -663,10 +687,12 @@ void tf_scalar_vcpu(unsigned cpu) {
             run.value_valid = true;
             run.value_handle = desc.handle;
         }
-        if (run.thumb && run.buffers) {
-            static const char *const names[TF_FLOW_BUFFERS] = {"r0", "r1", "r2", "r3"};
-            for (unsigned j = 1; j < argument_count(); ++j)
-                if (!g_ascii_strcasecmp(desc.name, names[j])) {
+        if ((run.thumb && run.buffers) || run.ecx_edx) {
+            static const char *const arm[] = {"r0", "r1", "r2", "r3"};
+            static const char *const x86[] = {"ecx", "edx"};
+            unsigned end = run.thumb ? argument_count() : 2;
+            for (unsigned j = run.thumb ? 1 : 0; j < end; ++j)
+                if (!g_ascii_strcasecmp(desc.name, run.thumb ? arm[j] : x86[j])) {
                     run.arg_valid[j] = true;
                     run.arg_handle[j] = desc.handle;
                 }
@@ -696,7 +722,7 @@ static void capture_failure(const char *reason) {
         fprintf(run.report, "[DTA-MEM] {\"status\":\"%s\",\"buffers\":[],\"edges\":[]}\n", reason);
 }
 
-static bool snapshot(GByteArray *buf, uint8_t *dst) {
+static bool snapshot(GByteArray *buf, uint8_t *dst, bool entry) {
     unsigned count = run.buffers ? run.buffers : 1;
     for (unsigned i = 0; i < count; ++i) {
         const TfFlowBuffer *b = &run.buffer[i];
@@ -706,16 +732,30 @@ static bool snapshot(GByteArray *buf, uint8_t *dst) {
                 if (run.argv[j].kind == 'b' && run.argv[j].buffer == i)
                     *dst = (uint8_t)run.argv[j].value;
         } else if (!memory(buf, b->ptr, dst, b->size)) return false;
+        if (run.word_tail) {
+            uint32_t end = b->ptr + b->size;
+            unsigned n = -end & 3u;
+            uint8_t bytes[3];
+            if (dst[b->size - 1] || (n && !memory(buf, end, bytes, n))) return false;
+            if (entry) memcpy(run.tail, bytes, n);
+            else if (memcmp(bytes, run.tail, n)) return false;
+        }
         dst += b->size;
     }
     return true;
+}
+
+static bool snapshot_code(GByteArray *buf, uint8_t *dst) {
+    return memory(buf, run.base, dst, run.code_size) &&
+           (!run.helper.length || memory(buf, run.helper.base, dst + run.code_size, run.helper.length));
 }
 
 static const char *begin_call(GByteArray *buf) {
     unsigned stack = run.flow ? TF_FLOW_STACK : 4*LEAF_STACK_WORDS;
     unsigned count = argument_count();
     uint32_t values[TF_FLOW_BUFFERS];
-    unsigned frame = run.thumb ? 8 : 4 * (1 + count);
+    unsigned reg_args = run.ecx_edx ? 2 : 0;
+    unsigned frame = run.thumb ? 8 : 4 * (1 + count - reg_args);
     if (!run.sp_valid || !run.value_valid || !reg32(buf, run.sp_handle, &run.sp) ||
         run.sp < stack || run.sp > UINT32_MAX-frame || (run.sp & 3)) return "stack";
     if (run.thumb) {
@@ -734,8 +774,11 @@ static const char *begin_call(GByteArray *buf) {
         uint32_t words[1 + TF_FLOW_BUFFERS];
         if (!memory(buf, run.sp, words, frame)) return "argument_stack";
         if (GUINT32_FROM_LE(words[0]) != run.exit_pc) return "return_pc";
-        for (unsigned i = 0; i < count; ++i)
-            values[i] = GUINT32_FROM_LE(words[i+1]);
+        for (unsigned i = 0; i < reg_args; ++i)
+            if (!run.arg_valid[i] || !reg32(buf, run.arg_handle[i], &values[i]))
+                return "argument_register";
+        for (unsigned i = reg_args; i < count; ++i)
+            values[i] = GUINT32_FROM_LE(words[1 + i - reg_args]);
     }
     for (unsigned i = 0; i < count; ++i) {
         if (!run.argc) {
@@ -755,13 +798,19 @@ static const char *begin_call(GByteArray *buf) {
         }
     }
     count = run.buffers ? run.buffers : 1;
-    if (run.base < run.sp+frame && run.base+run.code_size > run.sp-stack) return "overlap";
+    if ((run.base < run.sp+frame && run.base+run.code_size > run.sp-stack) ||
+        tf_flow_overlaps(run.helper, run.sp-stack, run.sp+frame)) return "overlap";
     for (unsigned i = 0; i < count; ++i) {
         const TfFlowBuffer *b = &run.buffer[i];
         if (b->role == 'b') continue;
         if (b->ptr > UINT32_MAX-b->size || (run.buffers && !b->ptr)) return "buffer_range";
         uint32_t end = b->ptr + b->size;
+        if (run.word_tail) {
+            if (end > UINT32_MAX - 3) return "buffer_range";
+            end = (end + 3u) & ~3u;
+        }
         if ((b->ptr < run.sp+frame && end > run.sp-stack) ||
+            tf_flow_overlaps(run.helper, b->ptr, end) ||
             (run.buffers && b->ptr < run.base+run.code_size && end > run.base)) return "overlap";
         for (unsigned j = 0; j < i; ++j) {
             const TfFlowBuffer *prev = &run.buffer[j];
@@ -769,7 +818,7 @@ static const char *begin_call(GByteArray *buf) {
             if (b->ptr < prev->ptr+prev->size && end > prev->ptr) return "overlap";
         }
     }
-    if (!snapshot(buf, run.input) || !memory(buf, run.base, run.code, run.code_size))
+    if (!snapshot(buf, run.input, true) || !snapshot_code(buf, run.code))
         return "entry_snapshot";
     return NULL;
 }
@@ -778,9 +827,9 @@ static void end_call(GByteArray *buf) {
     uint8_t code[TF_FLOW_CODE], final[TF_FLOW_MEMORY_BYTES];
     uint32_t value, sp;
     if (!reg32(buf, run.value_handle, &value) || !reg32(buf, run.sp_handle, &sp) ||
-        sp != run.sp + (run.thumb ? 0 : 4) || !snapshot(buf, final) ||
+        sp != run.sp + (run.thumb ? 0 : 4) || !snapshot(buf, final, false) ||
         (!run.buffers && memcmp(final, run.input, run.size)) ||
-        !memory(buf, run.base, code, run.code_size) || memcmp(code, run.code, run.code_size)) {
+        !snapshot_code(buf, code) || memcmp(code, run.code, run.code_size + run.helper.length)) {
         capture_failure("exit_snapshot");
         return;
     }
@@ -793,8 +842,10 @@ static void end_call(GByteArray *buf) {
             .code_size = run.code_size, .size = run.size, .steps = run.count,
             .code = code, .input = input, .path = run.path,
             .buffers = run.buffers, .output = run.buffers ? final : NULL,
-            .argc = run.argc, .report = run.report
+            .argc = run.argc, .ecx_edx = run.ecx_edx, .report = run.report,
+            .helper = run.helper, .word_tail = run.word_tail
         };
+        memcpy(call.tail, run.tail, sizeof(call.tail));
         memcpy(call.buffer, run.buffer, sizeof(call.buffer));
         memcpy(call.argv, run.argv, sizeof(call.argv));
         tf_flow_report(&call);
@@ -843,11 +894,14 @@ void tf_scalar_step(unsigned cpu, uint32_t pc) {
         g_byte_array_free(tmp, true);
         return;
     }
-    if (pc < run.base || pc >= run.base+run.code_size ||
-        run.count == (run.buffers ? TF_FLOW_MEMORY_STEPS :
-                      run.extended ? TF_FLOW_WIDE_STEPS :
-                      run.flow ? TF_FLOW_STEPS : LEAF_MAX_OPS)) {
-        capture_failure(pc < run.base || pc >= run.base+run.code_size ? "code_range" : "path_limit");
+    if (pc - run.base >= run.code_size && pc - run.helper.base >= run.helper.length) {
+        capture_failure("code_range");
+        return;
+    }
+    if (run.count == (run.buffers ? TF_FLOW_MEMORY_STEPS :
+                    run.extended ? TF_FLOW_WIDE_STEPS :
+                    run.flow ? TF_FLOW_STEPS : LEAF_MAX_OPS)) {
+        capture_failure("path_limit");
         return;
     }
     run.path[run.count++] = pc;

@@ -43,12 +43,13 @@ def checked_spec(raw, binary):
     if (t.arch != spec.arch or t.file_type_id != 2 or t.elf_class != 32
             or t.endianness != "little" or not t.static):
         raise ValueError("tf-flow requires a matching static little-endian ELF32 ET_EXEC")
-    for addr, length in ((spec.base, spec.length), (spec.pc, 2 if spec.arch == "arm" else 1)):
+    exit_site = (spec.pc, 2 if spec.arch == "arm" else 1, None)
+    for addr, length, digest in (*spec.code_regions(), exit_site):
         start = image.offset_for(addr, length)
         if not any(s.kind == 1 and s.flags & 1 and s.address <= addr and
                    addr + length <= s.address + s.file_size for s in image.segments):
             raise ValueError("tf-flow address outside executable segment")
-        if addr == spec.base and hashlib.sha256(image.data[start:start+length]).hexdigest() != spec.code:
+        if digest is not None and hashlib.sha256(image.data[start:start+length]).hexdigest() != digest:
             raise ValueError("tf-flow code digest differs from the ELF")
     return spec
 

@@ -81,6 +81,11 @@ class FlowSpec:
     mode: str
     code: str
     layout: str = ''
+    ecx_edx: bool = False
+    word_tail: bool = False
+    helper_base: int = 0
+    helper_length: int = 0
+    helper_code: str = ''
 
     def __post_init__(self):
         _check(self.arch in ('i386', 'arm') and isinstance(self.mode, str) and self.mode in _LIMITS,
@@ -93,18 +98,48 @@ class FlowSpec:
                'invalid code range')
         if self.arch == 'arm':
             _check(not (self.base | self.length | self.entry | self.pc) & 1, 'unaligned Thumb range')
-        _layout(self.mode, self.layout, self.size)
+        buffers, args = _layout(self.mode, self.layout, self.size)
+        _check(type(self.ecx_edx) is bool and type(self.word_tail) is bool and
+               _uint(self.helper_base) and _uint(self.helper_length) and
+               isinstance(self.helper_code, str), 'invalid ABI options')
+        if self.ecx_edx:
+            _check(self.mode == 'abi' and self.arch == 'i386' and len(args) >= 2,
+                   'invalid ECX/EDX arguments')
+        if self.word_tail:
+            _check(self.mode == 'abi' and buffers == [('r', self.size, 1)],
+                   'word tail requires one read-only string')
+        if self.helper_base or self.helper_length or self.helper_code:
+            hi = self.helper_base + self.helper_length
+            _check(self.mode == 'abi' and self.helper_base and self.helper_length
+                   and self.length + self.helper_length <= 4096 and hi <= _MAX
+                   and (hi <= self.base or self.helper_base >= end)
+                   and not self.helper_base <= self.pc < hi and _digest(self.helper_code),
+                   'invalid helper range or digest')
+            if self.arch == 'arm':
+                _check(not (self.helper_base | self.helper_length) & 1, 'unaligned Thumb helper')
+
+    def code_regions(self):
+        yield self.base, self.length, self.code
+        if self.helper_length:
+            yield self.helper_base, self.helper_length, self.helper_code
 
     def option(self):
         opt = f'tf-flow={self.entry}:{self.length}:{self.pc}:{self.size}:{self.base}'
         if self.mode != 'classic':
             opt += ':' + self.mode
+        if self.ecx_edx:
+            opt += ':ecx-edx'
+        if self.word_tail:
+            opt += ':word-tail'
+        if self.helper_length:
+            opt += f':helper={self.helper_base}/{self.helper_length}'
         if self.layout:
             opt += ':' + self.layout
         return opt
 
     def as_dict(self):
-        return asdict(self)
+        # Preserve the serialized bindings of existing profiles.
+        return {key: value for key, value in asdict(self).items() if value or key == 'layout'}
 
 
 def _validate_memory(event, spec, verified):
@@ -113,7 +148,7 @@ def _validate_memory(event, spec, verified):
     abi = spec.mode == 'abi'
     _check(event['version'] == (2 if abi else 1) and _digest(event['output']), 'memory schema')
     _check(isinstance(actual, list) and len(actual) == len(buffers), 'buffer count')
-    spans = [(spec.base, spec.base + spec.length)]
+    spans = [(start, start + length) for start, length, _ in spec.code_regions()]
     sources = 0
     for buf, (role, n, frozen) in zip(actual, buffers):
         _check(isinstance(buf, dict) and buf.keys() == {'ptr', 'role', 'size'}
@@ -123,8 +158,13 @@ def _validate_memory(event, spec, verified):
         if role == 'b':
             _check(ptr == 0, 'scalar storage')
         else:
-            _check(ptr and all(ptr >= hi or ptr + n <= lo for lo, hi in spans), 'overlapping storage')
-            spans.append((ptr, ptr + n))
+            end = ptr + n
+            if spec.word_tail:
+                tail = (-end) & 3
+                _check(event['tail_size'] == tail and end + tail <= _MAX, 'invalid word tail')
+                end += tail
+            _check(ptr and all(ptr >= hi or end <= lo for lo, hi in spans), 'overlapping storage')
+            spans.append((ptr, end))
         if role != 'w':
             sources += n - frozen
     if abi:
@@ -204,6 +244,19 @@ def validate_event(event, spec: FlowSpec):
             fields.update(('output', 'buffers', 'edges'))
             if spec.mode == 'abi':
                 fields.update(('arguments', 'frozen'))
+                if spec.ecx_edx:
+                    fields.add('ecx_edx')
+                    _check(event.get('ecx_edx') is True, 'missing ECX/EDX binding')
+                if spec.word_tail:
+                    fields.add('word_tail')
+                    numbers.add('tail_size')
+                    _check(event.get('word_tail') is True, 'missing word tail')
+                if spec.helper_length:
+                    fields.add('helper_code')
+                    numbers.update(('helper_base', 'helper_length'))
+                    _check(event.get('helper_base') == spec.helper_base and
+                           event.get('helper_length') == spec.helper_length and
+                           event.get('helper_code') == spec.helper_code, 'mismatched helper')
         else:
             numbers.update(('batches', 'repeated'))
             fields.update(('mode', 'read', 'witnesses'))
@@ -213,7 +266,8 @@ def validate_event(event, spec: FlowSpec):
            and _digest(event['input']) and 0 < event['steps'] <= _LIMITS[spec.mode][1],
            'mismatched call')
     if verified:
-        _check(spec.base <= event['at'] < spec.base + spec.length and event['work'] >= event['steps'],
+        _check(any(start <= event['at'] < start + n for start, n, _ in spec.code_regions())
+               and event['work'] >= event['steps'],
                'inconsistent execution record')
     if memory:
         _validate_memory(event, spec, verified)
