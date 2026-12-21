@@ -51,6 +51,14 @@ def checked_spec(raw, binary):
             raise ValueError("tf-flow address outside executable segment")
         if digest is not None and hashlib.sha256(image.data[start:start+length]).hexdigest() != digest:
             raise ValueError("tf-flow code digest differs from the ELF")
+    if spec.table_length:
+        addr, length = spec.table_base, spec.table_length
+        start = image.offset_for(addr, length)
+        if not any(s.kind == 1 and s.flags == 4 and s.address <= addr and
+                   addr + length <= s.address + s.file_size for s in image.segments):
+            raise ValueError("tf-flow table outside read-only data segment")
+        if hashlib.sha256(image.data[start:start+length]).hexdigest() != spec.table_sha256:
+            raise ValueError("tf-flow table digest differs from the ELF")
     return spec
 
 
@@ -92,14 +100,21 @@ def plugin_argument(plugin, spec, fd=4):
 
 def summarize(data, spec, *, replay, plugin_sha256, binary_sha256):
     event = parse_event(data, spec)
-    verified = event["status"] == "verified" and replay["matched"] is True
-    result = {"schema_version": 1, "status": event["status"] if replay["matched"] else "replay_mismatch",
-              "verified": verified, "scope": "single_call", "spec": spec.as_dict(),
+    matched = replay["matched"] is True
+    transfer = event["status"] == "observed_write"
+    if transfer:
+        matched = matched and event["input"] == replay.get("stdin_sha256") == replay.get("observed", {}).get("stdout_sha256")
+    verified = matched and (transfer or event["status"] == "verified")
+    result = {"schema_version": 1, "status": event["status"] if matched else "replay_mismatch",
+              "verified": verified, "scope": "direct_write" if spec.stdout_write else "single_call",
+              "spec": spec.as_dict(),
               "binary_sha256": binary_sha256, "plugin_sha256": plugin_sha256,
               "case_sha256": replay["case_sha256"], "qemu_sha256": replay["qemu_sha256"],
               "event": LOG, "event_sha256": hashlib.sha256(data).hexdigest(),
               "protected_diagnostic_channel": False}
     if verified:
+        if transfer:
+            result["accepted"] = event["accepted"]
         for name in ("input", "output", "value", "steps", "exhaustive", "data", "address", "control"):
             if name in event:
                 result[name] = event[name]
@@ -162,5 +177,5 @@ def compare(left, right):
     fields = ("spec", "plugin_sha256", "qemu_sha256", "launch_sha256", "observed", "event_sha256")
     differences = [key for key in fields if left[key] != right[key]]
     return {"schema_version": 1, "matched": not differences, "differences": differences,
-            "scope": "single_call", "same_binary": left["binary_sha256"] == right["binary_sha256"],
+            "scope": left.get("scope", "single_call"), "same_binary": left["binary_sha256"] == right["binary_sha256"],
             "left": left, "right": right}

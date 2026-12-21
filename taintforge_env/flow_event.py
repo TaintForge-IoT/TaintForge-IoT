@@ -83,9 +83,15 @@ class FlowSpec:
     layout: str = ''
     ecx_edx: bool = False
     word_tail: bool = False
+    match_caller: bool = False
     helper_base: int = 0
     helper_length: int = 0
     helper_code: str = ''
+    stdout_write: bool = False
+    ecx: bool = False
+    table_base: int = 0
+    table_length: int = 0
+    table_sha256: str = ''
 
     def __post_init__(self):
         _check(self.arch in ('i386', 'arm') and isinstance(self.mode, str) and self.mode in _LIMITS,
@@ -98,10 +104,23 @@ class FlowSpec:
                'invalid code range')
         if self.arch == 'arm':
             _check(not (self.base | self.length | self.entry | self.pc) & 1, 'unaligned Thumb range')
+        _check(type(self.match_caller) is bool and (not self.match_caller or self.mode == 'abi'),
+               'invalid caller selection')
         buffers, args = _layout(self.mode, self.layout, self.size)
         _check(type(self.ecx_edx) is bool and type(self.word_tail) is bool and
                _uint(self.helper_base) and _uint(self.helper_length) and
                isinstance(self.helper_code, str), 'invalid ABI options')
+        _check(type(self.stdout_write) is bool, 'invalid transfer option')
+        if self.stdout_write:
+            _check(self.mode == 'abi' and self.layout == f'i+r{self.size}+i'
+                   and not (self.match_caller or self.ecx_edx or self.ecx or self.word_tail
+                            or self.helper_length or self.table_length),
+                   'invalid direct write profile')
+        _check(type(self.ecx) is bool and _uint(self.table_base) and _uint(self.table_length)
+               and isinstance(self.table_sha256, str), 'invalid table or ECX options')
+        if self.ecx:
+            _check(self.mode == 'abi' and self.arch == 'i386' and not self.ecx_edx,
+                   'invalid ECX argument')
         if self.ecx_edx:
             _check(self.mode == 'abi' and self.arch == 'i386' and len(args) >= 2,
                    'invalid ECX/EDX arguments')
@@ -118,6 +137,14 @@ class FlowSpec:
             if self.arch == 'arm':
                 _check(not (self.helper_base | self.helper_length) & 1, 'unaligned Thumb helper')
 
+        if self.table_base or self.table_length or self.table_sha256:
+            hi = self.table_base + self.table_length
+            _check(self.mode == 'abi' and self.table_base and self.table_length
+                   and self.length + self.helper_length + self.table_length <= 4096 and hi <= _MAX
+                   and all(hi <= lo or self.table_base >= lo + n for lo, n, _ in self.code_regions())
+                   and not self.table_base <= self.pc < hi and _digest(self.table_sha256),
+                   'invalid table range or digest')
+
     def code_regions(self):
         yield self.base, self.length, self.code
         if self.helper_length:
@@ -129,10 +156,18 @@ class FlowSpec:
             opt += ':' + self.mode
         if self.ecx_edx:
             opt += ':ecx-edx'
+        if self.ecx:
+            opt += ':ecx'
         if self.word_tail:
             opt += ':word-tail'
+        if self.match_caller:
+            opt += ':match-caller'
         if self.helper_length:
             opt += f':helper={self.helper_base}/{self.helper_length}'
+        if self.stdout_write:
+            opt += ':stdout-write'
+        if self.table_length:
+            opt += f':table={self.table_base}/{self.table_length}'
         if self.layout:
             opt += ':' + self.layout
         return opt
@@ -149,6 +184,8 @@ def _validate_memory(event, spec, verified):
     _check(event['version'] == (2 if abi else 1) and _digest(event['output']), 'memory schema')
     _check(isinstance(actual, list) and len(actual) == len(buffers), 'buffer count')
     spans = [(start, start + length) for start, length, _ in spec.code_regions()]
+    if spec.table_length:
+        spans.append((spec.table_base, spec.table_base + spec.table_length))
     sources = 0
     for buf, (role, n, frozen) in zip(actual, buffers):
         _check(isinstance(buf, dict) and buf.keys() == {'ptr', 'role', 'size'}
@@ -230,9 +267,23 @@ def validate_event(event, spec: FlowSpec):
            and re.fullmatch('[a-z][a-z0-9_]{0,63}', event['status']), 'invalid status')
     verified = event['status'] == 'verified'
     memory = spec.mode in ('mem', 'abi')
+    if event['status'] == 'observed_write':
+        fields = {'entry', 'pc', 'value', 'steps', 'ptr', 'read_fd', 'read_size',
+                  'fd', 'size', 'accepted'}
+        _check(spec.stdout_write and event.keys() == fields | {'status', 'code', 'input'}
+               and all(_uint(event[k]) for k in fields)
+               and (event['entry'], event['pc'], event['code']) == (spec.entry, spec.pc, spec.code)
+               and _digest(event['input']) and 0 < event['steps'] <= _LIMITS['abi'][1]
+               and event['read_fd'] == 0 and event['fd'] == 1
+               and event['size'] == event['accepted'] == event['read_size'] == event['value'] == spec.size
+               and 0 < event['ptr'] <= _MAX - spec.size
+               and (event['ptr'] + spec.size <= spec.base or event['ptr'] >= spec.base + spec.length),
+               'invalid direct transfer')
+        return event
     if memory and not verified and event.keys() == {'status', 'buffers', 'edges'}:
         _check(event['buffers'] == [] and event['edges'] == [], 'invalid capture failure')
         return event
+    _check(not spec.stdout_write, 'expected a direct transfer observation')
     numbers = {'entry', 'pc', 'value', 'steps', 'at', 'work', 'splits'}
     fields = {'input', 'code', 'status'}
     if spec.mode == 'classic':
@@ -247,10 +298,24 @@ def validate_event(event, spec: FlowSpec):
                 if spec.ecx_edx:
                     fields.add('ecx_edx')
                     _check(event.get('ecx_edx') is True, 'missing ECX/EDX binding')
+                if spec.ecx:
+                    fields.add('ecx')
+                    _check(event.get('ecx') is True, 'missing ECX binding')
+                if spec.table_length:
+                    fields.add('table_sha256')
+                    numbers.update(('table_base', 'table_length'))
+                    _check(event.get('table_base') == spec.table_base and
+                           event.get('table_length') == spec.table_length and
+                           event.get('table_sha256') == spec.table_sha256, 'mismatched table')
                 if spec.word_tail:
                     fields.add('word_tail')
                     numbers.add('tail_size')
                     _check(event.get('word_tail') is True, 'missing word tail')
+                if spec.match_caller:
+                    fields.add('match_caller')
+                    numbers.add('skipped_callers')
+                    _check(event.get('match_caller') is True and _uint(event.get('skipped_callers'), 512),
+                           'invalid caller selection')
                 if spec.helper_length:
                     fields.add('helper_code')
                     numbers.update(('helper_base', 'helper_length'))

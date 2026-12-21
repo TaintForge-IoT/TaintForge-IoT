@@ -515,8 +515,10 @@ bool tf_scalar_enabled;
 static struct {
     bool thumb, entered, finished, sp_valid, value_valid, lr_valid, flow, extended, batch;
     bool arg_valid[TF_FLOW_BUFFERS];
-    TfFlowHelper helper;
-    bool ecx_edx, word_tail;
+    TfFlowHelper helper, table;
+    unsigned reg_args;
+    bool word_tail, match_caller, stdout_write;
+    unsigned skipped_callers;
     uint8_t tail[3];
     gint other_cpu;
     struct qemu_plugin_register *sp_handle, *value_handle, *lr_handle;
@@ -530,6 +532,14 @@ static struct {
     FILE *report;
     struct qemu_plugin_register *cpsr;
 } run;
+
+/* A single direct transfer is a separate observation, with no inference
+ * about arithmetic, alternate paths, or unobserved writes. */
+static struct {
+    enum { WAIT_READ, READING, HAVE_READ, WRITING, WROTE } state;
+    uint32_t ptr;
+    uint8_t bytes[TF_FLOW_MEMORY_BYTES];
+} transfer;
 
 /* A longer call can outlive the independent ARM register observer. */
 bool tf_flow_extended(void) {
@@ -553,17 +563,34 @@ static bool decimal(const char **cursor, unsigned *out) {
  * source byte. The last four bytes of r20~4 are readable constants. */
 static bool configure_buffers(const char *p, bool abi) {
     if (abi && g_str_has_prefix(p, "ecx-edx:")) {
-        run.ecx_edx = true;
+        run.reg_args = 2;
         p += sizeof("ecx-edx:") - 1;
+    } else if (abi && g_str_has_prefix(p, "ecx:")) {
+        run.reg_args = 1;
+        p += sizeof("ecx:") - 1;
     }
     if (abi && g_str_has_prefix(p, "word-tail:")) {
         run.word_tail = true;
         p += sizeof("word-tail:") - 1;
     }
+    if (abi && g_str_has_prefix(p, "match-caller:")) {
+        run.match_caller = true;
+        p += sizeof("match-caller:") - 1;
+    }
     if (abi && g_str_has_prefix(p, "helper=")) {
         p += sizeof("helper=") - 1;
         if (!decimal(&p, &run.helper.base) || *p++ != '/' ||
             !decimal(&p, &run.helper.length) || !run.helper.length || *p++ != ':')
+            return false;
+    }
+    if (abi && g_str_has_prefix(p, "stdout-write:")) {
+        run.stdout_write = true;
+        p += sizeof("stdout-write:") - 1;
+    }
+    if (abi && g_str_has_prefix(p, "table=")) {
+        p += sizeof("table=") - 1;
+        if (!decimal(&p, &run.table.base) || *p++ != '/' ||
+            !decimal(&p, &run.table.length) || !run.table.length || *p++ != ':')
             return false;
     }
     bool source = false, output = false, storage = false;
@@ -607,9 +634,13 @@ static bool configure_buffers(const char *p, bool abi) {
         if (!*p) break;
         if (*p++ != '+') return false;
     }
-    if (run.ecx_edx && (run.thumb || run.argc < 2)) return false;
+    if (run.reg_args && (run.thumb || run.argc < run.reg_args)) return false;
     if (run.word_tail && (run.buffers != 1 || run.buffer[0].role != 'r' ||
                           run.buffer[0].frozen != 1)) return false;
+    if (run.stdout_write && (run.match_caller || run.reg_args || run.table.length || run.helper.length || run.word_tail ||
+        run.argc != 3 || run.argv[0].kind != 'i' || run.argv[1].kind != 'r' ||
+        run.argv[1].offset || run.buffer[0].frozen || run.argv[2].kind != 'i'))
+        return false;
     return storage && source && (abi || output) && total == run.size &&
            run.code_size <= TF_FLOW_CODE;
 }
@@ -621,8 +652,12 @@ static unsigned argument_count(void) {
 bool tf_scalar_configure(const qemu_info_t *info, const char *spec, bool flow) {
     tf_scalar_enabled = false;
     run.buffers = run.argc = 0;
-    run.ecx_edx = run.word_tail = false;
-    run.helper = (TfFlowHelper){0};
+    run.reg_args = 0;
+    run.word_tail = false;
+    run.helper = run.table = (TfFlowHelper){0};
+    run.match_caller = run.stdout_write = false;
+    transfer.state = WAIT_READ;
+    run.skipped_callers = 0;
     run.extended = run.batch = false;
     run.flow = flow;
     run.report = stderr;
@@ -658,6 +693,7 @@ bool tf_scalar_configure(const qemu_info_t *info, const char *spec, bool flow) {
     if (run.size > max_bytes ||
         !tf_flow_valid_helper(run.helper, run.base, run.code_size, run.exit_pc,
                               run.thumb, run.argc) ||
+        !tf_flow_valid_table(run.table, run.helper, run.base, run.code_size, run.exit_pc, run.argc) ||
         run.code_size > UINT32_MAX - run.base || run.entry < run.base ||
         run.entry >= run.base + run.code_size ||
         (run.thumb && ((run.entry | run.base | run.code_size | run.exit_pc) & 1)) ||
@@ -687,10 +723,10 @@ void tf_scalar_vcpu(unsigned cpu) {
             run.value_valid = true;
             run.value_handle = desc.handle;
         }
-        if ((run.thumb && run.buffers) || run.ecx_edx) {
+        if ((run.thumb && run.buffers) || run.reg_args) {
             static const char *const arm[] = {"r0", "r1", "r2", "r3"};
             static const char *const x86[] = {"ecx", "edx"};
-            unsigned end = run.thumb ? argument_count() : 2;
+            unsigned end = run.thumb ? argument_count() : run.reg_args;
             for (unsigned j = run.thumb ? 1 : 0; j < end; ++j)
                 if (!g_ascii_strcasecmp(desc.name, run.thumb ? arm[j] : x86[j])) {
                     run.arg_valid[j] = true;
@@ -722,6 +758,59 @@ static void capture_failure(const char *reason) {
         fprintf(run.report, "[DTA-MEM] {\"status\":\"%s\",\"buffers\":[],\"edges\":[]}\n", reason);
 }
 
+/* Linux i386 and ARM EABI both use read=3, write=4. Accept only one
+ * complete read followed by a single full write from the same buffer.
+ * Reject any intervening syscall or guest store touching those bytes. */
+static void transfer_syscall(qemu_plugin_id_t id, unsigned cpu, int64_t num,
+                             uint64_t fd, uint64_t ptr, uint64_t size, uint64_t a4,
+                             uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8) {
+    (void)id; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8;
+    if (cpu || run.finished) return;
+    if (transfer.state == WAIT_READ) {
+        if (num == 4 && fd == 1) return capture_failure("prior_stdout");
+        if (num != 3 || fd != 0) return;
+        if (!ptr || ptr > UINT32_MAX - run.size || size < run.size || size > UINT32_MAX)
+            return capture_failure("read_range");
+        transfer.ptr = ptr;
+        transfer.state = READING;
+        return;
+    }
+    if (!run.entered || transfer.state != HAVE_READ || num != 4 ||
+        fd != 1 || ptr != transfer.ptr || size != run.size)
+        return capture_failure("write_arguments");
+    uint8_t bytes[TF_FLOW_MEMORY_BYTES];
+    GByteArray *tmp = g_byte_array_new();
+    bool ok = memory(tmp, transfer.ptr, bytes, run.size);
+    g_byte_array_free(tmp, true);
+    if (!ok || memcmp(bytes, transfer.bytes, run.size)) return capture_failure("write_bytes");
+    transfer.state = WRITING;
+}
+
+static void transfer_result(qemu_plugin_id_t id, unsigned cpu, int64_t num, int64_t ret) {
+    (void)id;
+    if (cpu || run.finished || transfer.state == WAIT_READ) return;
+    if (transfer.state == READING && num == 3 && ret == run.size) {
+        GByteArray *tmp = g_byte_array_new();
+        bool ok = memory(tmp, transfer.ptr, transfer.bytes, run.size);
+        g_byte_array_free(tmp, true);
+        if (!ok) return capture_failure("read_bytes");
+        transfer.state = HAVE_READ;
+    } else if (transfer.state == WRITING && num == 4 && ret == run.size) {
+        transfer.state = WROTE;
+    } else {
+        capture_failure("transfer_result");
+    }
+}
+
+static void transfer_store(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t addr, void *unused) {
+    (void)unused;
+    if (cpu || run.finished || transfer.state < HAVE_READ) return;
+    unsigned shift = qemu_plugin_mem_size_shift(info);
+    if (shift >= 32 || (addr < transfer.ptr + run.size &&
+                       addr + (UINT64_C(1) << shift) > transfer.ptr))
+        capture_failure("transfer_store");
+}
+
 static bool snapshot(GByteArray *buf, uint8_t *dst, bool entry) {
     unsigned count = run.buffers ? run.buffers : 1;
     for (unsigned i = 0; i < count; ++i) {
@@ -747,15 +836,19 @@ static bool snapshot(GByteArray *buf, uint8_t *dst, bool entry) {
 
 static bool snapshot_code(GByteArray *buf, uint8_t *dst) {
     return memory(buf, run.base, dst, run.code_size) &&
-           (!run.helper.length || memory(buf, run.helper.base, dst + run.code_size, run.helper.length));
+           (!run.helper.length || memory(buf, run.helper.base, dst + run.code_size, run.helper.length)) &&
+           (!run.table.length || memory(buf, run.table.base, dst + run.code_size + run.helper.length,
+                                        run.table.length));
 }
 
 static const char *begin_call(GByteArray *buf) {
     unsigned stack = run.flow ? TF_FLOW_STACK : 4*LEAF_STACK_WORDS;
     unsigned count = argument_count();
     uint32_t values[TF_FLOW_BUFFERS];
-    unsigned reg_args = run.ecx_edx ? 2 : 0;
-    unsigned frame = run.thumb ? 8 : 4 * (1 + count - reg_args);
+    unsigned reg_args = run.reg_args;
+    /* ABI profiles on Thumb use only r0..r3 and LR. Memory at and
+     * above the entry SP belongs to the caller, including local buffers. */
+    unsigned frame = run.thumb ? (run.argc ? 0 : 8) : 4 * (1 + count - reg_args);
     if (!run.sp_valid || !run.value_valid || !reg32(buf, run.sp_handle, &run.sp) ||
         run.sp < stack || run.sp > UINT32_MAX-frame || (run.sp & 3)) return "stack";
     if (run.thumb) {
@@ -768,8 +861,11 @@ static const char *begin_call(GByteArray *buf) {
         for (unsigned i = 1; i < count; ++i)
             if (!run.arg_valid[i] || !reg32(buf, run.arg_handle[i], &values[i]))
                 return "argument_register";
-        if (run.flow && (!run.lr_valid || !reg32(buf, run.lr_handle, &lr) ||
-                         lr != (run.exit_pc | 1))) return "return_pc";
+        if (run.flow) {
+            if (!run.lr_valid || !reg32(buf, run.lr_handle, &lr))
+                return run.match_caller ? "argument_register" : "return_pc";
+            if (lr != (run.exit_pc | 1)) return "return_pc";
+        }
     } else {
         uint32_t words[1 + TF_FLOW_BUFFERS];
         if (!memory(buf, run.sp, words, frame)) return "argument_stack";
@@ -797,9 +893,13 @@ static const char *begin_call(GByteArray *buf) {
             b->ptr = a->value - a->offset;
         }
     }
+    if (run.stdout_write && (transfer.state != HAVE_READ || values[0] != 1 ||
+        values[1] != transfer.ptr || values[2] != run.size))
+        return "transfer_entry";
     count = run.buffers ? run.buffers : 1;
     if ((run.base < run.sp+frame && run.base+run.code_size > run.sp-stack) ||
-        tf_flow_overlaps(run.helper, run.sp-stack, run.sp+frame)) return "overlap";
+        tf_flow_overlaps(run.helper, run.sp-stack, run.sp+frame) ||
+        tf_flow_overlaps(run.table, run.sp-stack, run.sp+frame)) return "overlap";
     for (unsigned i = 0; i < count; ++i) {
         const TfFlowBuffer *b = &run.buffer[i];
         if (b->role == 'b') continue;
@@ -811,6 +911,7 @@ static const char *begin_call(GByteArray *buf) {
         }
         if ((b->ptr < run.sp+frame && end > run.sp-stack) ||
             tf_flow_overlaps(run.helper, b->ptr, end) ||
+            tf_flow_overlaps(run.table, b->ptr, end) ||
             (run.buffers && b->ptr < run.base+run.code_size && end > run.base)) return "overlap";
         for (unsigned j = 0; j < i; ++j) {
             const TfFlowBuffer *prev = &run.buffer[j];
@@ -820,6 +921,8 @@ static const char *begin_call(GByteArray *buf) {
     }
     if (!snapshot(buf, run.input, true) || !snapshot_code(buf, run.code))
         return "entry_snapshot";
+    if (run.stdout_write && memcmp(run.input, transfer.bytes, run.size))
+        return "transfer_input";
     return NULL;
 }
 
@@ -829,8 +932,23 @@ static void end_call(GByteArray *buf) {
     if (!reg32(buf, run.value_handle, &value) || !reg32(buf, run.sp_handle, &sp) ||
         sp != run.sp + (run.thumb ? 0 : 4) || !snapshot(buf, final, false) ||
         (!run.buffers && memcmp(final, run.input, run.size)) ||
-        !snapshot_code(buf, code) || memcmp(code, run.code, run.code_size + run.helper.length)) {
+        !snapshot_code(buf, code) ||
+        memcmp(code, run.code, run.code_size + run.helper.length + run.table.length)) {
         capture_failure("exit_snapshot");
+        return;
+    }
+    if (run.stdout_write) {
+        if (transfer.state != WROTE || value != run.size || memcmp(final, transfer.bytes, run.size))
+            return capture_failure("transfer_exit");
+        char *data = g_compute_checksum_for_data(G_CHECKSUM_SHA256, transfer.bytes, run.size);
+        char *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, code, run.code_size);
+        fprintf(run.report, "[DTA-MEM] {\"status\":\"observed_write\",\"entry\":%u,\"pc\":%u,"
+                "\"code\":\"%s\",\"input\":\"%s\",\"value\":%u,\"steps\":%u,\"ptr\":%u,"
+                "\"read_fd\":0,\"read_size\":%u,\"fd\":1,\"size\":%u,\"accepted\":%u}\n",
+                run.entry, run.exit_pc, hash, data, value, run.count, transfer.ptr,
+                run.size, run.size, run.size);
+        g_free(data);
+        g_free(hash);
         return;
     }
     const uint8_t *input = run.input;
@@ -842,8 +960,9 @@ static void end_call(GByteArray *buf) {
             .code_size = run.code_size, .size = run.size, .steps = run.count,
             .code = code, .input = input, .path = run.path,
             .buffers = run.buffers, .output = run.buffers ? final : NULL,
-            .argc = run.argc, .ecx_edx = run.ecx_edx, .report = run.report,
-            .helper = run.helper, .word_tail = run.word_tail
+            .match_caller = run.match_caller, .skipped_callers = run.skipped_callers,
+            .argc = run.argc, .ecx_edx = run.reg_args == 2, .ecx = run.reg_args == 1,
+            .helper = run.helper, .table = run.table, .word_tail = run.word_tail, .report = run.report
         };
         memcpy(call.tail, run.tail, sizeof(call.tail));
         memcpy(call.buffer, run.buffer, sizeof(call.buffer));
@@ -884,6 +1003,15 @@ void tf_scalar_step(unsigned cpu, uint32_t pc) {
         GByteArray *tmp = g_byte_array_sized_new(LEAF_MAX_CODE);
         const char *reason = begin_call(tmp);
         g_byte_array_free(tmp, true);
+        /* Only a successfully read, different return address may be
+         * skipped. The first matching invocation must pass every check. */
+        if (reason && run.match_caller && !strcmp(reason, "return_pc")) {
+            if (run.skipped_callers == TF_FLOW_STEPS)
+                capture_failure("caller_limit");
+            else
+                ++run.skipped_callers;
+            return;
+        }
         if (reason) { capture_failure(reason); return; }
         run.entered = true;
     }
@@ -892,6 +1020,14 @@ void tf_scalar_step(unsigned cpu, uint32_t pc) {
         GByteArray *tmp = g_byte_array_sized_new(LEAF_MAX_CODE);
         end_call(tmp);
         g_byte_array_free(tmp, true);
+        return;
+    }
+    /* Observe syscall boundaries through the library wrapper without
+     * replaying or claiming any labels for the wrapper's instructions. */
+    if (run.stdout_write) {
+        if (run.count == TF_FLOW_MEMORY_STEPS) return capture_failure("path_limit");
+        if (pc == run.entry && run.count) return capture_failure("nested_entry");
+        ++run.count;
         return;
     }
     if (pc - run.base >= run.code_size && pc - run.helper.base >= run.helper.length) {
@@ -924,6 +1060,8 @@ static void flow_translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
         struct qemu_plugin_insn *insn = qemu_plugin_tb_get_insn(tb, i);
         uint32_t pc = qemu_plugin_insn_vaddr(insn);
         qemu_plugin_register_vcpu_insn_exec_cb(insn, flow_step, QEMU_PLUGIN_CB_R_REGS, GUINT_TO_POINTER(pc));
+        if (run.stdout_write)
+            qemu_plugin_register_vcpu_mem_cb(insn, transfer_store, QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_W, NULL);
     }
 }
 
@@ -937,6 +1075,10 @@ bool tf_flow_attach(qemu_plugin_id_t id, const char *descriptor) {
     run.report = fdopen(fd, "w");
     if (!run.report || setvbuf(run.report, NULL, _IONBF, 0)) return false;
     TfQemuPluginCallbacks callbacks = {.vcpu_init = flow_cpu, .translate = flow_translate};
+    if (run.stdout_write) {
+        callbacks.syscall = transfer_syscall;
+        callbacks.syscall_ret = transfer_result;
+    }
     tf_qemu_register_callbacks(id, &callbacks);
     return true;
 }

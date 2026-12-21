@@ -438,10 +438,14 @@ static Word condition(Engine *e, Word f, int cc) {
     return w;
 }
 
+static unsigned i386_reg_args(const TfFlowCall *t) {
+    return t->ecx_edx ? 2 : t->ecx ? 1 : 0;
+}
+
 /* Return PC followed by caller-cleaned stack arguments. */
 static unsigned i386_frame(const TfFlowCall *t) {
     unsigned count = t->argc ? t->argc : t->buffers ? t->buffers : 1;
-    return 4 * (1 + count - (t->ecx_edx ? 2 : 0));
+    return 4 * (1 + count - i386_reg_args(t));
 }
 
 /* Only the private stack frame is writable here. Declared memory buffers
@@ -499,14 +503,17 @@ static bool ready(const Shadow *m, unsigned k, Set live) {
 
 static Word read_buffer(Engine *e, State *s, Word p, unsigned width) {
     Shadow *m = s->mem;
+    const TfFlowCall *t = e->call;
+    const uint8_t *table = t->table.length ? t->code + t->code_size + t->helper.length : NULL;
     if (width != 1 && width != 2 && width != 4) {
         reject(e, "memory_width");
         return (Word){0};
     }
     if (fixed(p)) {
+        if (width == 1 && p.bits - t->table.base < t->table.length)
+            return scalar(table[p.bits - t->table.base]);
         /* An aligned load through the final NUL may use the saved end
          * of that word. Those bytes are never independent addresses. */
-        const TfFlowCall *t = e->call;
         unsigned logical = width;
         if (t->word_tail && width == 4 && !(p.bits & 3)) {
             uint32_t end = t->buffer[0].ptr + t->size;
@@ -537,7 +544,12 @@ static Word read_buffer(Engine *e, State *s, Word p, unsigned width) {
         v.col[i] = 0;
         if (!member(s->live, i))
             continue;
-        int k = locate(e, lane(p, i), width, false);
+        uint32_t addr = lane(p, i);
+        if (width == 1 && addr - t->table.base < t->table.length) {
+            v.col[i] = table[addr - t->table.base];
+            continue;
+        }
+        int k = locate(e, addr, width, false);
         if (k < 0)
             return (Word){0};
         for (unsigned j = 0; j < width; ++j) {
@@ -1465,11 +1477,13 @@ static bool memory_layout(const TfFlowCall *t) {
                          t->buffer[0].frozen != 1 || !t->size || t->input[t->size - 1] ||
                          t->output[t->size - 1]))
         return false;
-    if (t->argc > TF_FLOW_BUFFERS || (t->ecx_edx && (t->thumb || t->argc < 2)))
+    if (t->argc > TF_FLOW_BUFFERS || (t->ecx_edx && t->ecx) ||
+        (i386_reg_args(t) && (t->thumb || t->argc < i386_reg_args(t))))
         return false;
-    unsigned args = t->thumb ? 8 : i386_frame(t);
+    unsigned args = t->thumb ? (t->argc ? 0 : 8) : i386_frame(t);
     if ((t->sp & 3) || t->sp > UINT32_MAX - args ||
         tf_flow_overlaps(t->helper, t->sp - TF_FLOW_STACK, t->sp + args) ||
+        tf_flow_overlaps(t->table, t->sp - TF_FLOW_STACK, t->sp + args) ||
         (t->base < t->sp + args && t->base + t->code_size > t->sp - TF_FLOW_STACK))
         return false;
     unsigned n = 0;
@@ -1497,6 +1511,7 @@ static bool memory_layout(const TfFlowCall *t) {
         }
         if ((b->ptr < t->sp + args && end > t->sp - TF_FLOW_STACK) ||
             tf_flow_overlaps(t->helper, b->ptr, end) ||
+            tf_flow_overlaps(t->table, b->ptr, end) ||
             (b->ptr < t->base + t->code_size && end > t->base))
             return false;
         for (unsigned k = 0; k < j; ++k)
@@ -1564,10 +1579,10 @@ static void memory_init(Engine *e, State *s) {
             v = replace_byte(e, v, s->mem->bytes[e->source], 0);
         if (t->thumb)
             s->reg[j] = v;
-        else if (t->ecx_edx && j < 2)
+        else if (j < i386_reg_args(t))
             s->reg[1 + j] = v;
         else
-            s->stack[STACK_WORDS + 1 + j - (t->ecx_edx ? 2 : 0)] = v;
+            s->stack[STACK_WORDS + 1 + j - i386_reg_args(t)] = v;
     }
 }
 
@@ -1606,14 +1621,26 @@ static void report_memory(const Engine *e, bool ok, const char *input, const cha
     g_string_append_c(line, ']');
     if (t->ecx_edx)
         g_string_append(line, ",\"ecx_edx\":true");
+    if (t->ecx)
+        g_string_append(line, ",\"ecx\":true");
     if (t->word_tail)
         g_string_append_printf(line, ",\"word_tail\":true,\"tail_size\":%u",
                                -(t->buffer[0].ptr + t->size) & 3u);
+    if (t->match_caller)
+        g_string_append_printf(line, ",\"match_caller\":true,\"skipped_callers\":%u",
+                               t->skipped_callers);
     if (t->helper.length) {
         char *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, t->code + t->code_size,
                                                   t->helper.length);
         g_string_append_printf(line, ",\"helper_base\":%u,\"helper_length\":%u,\"helper_code\":\"%s\"",
                                t->helper.base, t->helper.length, hash);
+        g_free(hash);
+    }
+    if (t->table.length) {
+        const uint8_t *table = t->code + t->code_size + t->helper.length;
+        char *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, table, t->table.length);
+        g_string_append_printf(line, ",\"table_base\":%u,\"table_length\":%u,\"table_sha256\":\"%s\"",
+                               t->table.base, t->table.length, hash);
         g_free(hash);
     }
     g_string_append(line, ",\"edges\":[");
@@ -2004,10 +2031,11 @@ void tf_flow_report(const TfFlowCall *t) {
         t->size > (t->buffers ? TF_FLOW_MEMORY_BYTES : t->extended ? TF_FLOW_WIDE_BYTES : TF_FLOW_BYTES) ||
         t->code_size > TF_FLOW_CODE ||
         !tf_flow_valid_helper(t->helper, t->base, t->code_size, t->exit_pc, t->thumb, t->argc) ||
-        (t->helper.length && !t->buffers) ||
+        !tf_flow_valid_table(t->table, t->helper, t->base, t->code_size, t->exit_pc, t->argc) ||
+        ((t->helper.length || t->table.length) && !t->buffers) ||
         t->steps > (t->buffers ? TF_FLOW_MEMORY_STEPS : t->extended ? TF_FLOW_WIDE_STEPS : TF_FLOW_STEPS) ||
         (t->buffers ? !memory_layout(t) :
-         (t->ecx_edx || t->ptr > UINT32_MAX - t->size ||
+         (i386_reg_args(t) || t->ptr > UINT32_MAX - t->size ||
           (t->ptr < t->base + t->code_size && t->base < t->ptr + t->size))))
         return;
     csh decoder;

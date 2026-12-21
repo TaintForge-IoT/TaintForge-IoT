@@ -54,6 +54,17 @@ static inline bool tf_flow_valid_helper(TfFlowHelper h, uint32_t base, unsigned 
            !tf_flow_overlaps(h, base, base + length) && exit_pc - h.base >= h.length;
 }
 
+/* The immutable table follows both code spans in the snapshot. Its
+ * bytes may be read as data but cannot be decoded as instructions. */
+static inline bool tf_flow_valid_table(TfFlowHelper table, TfFlowHelper helper, uint32_t base,
+                                       unsigned length, uint32_t exit_pc, unsigned argc) {
+    if (!table.length)
+        return !table.base;
+    return tf_flow_valid_helper(table, base, length, exit_pc, false, argc) &&
+           helper.length <= TF_FLOW_CODE - length - table.length &&
+           !tf_flow_overlaps(helper, table.base, table.base + table.length);
+}
+
 /* A zero buffer count selects the original single-input model. Otherwise
  * input and output are concatenated entry and exit snapshots in ABI order. */
 typedef struct {
@@ -68,8 +79,9 @@ typedef struct {
     unsigned argc; /* zero retains the one-pointer-per-buffer convention */
     TfFlowArgument argv[TF_FLOW_BUFFERS];
     FILE *report;
-    TfFlowHelper helper;
-    bool ecx_edx, word_tail;
+    TfFlowHelper helper, table;
+    bool ecx_edx, word_tail, ecx, match_caller;
+    unsigned skipped_callers;
     uint8_t tail[3]; /* fixed bytes in the last aligned word, outside the input */
 } TfFlowCall;
 
