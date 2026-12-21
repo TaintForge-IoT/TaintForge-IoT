@@ -1,0 +1,273 @@
+/* Little-endian A32/Thumb byte provenance. Accesses are observed by QEMU.
+ * Calls preserve the same register/memory state. Predication is resolved
+ * before dispatch. Branch conditions never implicitly taint assignments. */
+#include "dta_stream_internal.h"
+
+typedef struct { Tag b[4]; } Word;
+
+static int slot(int r) {
+    if (r >= ARM_REG_R0 && r <= ARM_REG_R12) return r - ARM_REG_R0;
+    if (r == ARM_REG_SP) return 13;
+    if (r == ARM_REG_LR) return 14;
+    if (r == ARM_REG_PC) return 15;
+    return -1;
+}
+
+static Word word(const State *s, int r) {
+    Word v = {0};
+    int i = slot(r);
+    if (i >= 0 && i < 15) memcpy(v.b, s->reg[i], sizeof(v.b));
+    return v;
+}
+
+static bool put(State *s, int r, Word v) {
+    int i = slot(r);
+    if (i < 0) return false;
+    if (i != 15) memcpy(s->reg[i], v.b, sizeof(v.b));
+    return true;
+}
+
+static Tag all(Word v) { return v.b[0] | v.b[1] | v.b[2] | v.b[3]; }
+static Word repeat(Tag x) { return (Word){{x,x,x,x}}; }
+
+/* An unknown register shift can select any source byte. Immediate shifts
+ * route each output bit to its source, then coalesce within byte lanes. */
+static Word shift(const State *s, Word v, unsigned kind, unsigned n) {
+    if (kind == ARM_SFT_INVALID) return v;
+    if (kind >= ARM_SFT_ASR_REG) return repeat(all(v) | word(s, n).b[0]);
+    Word out = {0};
+    for (unsigned j = 0; j < 32; ++j) {
+        unsigned k;
+        switch (kind) {
+        case ARM_SFT_LSL: k = j - n; break;
+        case ARM_SFT_LSR: k = j + n; break;
+        case ARM_SFT_ASR: k = j + n < 32 ? j + n : 31; break;
+        case ARM_SFT_ROR: k = (j + n) & 31; break;
+        case ARM_SFT_RRX:
+            k = j + 1;
+            if (j == 31) out.b[3] |= s->flags;
+            break;
+        default: return repeat(all(v));
+        }
+        if (k < 32) out.b[j / 8] |= v.b[k / 8];
+    }
+    return out;
+}
+
+static Word operand(const State *s, const cs_arm_op *o) {
+    if (o->type != ARM_OP_REG) return (Word){0};
+    return shift(s, word(s,o->reg), o->shift.type, o->shift.value);
+}
+
+static Word carry(Word a, Word b, Tag in) {
+    for (unsigned i = 0; i < 4; ++i) {
+        in |= a.b[i] | b.b[i];
+        a.b[i] = in;
+    }
+    return a;
+}
+
+/* QEMU may split or coalesce doublewords. Verify the complete ordered
+ * range before changing register or memory labels. */
+static bool transfer(State *s, const cs_arm *a, unsigned id, bool store,
+                     unsigned width, bool sign, unsigned first, unsigned count,
+                     int base, int index, int post) {
+    bool exclusive = id == ARM_INS_STREX;
+    unsigned required = count * width;
+    if (!count || first + count > a->op_count) return false;
+    uint32_t start = 0;
+    unsigned received = 0;
+    for (unsigned j = 0; j < s->nmem; ++j) {
+        Access m = s->mem[j];
+        if (exclusive && !m.store) continue;
+        if (!received) start = m.addr;
+        if (store != m.store || m.addr != start + received ||
+            !m.size || m.size > required - received) return false;
+        received += m.size;
+    }
+    if (exclusive && !received) return put(s, a->operands[0].reg, (Word){0});
+    if (received != required || start > UINT32_MAX - (required-1)) return false;
+    Tag *regs[32];
+    if (count > 32) return false;
+    for (unsigned i = 0; i < count; ++i) {
+        const cs_arm_op *o = &a->operands[first+i];
+        if (o->type != ARM_OP_REG) return false;
+        int r = o->reg;
+        if (width == 8) {
+            if (r < ARM_REG_D0 || r > ARM_REG_D31 || o->vector_index >= 0) return false;
+            regs[i] = s->vector[r - ARM_REG_D0];
+        } else {
+            if (slot(r) < 0) return false;
+            regs[i] = s->reg[slot(r)];
+        }
+    }
+    Word b = word(s,base), idx = word(s,index);
+    Tag addr = s->address ? all(b) | all(idx) : 0;
+    for (unsigned i = 0; i < count; ++i) {
+        Tag *r = regs[i];
+        for (unsigned j = 0; j < width; ++j) {
+            uint32_t p = start + i * width + j;
+            if (store) tf_stream_store(p,r[j]);
+            else r[j] = tf_stream_load(p) | addr;
+        }
+        if (!store) {
+            for (unsigned j = width; j < 4; ++j) r[j] = sign ? r[width-1] : 0;
+            if (r == s->reg[15]) memset(r,0,sizeof(Word));
+        }
+    }
+    if (exclusive) return put(s, a->operands[0].reg, (Word){0});
+    if (a->writeback)
+        return put(s,base,carry(b,post ? word(s,post) : idx,0));
+    return true;
+}
+
+static bool memop(State *s, const cs_arm *a, unsigned id, bool store,
+                  unsigned width, bool sign) {
+    const cs_arm_op *o = a->operands;
+    unsigned i = 0;
+    while (i < a->op_count && o[i].type == ARM_OP_REG) ++i;
+    unsigned first = id == ARM_INS_STREX;
+    if (i <= first || i >= a->op_count || o[i].type != ARM_OP_MEM) return false;
+    int post = i+1 < a->op_count && o[i+1].type == ARM_OP_REG ? o[i+1].reg : 0;
+    return transfer(s,a,id,store,width,sign,first,i-first,o[i].mem.base,o[i].mem.index,post);
+}
+
+static bool bits(State *s, unsigned id, const cs_arm *a) {
+    const cs_arm_op *o = a->operands;
+    unsigned k = id == ARM_INS_BFC ? 1 : 2;
+    if (a->op_count != k+2) return false;
+    unsigned pos = o[k].imm, len = o[k+1].imm;
+    if (!len || pos >= 32 || len > 32-pos) return false;
+    Word old = word(s,o[0].reg), src = operand(s,&o[1]), out = {0};
+    for (unsigned j = 0; j < 32; ++j) {
+        Tag x = 0;
+        if (id == ARM_INS_BFC || id == ARM_INS_BFI)
+            x = j < pos || j >= pos+len ? old.b[j/8] : src.b[(j-pos)/8];
+        else if (j < len || id == ARM_INS_SBFX)
+            x = src.b[(pos + (j < len ? j : len-1))/8];
+        out.b[j/8] |= x;
+    }
+    return put(s,o[0].reg,out);
+}
+
+/* Sample only a register shift count, before the destination is written. */
+unsigned tf_stream_count_register(const cs_insn *ins) {
+    if (!ins || !ins->detail ||
+        (ins->id != ARM_INS_LSL && ins->id != ARM_INS_LSR &&
+         ins->id != ARM_INS_ASR && ins->id != ARM_INS_ROR)) return 16;
+    const cs_arm *a = &ins->detail->arm;
+    if (a->op_count < 2) return 16;
+    const cs_arm_op *last = &a->operands[a->op_count-1];
+    int i = last->type == ARM_OP_REG ? slot(last->reg) : -1;
+    return i >= 0 && i < 15 ? (unsigned)i : 16;
+}
+
+bool tf_stream_arm(State *s, const cs_insn *ins) {
+    if (!ins || !ins->detail) return false;
+    const cs_arm *a = &ins->detail->arm;
+    const cs_arm_op *o = a->operands;
+    unsigned n = a->op_count, id = ins->id;
+    switch (id) {
+    case ARM_INS_IT: case ARM_INS_HINT: case ARM_INS_NOP: case ARM_INS_PLD:
+    case ARM_INS_B: case ARM_INS_BX: case ARM_INS_CBZ: case ARM_INS_CBNZ:
+    case ARM_INS_TBB: case ARM_INS_TBH: case ARM_INS_DMB: case ARM_INS_ISB:
+    case ARM_INS_DSB: case ARM_INS_CLREX: return true;
+    case ARM_INS_BL: case ARM_INS_BLX: return put(s,ARM_REG_LR,(Word){0});
+    case ARM_INS_SVC: return put(s,ARM_REG_R0,(Word){0});
+    case ARM_INS_MRC: return n >= 3 && put(s,o[2].reg,(Word){0});
+    case ARM_INS_PUSH: case ARM_INS_POP: case ARM_INS_VPUSH: case ARM_INS_VPOP:
+        return transfer(s,a,id,id==ARM_INS_PUSH || id==ARM_INS_VPUSH,
+            id==ARM_INS_VPUSH || id==ARM_INS_VPOP ? 8 : 4,false,0,n,ARM_REG_SP,0,0);
+    case ARM_INS_LDM: case ARM_INS_LDMDB: case ARM_INS_LDMDA: case ARM_INS_LDMIB:
+        return n && transfer(s,a,id,false,4,false,1,n-1,o[0].reg,0,0);
+    case ARM_INS_STM: case ARM_INS_STMDB: case ARM_INS_STMDA: case ARM_INS_STMIB:
+        return n && transfer(s,a,id,true,4,false,1,n-1,o[0].reg,0,0);
+    case ARM_INS_LDR: case ARM_INS_LDRD: case ARM_INS_LDREX: return memop(s,a,id,false,4,false);
+    case ARM_INS_LDRB: case ARM_INS_LDRSB: return memop(s,a,id,false,1,id==ARM_INS_LDRSB);
+    case ARM_INS_LDRH: case ARM_INS_LDRSH: return memop(s,a,id,false,2,id==ARM_INS_LDRSH);
+    case ARM_INS_STR: case ARM_INS_STRD: case ARM_INS_STREX: return memop(s,a,id,true,4,false);
+    case ARM_INS_STRB: return memop(s,a,id,true,1,false);
+    case ARM_INS_STRH: return memop(s,a,id,true,2,false);
+    case ARM_INS_VLDR: case ARM_INS_VLD1: return memop(s,a,id,false,8,false);
+    case ARM_INS_VSTR: case ARM_INS_VST1: return memop(s,a,id,true,8,false);
+    case ARM_INS_CMP: case ARM_INS_CMN: case ARM_INS_TEQ: case ARM_INS_TST:
+        if (n != 2) return false;
+        s->flags = all(operand(s,o)) | all(operand(s,o+1));
+        return true;
+    case ARM_INS_BFC: case ARM_INS_BFI: case ARM_INS_UBFX: case ARM_INS_SBFX:
+        return bits(s,id,a);
+    default: break;
+    }
+    if (n < 2 || o[0].type != ARM_OP_REG || slot(o[0].reg) < 0 || s->nmem)
+        return false;
+    int dst = o[0].reg;
+    Word x = operand(s,&o[n-2]), y = operand(s,&o[n-1]), r = {0};
+    bool imm = o[n-1].type == ARM_OP_IMM;
+    bool same = o[n-2].type == ARM_OP_REG && o[n-1].type == ARM_OP_REG &&
+        o[n-2].reg == o[n-1].reg && !o[n-2].shift.type && !o[n-1].shift.type;
+    switch (id) {
+    case ARM_INS_MOV: case ARM_INS_MVN: case ARM_INS_MOVW: case ARM_INS_ADR:
+#if CS_API_MAJOR >= 5
+    case ARM_INS_MOVS:
+#endif
+        r = y;
+        break;
+    case ARM_INS_MOVT:
+        r.b[0] = x.b[0]; r.b[1] = x.b[1];
+        break;
+    case ARM_INS_UXTB: case ARM_INS_SXTB: case ARM_INS_UXTH: case ARM_INS_SXTH: {
+        unsigned len = id==ARM_INS_UXTB || id==ARM_INS_SXTB ? 1 : 2;
+        bool sign = id==ARM_INS_SXTB || id==ARM_INS_SXTH;
+        for (unsigned j = 0; j < 4; ++j) r.b[j] = j < len ? y.b[j] : sign ? y.b[len-1] : 0;
+        break;
+    }
+    case ARM_INS_REV: case ARM_INS_RBIT: case ARM_INS_REV16: case ARM_INS_REVSH:
+        for (unsigned j = 0; j < 4; ++j) {
+            if (id == ARM_INS_REVSH) r.b[j] = y.b[j ? 0 : 1];
+            else r.b[j] = y.b[j ^ (id==ARM_INS_REV16 ? 1 : 3)];
+        }
+        break;
+    case ARM_INS_CLZ: r.b[0] = all(y); break;
+    case ARM_INS_LSL: case ARM_INS_LSR: case ARM_INS_ASR: case ARM_INS_ROR: {
+        unsigned mode = id==ARM_INS_LSL ? ARM_SFT_LSL : id==ARM_INS_LSR ? ARM_SFT_LSR :
+                        id==ARM_INS_ASR ? ARM_SFT_ASR : ARM_SFT_ROR;
+        if (imm) r = shift(s,x,mode,o[n-1].imm);
+        else if (s->shift_known && !y.b[0])
+            r = shift(s,x,mode,s->shift_count & 255);
+        else r = repeat(all(x) | y.b[0]);
+        break;
+    }
+    case ARM_INS_RRX: r = shift(s,y,ARM_SFT_RRX,1); break;
+    case ARM_INS_EOR: case ARM_INS_ORR: case ARM_INS_ORN:
+    case ARM_INS_AND: case ARM_INS_BIC:
+        if (same && (id==ARM_INS_EOR || id==ARM_INS_BIC || id==ARM_INS_ORN)) break;
+        for (unsigned j = 0; j < 4; ++j) {
+            if (imm) {
+                unsigned m = ((uint32_t)o[n-1].imm >> (8*j)) & 255;
+                if ((!m && (id==ARM_INS_AND || id==ARM_INS_ORN)) ||
+                    (m==255 && (id==ARM_INS_ORR || id==ARM_INS_BIC))) continue;
+            }
+            r.b[j] = x.b[j] | y.b[j];
+        }
+        break;
+    case ARM_INS_ADD: case ARM_INS_ADDW: case ARM_INS_SUB: case ARM_INS_SUBW:
+    case ARM_INS_RSB: case ARM_INS_ADC: case ARM_INS_SBC: case ARM_INS_MUL:
+        if (same && (id==ARM_INS_SUB || id==ARM_INS_RSB)) break;
+        r = carry(x,y,id==ARM_INS_ADC || id==ARM_INS_SBC ? s->flags : 0);
+        break;
+    case ARM_INS_MLA: case ARM_INS_MLS:
+        if (n != 4) return false;
+        r = carry(carry(x,y,0),operand(s,o+1),0);
+        break;
+    case ARM_INS_SMULL: case ARM_INS_UMULL:
+        if (n != 4 || !put(s,o[1].reg,repeat(all(x)|all(y)))) return false;
+        r = carry(x,y,0);
+        break;
+    case ARM_INS_SMMUL: case ARM_INS_UDIV: case ARM_INS_SDIV:
+        r = repeat(all(x)|all(y));
+        break;
+    default: return false;
+    }
+    if (a->update_flags) s->flags = all(r) | all(x) | all(y);
+    return put(s,dst,r);
+}

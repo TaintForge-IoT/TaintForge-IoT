@@ -1,0 +1,271 @@
+/* Explicit byte flow in 32-bit integer code. Reads use the observed addresses,
+ * including the order of individual REP iterations, not a decoded EA guess. */
+#include "dta_stream_internal.h"
+
+enum { AX, CX, DX, BX, SP, BP, SI, DI, CF };
+typedef struct { Tag b[4]; } Word;
+
+static Tag *part(State *s, x86_reg reg) {
+    switch (reg) {
+    case X86_REG_AH: return &s->reg[AX][1];
+    case X86_REG_BH: return &s->reg[BX][1];
+    case X86_REG_CH: return &s->reg[CX][1];
+    case X86_REG_DH: return &s->reg[DX][1];
+    case X86_REG_AL: case X86_REG_AX: case X86_REG_EAX: return s->reg[AX];
+    case X86_REG_BL: case X86_REG_BX: case X86_REG_EBX: return s->reg[BX];
+    case X86_REG_CL: case X86_REG_CX: case X86_REG_ECX: return s->reg[CX];
+    case X86_REG_DL: case X86_REG_DX: case X86_REG_EDX: return s->reg[DX];
+    case X86_REG_SP: case X86_REG_ESP: return s->reg[SP];
+    case X86_REG_BP: case X86_REG_EBP: return s->reg[BP];
+    case X86_REG_SI: case X86_REG_ESI: return s->reg[SI];
+    case X86_REG_DI: case X86_REG_EDI: return s->reg[DI];
+    default: return NULL;
+    }
+}
+
+static Tag combine(const Tag *b, unsigned n) {
+    Tag t = 0;
+    for (unsigned j = 0; j < n; ++j) t |= b[j];
+    return t;
+}
+
+static Tag all(Word w) { return combine(w.b, 4); }
+
+static void flags(State *s, Tag t) {
+    s->flags = s->reg[CF][0] = t;
+}
+
+static Word address(State *s, const x86_op_mem *m) {
+    Tag *a = part(s, m->base), *b = part(s, m->index);
+    Word w = {0};
+    Tag carry = 0;
+    for (unsigned j = 0; j < 4; ++j) {
+        Tag t = (a ? a[j] : 0) | (b ? b[j] : 0);
+        if (m->disp || (a && b) || (b && m->scale > 1)) carry |= t;
+        w.b[j] = t | carry;
+    }
+    return w;
+}
+
+static bool load(const Access *m, unsigned n, Tag addr, Word *v) {
+    if (!m || m->store || n != m->size || !n || n > 4) return false;
+    for (unsigned j = 0; j < n; ++j) v->b[j] = tf_stream_load(m->addr+j) | addr;
+    return true;
+}
+
+static bool store(const Access *m, unsigned n, Word v) {
+    if (!m || !m->store || n != m->size || !n || n > 4) return false;
+    for (unsigned j = 0; j < n; ++j) tf_stream_store(m->addr+j, v.b[j]);
+    return true;
+}
+
+static const Access *access_of(const State *s, bool writing) {
+    for (unsigned j = 0; j < s->nmem; ++j)
+        if (s->mem[j].store == writing) return &s->mem[j];
+    return NULL;
+}
+
+static bool read_op(State *s, const cs_x86_op *op, Word *v) {
+    if (op->type == X86_OP_IMM) return true;
+    if (op->type == X86_OP_MEM)
+        return load(access_of(s, false), op->size, s->address ? all(address(s, &op->mem)) : 0, v);
+    if (op->type != X86_OP_REG || !op->size || op->size > 4) return false;
+    Tag *r = part(s, op->reg);
+    if (!r) return false;
+    memcpy(v->b, r, op->size * sizeof(Tag));
+    return true;
+}
+
+static bool write_op(State *s, const cs_x86_op *op, Word v) {
+    if (op->type == X86_OP_MEM) return store(access_of(s, true), op->size, v);
+    if (op->type != X86_OP_REG || !op->size || op->size > 4) return false;
+    Tag *r = part(s, op->reg);
+    if (!r) return false;
+    memcpy(r, v.b, op->size * sizeof(Tag));
+    return true;
+}
+
+static bool string_op(State *s, const cs_x86 *x) {
+    unsigned code = x->opcode[0], n = x->operands[0].size;
+    bool copy = code == 0xa4 || code == 0xa5;
+    bool fill = code == 0xaa || code == 0xab;
+    if (!n || n > 4 || (!s->nmem && x->prefix[0] != X86_PREFIX_REP)) return false;
+    for (unsigned j = 0; j < s->nmem;) {
+        Word v = {0};
+        if (fill) memcpy(v.b, s->reg[AX], n*sizeof(Tag));
+        else if (!load(&s->mem[j++], n, s->address ? combine(s->reg[SI], 4) : 0, &v)) return false;
+        if (copy || fill) {
+            if (j == s->nmem || !store(&s->mem[j++], n, v)) return false;
+        } else memcpy(s->reg[AX], v.b, n*sizeof(Tag));
+    }
+    return true;
+}
+
+static Word shift(unsigned id, Word a, Word b, unsigned width, unsigned count) {
+    Word r = {0};
+    bool left = id == X86_INS_SHL || id == X86_INS_SAL || id == X86_INS_ROL || id == X86_INS_SHLD;
+    int bits = (int)width * 8;
+    for (int i = 0; i < bits; ++i) {
+        int k = i + (left ? -(int)count : (int)count);
+        if (id == X86_INS_ROL || id == X86_INS_ROR) k = (k % bits + bits) % bits;
+        if (id == X86_INS_SAR && k >= bits) k = bits - 1;
+        if (k >= 0 && k < bits) r.b[i/8] |= a.b[k/8];
+        else if (id == X86_INS_SHLD || id == X86_INS_SHRD)
+            r.b[i/8] |= b.b[(k < 0 ? k+bits : k-bits)/8];
+    }
+    return r;
+}
+
+bool tf_stream_x86(State *s, const cs_insn *ins) {
+    if (!ins || !ins->detail || s->nmem > 64) return false;
+    const cs_x86 *x = &ins->detail->x86;
+    const cs_x86_op *dst = x->operands, *src = dst+1;
+    unsigned id = ins->id, n = dst->size;
+    Word a = {0}, b = {0}, r = {0};
+    if (id >= X86_INS_JAE && id <= X86_INS_JS) return true;
+    if (id >= X86_INS_SETAE && id <= X86_INS_SETS && id != X86_INS_SETSSBSY) {
+        r.b[0] = (id == X86_INS_SETB || id == X86_INS_SETAE) ? s->reg[CF][0] : s->flags;
+        return write_op(s, dst, r);
+    }
+    switch (id) {
+    case X86_INS_NOP: case X86_INS_CLD: case X86_INS_STD: case X86_INS_JMP:
+    case X86_INS_RET: case X86_INS_ENDBR32: case X86_INS_PAUSE: return true;
+    case X86_INS_CLC: case X86_INS_STC: s->reg[CF][0] = 0; return true;
+    case X86_INS_INT: case X86_INS_SYSENTER:
+        memset(s->reg[AX], 0, sizeof(s->reg[AX]));
+        return true;
+    case X86_INS_CALL: return store(access_of(s, true), x->prefix[2] == 0x66 ? 2 : 4, r);
+    case X86_INS_PUSH:
+        return read_op(s, dst, &a) && store(access_of(s, true), n, a);
+    case X86_INS_POP:
+        return load(access_of(s, false), n, 0, &a) && write_op(s, dst, a);
+    case X86_INS_LEAVE:
+        if (!load(access_of(s, false), 4, 0, &a)) return false;
+        memcpy(s->reg[SP], s->reg[BP], sizeof(a.b));
+        memcpy(s->reg[BP], a.b, sizeof(a.b));
+        return true;
+    case X86_INS_MOVSD: if (x->opcode[0] != 0xa5) return false;
+        /* fall through */
+    case X86_INS_MOVSB: case X86_INS_MOVSW:
+    case X86_INS_STOSB: case X86_INS_STOSW: case X86_INS_STOSD:
+    case X86_INS_LODSB: case X86_INS_LODSW: case X86_INS_LODSD:
+        return string_op(s, x);
+    case X86_INS_CBW: s->reg[AX][1] = s->reg[AX][0]; return true;
+    case X86_INS_CWDE: s->reg[AX][2] = s->reg[AX][3] = s->reg[AX][1]; return true;
+    case X86_INS_CWD: case X86_INS_CDQ:
+        n = id == X86_INS_CWD ? 2 : 4;
+        for (unsigned j = 0; j < n; ++j) s->reg[DX][j] = s->reg[AX][n-1];
+        return true;
+    default: break;
+    }
+    if (!x->op_count || n > 4 || !n) return false;
+    if (id == X86_INS_LEA)
+        return src->type == X86_OP_MEM && write_op(s, dst, address(s, &src->mem));
+    if (x->op_count > 1 && !read_op(s, src, &b)) return false;
+    if (id == X86_INS_MOV || id == X86_INS_MOVZX || id == X86_INS_MOVSX) {
+        if (id == X86_INS_MOVSX) {
+            if (!src->size || src->size > n) return false;
+            for (unsigned j = src->size; j < n; ++j) b.b[j] = b.b[src->size-1];
+        }
+        return write_op(s, dst, b);
+    }
+    if (!read_op(s, dst, &a)) return false;
+    bool same = src->type == X86_OP_REG && dst->type == X86_OP_REG && dst->reg == src->reg;
+    uint32_t imm = src->type == X86_OP_IMM ? (uint32_t)src->imm : 0;
+    switch (id) {
+    case X86_INS_XCHG:
+        return write_op(s, src, a) && write_op(s, dst, b);
+    case X86_INS_BSWAP:
+        for (unsigned j = 0; j < n; ++j) r.b[j] = a.b[n-1-j];
+        break;
+    case X86_INS_NOT: return true;
+    case X86_INS_CMP: case X86_INS_BT:
+        flags(s, same && id == X86_INS_CMP ? 0 : all(a) | all(b));
+        return true;
+    case X86_INS_TEST: case X86_INS_AND: case X86_INS_OR: case X86_INS_XOR:
+        for (unsigned j = 0; j < n; ++j) {
+            uint8_t mask = imm >> (8*j);
+            if (id == X86_INS_XOR && same) continue;
+            if (src->type == X86_OP_IMM && (id == X86_INS_OR ? mask == 255 : id != X86_INS_XOR && !mask))
+                continue;
+            r.b[j] = a.b[j] | b.b[j];
+        }
+        s->flags = all(r);
+        s->reg[CF][0] = 0;
+        if (id == X86_INS_TEST) return true;
+        break;
+    case X86_INS_SUB: case X86_INS_ADD: case X86_INS_SBB: case X86_INS_ADC:
+    case X86_INS_INC: case X86_INS_DEC: case X86_INS_NEG: case X86_INS_XADD: {
+        bool cancels = same && (id == X86_INS_SUB || id == X86_INS_SBB);
+        Tag carry = id == X86_INS_ADC || id == X86_INS_SBB ? s->reg[CF][0] : 0;
+        for (unsigned j = 0; j < n; ++j) {
+            if (!cancels) carry |= a.b[j] | b.b[j];
+            r.b[j] = carry;
+        }
+        if (id == X86_INS_INC || id == X86_INS_DEC) s->flags = carry;
+        else flags(s, carry);
+        if (id == X86_INS_XADD && !write_op(s, src, a)) return false;
+        break;
+    }
+    case X86_INS_BSF: case X86_INS_BSR:
+        flags(s, all(b));
+        for (unsigned j = 0; j < n; ++j) r.b[j] = all(b);
+        break;
+    case X86_INS_SHL: case X86_INS_SAL: case X86_INS_SHR: case X86_INS_SAR:
+    case X86_INS_ROL: case X86_INS_ROR: case X86_INS_SHLD: case X86_INS_SHRD: {
+        bool dbl = id == X86_INS_SHLD || id == X86_INS_SHRD;
+        const cs_x86_op *count = src + dbl;
+        if (count->type == X86_OP_IMM) {
+            unsigned k = count->imm & 31;
+            if (!k) return true;
+            if (dbl && k > n*8) return false;
+            r = shift(id, a, b, n, k);
+            flags(s, all(a)|all(b));
+        } else {
+            Word c = {0};
+            if (!read_op(s, count, &c)) return false;
+            Tag t = all(a) | all(b) | all(c);
+            for (unsigned j = 0; j < n; ++j) r.b[j] = t;
+            flags(s, t | s->flags);
+        }
+        break;
+    }
+    case X86_INS_IMUL: case X86_INS_MUL: case X86_INS_DIV: case X86_INS_IDIV: {
+        if (x->op_count == 1) {
+            bool div = id == X86_INS_DIV || id == X86_INS_IDIV;
+            Tag t = all(a) | combine(s->reg[AX], n);
+            if (div) t |= n == 1 ? s->reg[AX][1] : combine(s->reg[DX], n);
+            if (n == 1) s->reg[AX][0] = s->reg[AX][1] = t;
+            else for (unsigned j = 0; j < n; ++j) s->reg[AX][j] = s->reg[DX][j] = t;
+            flags(s, t);
+            return true;
+        }
+        bool zero = x->op_count == 3 && dst[2].type == X86_OP_IMM && !dst[2].imm;
+        Tag t = 0;
+        for (unsigned j = 0; j < n && !zero; ++j) {
+            t |= b.b[j] | (x->op_count == 2 ? a.b[j] : 0);
+            r.b[j] = t;
+        }
+        flags(s, t);
+        break;
+    }
+    case X86_INS_CMPXCHG: {
+        Tag t = all(a) | combine(s->reg[AX], n);
+        flags(s, t);
+        for (unsigned j = 0; j < n; ++j) {
+            r.b[j] = a.b[j] | b.b[j] | t;
+            s->reg[AX][j] |= a.b[j] | t;
+        }
+        if (dst->type == X86_OP_MEM && !access_of(s, true)) return true;
+        break;
+    }
+    case X86_INS_CMOVA: case X86_INS_CMOVAE: case X86_INS_CMOVB: case X86_INS_CMOVBE:
+    case X86_INS_CMOVE: case X86_INS_CMOVNE: case X86_INS_CMOVG: case X86_INS_CMOVGE:
+    case X86_INS_CMOVL: case X86_INS_CMOVLE: case X86_INS_CMOVNO: case X86_INS_CMOVNP:
+    case X86_INS_CMOVNS: case X86_INS_CMOVO: case X86_INS_CMOVP: case X86_INS_CMOVS:
+        for (unsigned j = 0; j < n; ++j) r.b[j] = a.b[j] | b.b[j] | s->flags;
+        break;
+    default: return false;
+    }
+    return write_op(s, dst, r);
+}

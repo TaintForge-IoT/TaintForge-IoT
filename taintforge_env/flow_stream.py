@@ -1,0 +1,75 @@
+"""Opt-in stdin byte provenance for single-threaded Linux user-mode runs.
+
+The consumer must check normal process completion and compare the ordinary CLI
+result separately. An observation describes executed data flow, not a proof of
+sensitivity to all alternative inputs.
+"""
+import hashlib
+import json
+import re
+from pathlib import Path
+
+
+def stream_argument(plugin: Path, fd: int, policy: str = 'data') -> str:
+    if policy not in ('data', 'address') or type(fd) is not int or not 3 <= fd <= 1023:
+        raise ValueError('invalid stream transport')
+    path = str(plugin)
+    if not path or ',' in path or '\0' in path:
+        raise ValueError('invalid stream plugin path')
+    return f'{path},tf-stream-fd={fd},tf-stream={policy}'
+
+
+def _unique(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise ValueError('duplicate stream field')
+    return result
+
+
+def parse_stream(raw: bytes, arch: str, policy: str, stdin: bytes, stdout: bytes) -> dict:
+    """Bind the fd observation to the exact observed channels, including consumed input length."""
+    if not raw or len(raw) > 160 * 1024 or not raw.endswith(b'\n') or raw.count(b'\n') != 1:
+        raise ValueError('invalid stream framing')
+    try:
+        event = json.loads(raw.decode('ascii'), object_pairs_hook=_unique)
+    except RecursionError as exc:
+        raise ValueError('invalid stream record') from exc
+    nums = {'version', 'reads', 'writes', 'consumed', 'produced', 'steps', 'calls',
+            'across_calls', 'unsupported', 'skipped'}
+    keys = nums | {'arch', 'policy', 'status', 'first', 'labels', 'stdin', 'stdout'}
+    if (not isinstance(event, dict) or set(event) != keys or
+            not all(type(event[k]) is int and 0 <= event[k] < 2**32 for k in nums) or
+            event['version'] != 1 or event['arch'] != arch or arch not in ('i386', 'arm') or
+            event['policy'] != policy or policy not in ('data', 'address')):
+        raise ValueError('invalid stream identity')
+    labels = event['labels']
+    if (not isinstance(labels, list) or not isinstance(event['first'], str) or
+            not re.fullmatch('[a-zA-Z0-9_]{0,47}', event['first']) or
+            not isinstance(event['status'], str) or not re.fullmatch('[a-z_]{1,48}', event['status'])):
+        raise ValueError('invalid stream diagnostics')
+    if event['status'] != 'observed':
+        if labels:
+            raise ValueError('partial stream cannot provide labels')
+        raise ValueError('incomplete stream: ' + event['status'])
+    n, m = event['consumed'], event['produced']
+    if (event['first'] or event['unsupported'] or n > min(128, len(stdin)) or
+            m != len(stdout) or m > 4096 or len(labels) != m or
+            event['stdin'] != hashlib.sha256(stdin[:n]).hexdigest() or
+            event['stdout'] != hashlib.sha256(stdout).hexdigest() or
+            bool(n) != bool(event['reads']) or bool(m) != bool(event['writes']) or
+            event['reads'] > n or event['writes'] > m or event['steps'] > 4000000 or
+            event['skipped'] + event['calls'] > event['steps'] or
+            (event['across_calls'] and not event['calls'])):
+        raise ValueError('stream counters or channel digests disagree')
+    for mask in labels:
+        if not isinstance(mask, str) or not re.fullmatch('[0-9a-f]{32}', mask) or int(mask, 16) >> n:
+            raise ValueError('source label outside consumed stdin')
+    return event
+
+
+def offsets(event: dict) -> list[list[int]]:
+    """One sorted list of stdin offsets per stdout byte, in write order."""
+    if event.get('status') != 'observed':
+        raise ValueError('incomplete stream')
+    return [[i for i in range(event['consumed']) if mask & (1 << i)]
+            for mask in (int(code, 16) for code in event['labels'])]

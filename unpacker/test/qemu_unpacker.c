@@ -31,6 +31,7 @@ static TfConcolic *g_concolic;
 #include "qemu_loaded_image.h"
 #include "qemu_plugin_compat.h"
 #include "dta_scalar.h"
+#include "dta_stream.h"
 #include "arm_oep.h"
 #include "arm_branch.h"
 #include "elf_image.h"
@@ -8285,6 +8286,9 @@ static void vcpu_syscall_ret(qemu_plugin_id_t id, unsigned int vcpu_idx, int64_t
 
 QEMU_PLUGIN_EXPORT int qemu_plugin_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc,
                                            char **argv) {
+    for (int i = 0; i < argc; ++i)
+        if (g_str_has_prefix(argv[i], "tf-stream"))
+            return tf_stream_install(id, info, argc, argv);
     const char scalar[] = "tf-scalar=";
     const char flow[] = "tf-flow=";
     const char flow_fd[] = "tf-flow-fd=";

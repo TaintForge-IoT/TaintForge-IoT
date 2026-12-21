@@ -1,0 +1,25 @@
+#ifndef TF_DTA_STREAM_INTERNAL_H
+#define TF_DTA_STREAM_INTERNAL_H
+#include <stdint.h>
+#include <stdbool.h>
+#include <string.h>
+#include <capstone/capstone.h>
+
+typedef unsigned __int128 Tag;
+typedef struct { uint32_t addr; unsigned size; bool store; } Access;
+typedef struct {
+    Tag reg[20][4]; /* private ISA-specific slots, little endian */
+    Tag flags;
+    bool shift_known;
+    unsigned shift_count;
+    Tag vector[32][8];
+    Access mem[64];
+    unsigned nmem;
+    bool address; /* also include address influence on loads when true */
+} State;
+Tag tf_stream_load(uint32_t addr);
+void tf_stream_store(uint32_t addr, Tag value);
+bool tf_stream_x86(State *s, const cs_insn *ins);
+unsigned tf_stream_count_register(const cs_insn *ins);
+bool tf_stream_arm(State *s, const cs_insn *ins);
+#endif
