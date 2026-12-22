@@ -67,6 +67,103 @@ static Word carry(Word a, Word b, Tag in) {
     return a;
 }
 
+/* Each unlabelled operand byte has a concrete upper bound. Unknown or
+ * labelled lanes stay unconstrained, including unsupported shifters. */
+static uint32_t upper(const State *s, const cs_arm_op *o, Word tags) {
+    if (o->type == ARM_OP_IMM) return (uint32_t)o->imm;
+    int i = o->type == ARM_OP_REG ? slot(o->reg) : -1;
+    if (i < 0 || i >= 15) return UINT32_MAX;
+    uint32_t v = (s->known & (1u << i)) ? s->concrete[i] : UINT32_MAX;
+    if (o->shift.type == ARM_SFT_LSL && o->shift.value < 32)
+        v <<= o->shift.value;
+    else if (o->shift.type != ARM_SFT_INVALID) return UINT32_MAX;
+    for (unsigned j = 0; j < 4; ++j)
+        if (tags.b[j]) v |= 255u << (8*j);
+    return v;
+}
+
+/* Once a byte cannot overflow, lower labels stop there. This includes
+ * packing one byte below an LSL #8 without assuming concrete tagged bits. */
+static Word add(Word x, Word y, uint32_t u, uint32_t v) {
+    unsigned possible = 0;
+    Tag in = 0;
+    for (unsigned j = 0; j < 4; ++j, u >>= 8, v >>= 8) {
+        x.b[j] |= y.b[j] | in;
+        possible = (possible + (u & 255) + (v & 255)) >> 8;
+        in = possible ? x.b[j] : 0;
+    }
+    return x;
+}
+
+static bool byte_index(const cs_arm *a) {
+    const cs_arm_op *m = &a->operands[1];
+    return a->op_count == 2 && !a->writeback && m->type == ARM_OP_MEM &&
+        !m->subtracted && !m->shift.type && !m->mem.disp && !m->mem.lshift &&
+        m->mem.scale == 1 && (unsigned)slot(m->mem.base) < 15 &&
+        (unsigned)slot(m->mem.index) < 15;
+}
+
+/* One single-threaded stream. Follow just a byte comparison selecting the
+ * unchanged return pointer or null. Abort at every unexpected instruction. */
+static struct {
+    unsigned stage;
+    int reg;
+    uint32_t pointer;
+    Tag source;
+} match;
+
+static void pointer_step(State *s, const cs_insn *ins, bool taken) {
+    const cs_arm *a = &ins->detail->arm;
+    const cs_arm_op *o = a->operands;
+    unsigned n = a->op_count, phase = match.stage;
+    match.stage = 0;
+    if (phase == 1 && taken && ins->id == ARM_INS_CMP && n == 2 &&
+        o[0].type == ARM_OP_REG && o[0].reg == match.reg && !o[0].shift.type &&
+        o[1].type == ARM_OP_REG && !o[1].shift.type) {
+        Word key = word(s,o[1].reg);
+        if (key.b[0] && !(key.b[1] | key.b[2] | key.b[3])) {
+            match.source = key.b[0];
+            match.stage = 2;
+        }
+    } else if (phase == 2 && !taken && a->cc == ARM_CC_NE && ins->id == ARM_INS_MOV &&
+               n == 2 && o[0].type == ARM_OP_REG && o[0].reg == ARM_REG_R0 &&
+               o[1].type == ARM_OP_IMM && !o[1].imm) {
+        match.stage = 3;
+    } else if (phase == 3 && taken && ins->id == ARM_INS_ADD && n == 3 &&
+               o[0].type == ARM_OP_REG && o[0].reg == ARM_REG_SP &&
+               o[1].type == ARM_OP_REG && o[1].reg == ARM_REG_SP &&
+               o[2].type == ARM_OP_IMM) {
+        match.stage = 4;
+    } else if ((phase == 3 || phase == 4) && taken && n == 1 &&
+               o[0].type == ARM_OP_REG &&
+               ((ins->id == ARM_INS_POP && o[0].reg == ARM_REG_PC) ||
+                (ins->id == ARM_INS_BX && o[0].reg == ARM_REG_LR)) &&
+               tf_stream_sample(0) && s->concrete[0] == match.pointer) {
+        put(s,ARM_REG_R0,repeat(match.source));
+    }
+}
+
+void tf_stream_arm_prepare(State *s, const cs_insn *ins, bool taken) {
+    if (!ins || !ins->detail) { match.stage = 0; return; }
+    const cs_arm *a = &ins->detail->arm;
+    const cs_arm_op *o = a->operands;
+    unsigned n = a->op_count, id = ins->id;
+    if (match.stage) pointer_step(s,ins,taken);
+    if (!taken) return;
+    if (s->select && id == ARM_INS_LDRB && byte_index(a) &&
+        !all(word(s,o[1].mem.base)) && all(word(s,o[1].mem.index))) {
+        tf_stream_sample(slot(o[1].mem.index));
+        tf_stream_sample(slot(o[1].mem.base));
+    }
+    if (n < 2 || (id != ARM_INS_ADD && id != ARM_INS_ADDW && id != ARM_INS_AND)) return;
+    if (id == ARM_INS_AND && o[n-1].type == ARM_OP_IMM) return;
+    if (!(all(operand(s,&o[n-2])) | all(operand(s,&o[n-1])))) return;
+    for (unsigned j = n-2; j < n; ++j) {
+        int i = o[j].type == ARM_OP_REG ? slot(o[j].reg) : -1;
+        if (i >= 0 && i < 15 && !(s->known & (1u << i))) tf_stream_sample(i);
+    }
+}
+
 /* QEMU may split or coalesce doublewords. Verify the complete ordered
  * range before changing register or memory labels. */
 static bool transfer(State *s, const cs_arm *a, unsigned id, bool store,
@@ -103,6 +200,12 @@ static bool transfer(State *s, const cs_arm *a, unsigned id, bool store,
     }
     Word b = word(s,base), idx = word(s,index);
     Tag addr = s->address ? all(b) | all(idx) : 0;
+    if (s->select && id == ARM_INS_LDRB && !all(b) && all(idx) && byte_index(a)) {
+        int bi = slot(base), ii = slot(index);
+        if ((s->known & (1u << bi)) && (s->known & (1u << ii)) &&
+            s->concrete[ii] <= 255 && (uint64_t)s->concrete[bi] + s->concrete[ii] == start)
+            addr |= all(idx);
+    }
     for (unsigned i = 0; i < count; ++i) {
         Tag *r = regs[i];
         for (unsigned j = 0; j < width; ++j) {
@@ -114,6 +217,13 @@ static bool transfer(State *s, const cs_arm *a, unsigned id, bool store,
             for (unsigned j = width; j < 4; ++j) r[j] = sign ? r[width-1] : 0;
             if (r == s->reg[15]) memset(r,0,sizeof(Word));
         }
+    }
+    if (s->select && id == ARM_INS_LDRB && a->op_count == 2 && !a->writeback &&
+        base == ARM_REG_R0 && !index && !a->operands[1].mem.disp &&
+        a->operands[0].reg != ARM_REG_R0 && !all(b) && !regs[0][0] && start) {
+        match.stage = 1;
+        match.reg = a->operands[0].reg;
+        match.pointer = start;
     }
     if (exclusive) return put(s, a->operands[0].reg, (Word){0});
     if (a->writeback)
@@ -158,7 +268,8 @@ unsigned tf_stream_count_register(const cs_insn *ins) {
     const cs_arm *a = &ins->detail->arm;
     if (a->op_count < 2) return 16;
     const cs_arm_op *last = &a->operands[a->op_count-1];
-    int i = last->type == ARM_OP_REG ? slot(last->reg) : -1;
+    int i = last->type == ARM_OP_REG && last->shift.type == ARM_SFT_INVALID ?
+            slot(last->reg) : -1;
     return i >= 0 && i < 15 ? (unsigned)i : 16;
 }
 
@@ -231,26 +342,40 @@ bool tf_stream_arm(State *s, const cs_insn *ins) {
     case ARM_INS_LSL: case ARM_INS_LSR: case ARM_INS_ASR: case ARM_INS_ROR: {
         unsigned mode = id==ARM_INS_LSL ? ARM_SFT_LSL : id==ARM_INS_LSR ? ARM_SFT_LSR :
                         id==ARM_INS_ASR ? ARM_SFT_ASR : ARM_SFT_ROR;
-        if (imm) r = shift(s,x,mode,o[n-1].imm);
+        /* Capstone encodes A32 immediate MOV aliases as Rd, Rm{shift}.
+         * operand() already shifted Rm. Rd is not an input, even for flags.
+         * Thumb's two-register, variable-count form has no attached shift. */
+        if (n == 2 && o[1].type == ARM_OP_REG && o[1].shift.type == mode) {
+            x = word(s,o[1].reg);
+            r = y;
+        } else if (imm) r = shift(s,x,mode,o[n-1].imm);
         else if (s->shift_known && !y.b[0])
             r = shift(s,x,mode,s->shift_count & 255);
         else r = repeat(all(x) | y.b[0]);
         break;
     }
     case ARM_INS_RRX: r = shift(s,y,ARM_SFT_RRX,1); break;
-    case ARM_INS_EOR: case ARM_INS_ORR: case ARM_INS_ORN:
-    case ARM_INS_AND: case ARM_INS_BIC:
+    case ARM_INS_AND: {
+        uint32_t u = upper(s,&o[n-2],x), v = upper(s,&o[n-1],y);
+        for (unsigned j = 0; j < 4; ++j, u >>= 8, v >>= 8)
+            if ((u & 255) && (v & 255)) r.b[j] = x.b[j] | y.b[j];
+        break;
+    }
+    case ARM_INS_EOR: case ARM_INS_ORR: case ARM_INS_ORN: case ARM_INS_BIC:
         if (same && (id==ARM_INS_EOR || id==ARM_INS_BIC || id==ARM_INS_ORN)) break;
         for (unsigned j = 0; j < 4; ++j) {
             if (imm) {
                 unsigned m = ((uint32_t)o[n-1].imm >> (8*j)) & 255;
-                if ((!m && (id==ARM_INS_AND || id==ARM_INS_ORN)) ||
+                if ((!m && id==ARM_INS_ORN) ||
                     (m==255 && (id==ARM_INS_ORR || id==ARM_INS_BIC))) continue;
             }
             r.b[j] = x.b[j] | y.b[j];
         }
         break;
-    case ARM_INS_ADD: case ARM_INS_ADDW: case ARM_INS_SUB: case ARM_INS_SUBW:
+    case ARM_INS_ADD: case ARM_INS_ADDW:
+        r = add(x,y,upper(s,&o[n-2],x),upper(s,&o[n-1],y));
+        break;
+    case ARM_INS_SUB: case ARM_INS_SUBW:
     case ARM_INS_RSB: case ARM_INS_ADC: case ARM_INS_SBC: case ARM_INS_MUL:
         if (same && (id==ARM_INS_SUB || id==ARM_INS_RSB)) break;
         r = carry(x,y,id==ARM_INS_ADC || id==ARM_INS_SBC ? s->flags : 0);

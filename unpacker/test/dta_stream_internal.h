@@ -15,8 +15,14 @@ typedef struct {
     Tag vector[32][8];
     Access mem[64];
     unsigned nmem;
+    uint32_t concrete[16]; /* pre-instruction samples, valid only for bits in known */
+    unsigned known;
+    bool select; /* bounded byte lookup and matched-pointer return */
     bool address; /* also include address influence on loads when true */
 } State;
+bool tf_stream_sample(unsigned n);
+void tf_stream_arm_prepare(State *s, const cs_insn *ins, bool taken);
+void tf_stream_x86_prepare(State *s, const cs_insn *ins);
 Tag tf_stream_load(uint32_t addr);
 void tf_stream_store(uint32_t addr, Tag value);
 void tf_stream_x86_condition(const State *s, const cs_insn *ins, void (*emit)(bool, Tag));

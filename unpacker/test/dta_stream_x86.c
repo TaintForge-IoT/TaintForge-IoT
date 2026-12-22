@@ -5,22 +5,31 @@
 enum { AX, CX, DX, BX, SP, BP, SI, DI, CF };
 typedef struct { Tag b[4]; } Word;
 
-static Tag *part(State *s, x86_reg reg) {
+static int slot(x86_reg reg) {
     switch (reg) {
-    case X86_REG_AH: return &s->reg[AX][1];
-    case X86_REG_BH: return &s->reg[BX][1];
-    case X86_REG_CH: return &s->reg[CX][1];
-    case X86_REG_DH: return &s->reg[DX][1];
-    case X86_REG_AL: case X86_REG_AX: case X86_REG_EAX: return s->reg[AX];
-    case X86_REG_BL: case X86_REG_BX: case X86_REG_EBX: return s->reg[BX];
-    case X86_REG_CL: case X86_REG_CX: case X86_REG_ECX: return s->reg[CX];
-    case X86_REG_DL: case X86_REG_DX: case X86_REG_EDX: return s->reg[DX];
-    case X86_REG_SP: case X86_REG_ESP: return s->reg[SP];
-    case X86_REG_BP: case X86_REG_EBP: return s->reg[BP];
-    case X86_REG_SI: case X86_REG_ESI: return s->reg[SI];
-    case X86_REG_DI: case X86_REG_EDI: return s->reg[DI];
-    default: return NULL;
+    case X86_REG_AH: return AX;
+    case X86_REG_BH: return BX;
+    case X86_REG_CH: return CX;
+    case X86_REG_DH: return DX;
+    case X86_REG_AL: case X86_REG_AX: case X86_REG_EAX: return AX;
+    case X86_REG_BL: case X86_REG_BX: case X86_REG_EBX: return BX;
+    case X86_REG_CL: case X86_REG_CX: case X86_REG_ECX: return CX;
+    case X86_REG_DL: case X86_REG_DX: case X86_REG_EDX: return DX;
+    case X86_REG_SP: case X86_REG_ESP: return SP;
+    case X86_REG_BP: case X86_REG_EBP: return BP;
+    case X86_REG_SI: case X86_REG_ESI: return SI;
+    case X86_REG_DI: case X86_REG_EDI: return DI;
+    default: return -1;
     }
+}
+
+static unsigned high(x86_reg reg) {
+    return reg == X86_REG_AH || reg == X86_REG_BH || reg == X86_REG_CH || reg == X86_REG_DH;
+}
+
+static Tag *part(State *s, x86_reg reg) {
+    int i = slot(reg);
+    return i < 0 ? NULL : &s->reg[i][high(reg)];
 }
 
 static Tag combine(const Tag *b, unsigned n) {
@@ -91,10 +100,96 @@ static const Access *access_of(const State *s, bool writing) {
     return NULL;
 }
 
+/* Only the select policy follows a matched-byte comparison through a
+ * conditional pointer return. Discard a pending match on any other path. */
+static struct {
+    enum { IDLE, COMPARED, BRANCHED, RETURNING } stage;
+    uint32_t pointer, equal_pc;
+    Tag tag;
+} match;
+
+static void match_step(State *s, const cs_insn *ins, const cs_x86 *x) {
+    const cs_x86_op *op = x->operands;
+    unsigned stage = match.stage;
+    match.stage = IDLE;
+    if (stage == COMPARED && (ins->id == X86_INS_JNE || ins->id == X86_INS_JE) &&
+        x->op_count == 1 && op->type == X86_OP_IMM && s->flags == match.tag) {
+        uint32_t fall = ins->address + ins->size;
+        if ((uint32_t)op->imm == fall) return;
+        match.equal_pc = ins->id == X86_INS_JNE ? fall : (uint32_t)op->imm;
+        match.stage = BRANCHED;
+        return;
+    }
+    if (stage == BRANCHED && ins->address == match.equal_pc) {
+        if (ins->id == X86_INS_ADD && x->op_count == 2 &&
+            op->type == X86_OP_REG && op->reg == X86_REG_ESP && op[1].type == X86_OP_IMM) {
+            match.stage = RETURNING;
+            return;
+        }
+        stage = RETURNING;
+    }
+    if (stage == RETURNING && ins->id == X86_INS_RET && tf_stream_sample(AX) &&
+        s->concrete[AX] == match.pointer)
+        for (unsigned j = 0; j < 4; ++j) s->reg[AX][j] |= match.tag;
+}
+
+static void sample_reg(x86_reg reg) {
+    int r = slot(reg);
+    if (r >= 0) tf_stream_sample(r);
+}
+
+void tf_stream_x86_prepare(State *s, const cs_insn *ins) {
+    const cs_x86 *x = &ins->detail->x86;
+    if (s->select && match.stage != IDLE) match_step(s, ins, x);
+    bool arithmetic = ins->id == X86_INS_AND || ins->id == X86_INS_OR || ins->id == X86_INS_ADD;
+    for (unsigned j = 0; j < x->op_count; ++j) {
+        const cs_x86_op *op = &x->operands[j];
+        if (op->type == X86_OP_REG && (arithmetic || (j && op->reg == X86_REG_CL)))
+            sample_reg(op->reg);
+        if (s->select && op->type == X86_OP_MEM && op->size == 1) {
+            sample_reg(op->mem.base);
+            sample_reg(op->mem.index);
+        }
+    }
+}
+
+static bool byte_is(const State *s, const cs_x86_op *op, unsigned j, uint8_t value) {
+    if (op->type == X86_OP_IMM) return (uint8_t)((uint32_t)op->imm >> (8*j)) == value;
+    if (op->type != X86_OP_REG || j + high(op->reg) >= 4) return false;
+    int r = slot(op->reg);
+    return r >= 0 && (s->known & (1u << r)) &&
+           (uint8_t)(s->concrete[r] >> (8 * (j + high(op->reg)))) == value;
+}
+
+/* Require one bounded index, a distinct untagged base or displacement
+ * and agreement with the actual byte read. */
+static Tag byte_index(State *s, const x86_op_mem *m, const Access *access) {
+    if (!access || m->segment != X86_REG_INVALID || (m->index && m->scale != 1)) return 0;
+    int regs[] = {slot(m->base),slot(m->index)};
+    uint32_t addr = m->disp;
+    Tag tag = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!(i ? m->index : m->base)) continue;
+        int r = regs[i];
+        if (r < 0 || !(s->known & (1u << r))) return 0;
+        addr += s->concrete[r];
+        Tag t = combine(s->reg[r],4);
+        if (t) {
+            if (tag || s->concrete[r] > 255) return 0;
+            tag = t;
+        }
+    }
+    return addr == access->addr && addr > 255 ? tag : 0;
+}
+
 static bool read_op(State *s, const cs_x86_op *op, Word *v) {
     if (op->type == X86_OP_IMM) return true;
-    if (op->type == X86_OP_MEM)
-        return load(access_of(s, false), op->size, s->address ? all(address(s, &op->mem)) : 0, v);
+    if (op->type == X86_OP_MEM) {
+        const Access *m = access_of(s, false);
+        Tag addr = s->address ? all(address(s, &op->mem)) : 0;
+        if (s->select && op->size == 1) addr = byte_index(s, &op->mem, m);
+        return load(m, op->size, addr, v);
+    }
     if (op->type != X86_OP_REG || !op->size || op->size > 4) return false;
     Tag *r = part(s, op->reg);
     if (!r) return false;
@@ -206,6 +301,20 @@ bool tf_stream_x86(State *s, const cs_insn *ins) {
         break;
     case X86_INS_NOT: return true;
     case X86_INS_CMP: case X86_INS_BT:
+        if (s->select && id == X86_INS_CMP && n == 1 && x->op_count == 2) {
+            const cs_x86_op *m = dst->type == X86_OP_MEM ? dst : src;
+            const cs_x86_op *needle = m == dst ? src : dst;
+            Tag tag = m == dst ? all(b) : all(a);
+            if (tag && !(tag & (tag-1)) && !(m == dst ? all(a) : all(b)) &&
+                needle->type == X86_OP_REG && needle->size == 1 &&
+                m->type == X86_OP_MEM && m->mem.base == X86_REG_EAX &&
+                !m->mem.index && !m->mem.disp && !combine(s->reg[AX],4) &&
+                s->nmem == 1 && (s->known & (1u << AX)) && s->mem[0].addr == s->concrete[AX]) {
+                match.pointer = s->mem[0].addr;
+                match.tag = tag;
+                match.stage = COMPARED;
+            }
+        }
         flags(s, same && id == X86_INS_CMP ? 0 : all(a) | all(b));
         return true;
     case X86_INS_TEST: case X86_INS_AND: case X86_INS_OR: case X86_INS_XOR:
@@ -214,6 +323,11 @@ bool tf_stream_x86(State *s, const cs_insn *ins) {
             if (id == X86_INS_XOR && same) continue;
             if (src->type == X86_OP_IMM && (id == X86_INS_OR ? mask == 255 : id != X86_INS_XOR && !mask))
                 continue;
+            if (id == X86_INS_AND || id == X86_INS_OR) {
+                uint8_t fixed = id == X86_INS_AND ? 0 : 255;
+                if ((!a.b[j] && byte_is(s,dst,j,fixed)) || (!b.b[j] && byte_is(s,src,j,fixed)))
+                    continue;
+            }
             r.b[j] = a.b[j] | b.b[j];
         }
         s->flags = all(r);
@@ -227,7 +341,13 @@ bool tf_stream_x86(State *s, const cs_insn *ins) {
         for (unsigned j = 0; j < n; ++j) {
             if (!cancels) carry |= a.b[j] | b.b[j];
             r.b[j] = carry;
+            /* With no carry-in and one fixed zero low byte the addition
+             * cannot carry the other low byte into a higher lane. */
+            if (id == X86_INS_ADD && !j &&
+                ((!a.b[0] && byte_is(s,dst,0,0)) || (!b.b[0] && byte_is(s,src,0,0))))
+                carry = 0;
         }
+        if (id == X86_INS_ADD) carry |= all(r);
         if (id == X86_INS_INC || id == X86_INS_DEC) s->flags = carry;
         else flags(s, carry);
         if (id == X86_INS_XADD && !write_op(s, src, a)) return false;
@@ -241,8 +361,10 @@ bool tf_stream_x86(State *s, const cs_insn *ins) {
     case X86_INS_ROL: case X86_INS_ROR: case X86_INS_SHLD: case X86_INS_SHRD: {
         bool dbl = id == X86_INS_SHLD || id == X86_INS_SHRD;
         const cs_x86_op *count = src + dbl;
-        if (count->type == X86_OP_IMM) {
-            unsigned k = count->imm & 31;
+        bool cl = count->type == X86_OP_REG && count->reg == X86_REG_CL &&
+                  (s->known & (1u << CX)) && !s->reg[CX][0];
+        if (count->type == X86_OP_IMM || cl) {
+            unsigned k = (cl ? s->concrete[CX] : (uint32_t)count->imm) & 31;
             if (!k) return true;
             if (dbl && k > n*8) return false;
             r = shift(id, a, b, n, k);

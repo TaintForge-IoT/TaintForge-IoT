@@ -2,7 +2,9 @@
 
 The consumer must check normal process completion and compare the ordinary CLI
 result separately. An observation describes executed data flow, not a proof of
-sensitivity to all alternative inputs.
+sensitivity to all alternative inputs. The optional select policy includes
+bounded byte indices and matched-pointer returns. Treat these as inferred
+dependencies, distinct from direct byte transfers.
 """
 import hashlib
 import json
@@ -19,7 +21,7 @@ def _window_start(window):
 
 
 def stream_argument(plugin: Path, fd: int, policy: str = 'data', *, window=None) -> str:
-    if policy not in ('data', 'address') or type(fd) is not int or not 3 <= fd <= 1023:
+    if policy not in ('data', 'address', 'select') or type(fd) is not int or not 3 <= fd <= 1023:
         raise ValueError('invalid stream transport')
     path = str(plugin)
     if not path or ',' in path or '\0' in path:
@@ -53,7 +55,7 @@ def parse_stream(raw: bytes, arch: str, policy: str, stdin: bytes, stdout: bytes
     if (not isinstance(event, dict) or set(event) != keys or
             not all(type(event[k]) is int and 0 <= event[k] < 2**32 for k in nums) or
             event['version'] != (1 if window is None else 2) or event['arch'] != arch or arch not in ('i386', 'arm') or
-            event['policy'] != policy or policy not in ('data', 'address')):
+            event['policy'] != policy or policy not in ('data', 'address', 'select')):
         raise ValueError('invalid stream identity')
     labels = event['labels']
     if (not isinstance(labels, list) or not isinstance(event['first'], str) or

@@ -140,6 +140,21 @@ static void trace_record(uint8_t kind, uint32_t address, uint32_t detail) {
     g_checksum_update(stream.trace, (const guchar *)words, sizeof(words));
 }
 
+/* The execution callback runs before the instruction. A failed sample must
+ * never be treated as a concrete zero or reused from an earlier step. */
+bool tf_stream_sample(unsigned n) {
+    State *s = &stream.state;
+    if (n >= G_N_ELEMENTS(stream.gpr) || !(stream.gpr_mask & (1u << n))) return false;
+    if (!(s->known & (1u << n))) {
+        if (!tf_qemu_read_register_exact(stream.gpr[n],stream.scratch,4)) return false;
+        uint32_t raw;
+        memcpy(&raw,stream.scratch->data,sizeof(raw));
+        s->concrete[n] = GUINT32_FROM_LE(raw);
+        s->known |= 1u << n;
+    }
+    return true;
+}
+
 static void execute(unsigned cpu, void *userdata) {
     if (cpu || !stream.active || stream.failure) return;
     retire();
@@ -172,7 +187,7 @@ static void execute(unsigned cpu, void *userdata) {
     if (stream.trace) {
         trace_record('I', i->pc, i->size | (thumb << 8) | (taken << 9));
         g_checksum_update(stream.trace, i->bytes, i->size);
-    } else if (!taken) {
+    } else if (!taken && !stream.state.select) {
         ++stream.skipped;
         return;
     }
@@ -182,14 +197,16 @@ static void execute(unsigned cpu, void *userdata) {
         fail("decode"); return;
     }
     if (stream.trace) record_condition(i->decoded[thumb], thumb, predicated);
+    stream.state.known = 0;
+    if (stream.arm) tf_stream_arm_prepare(&stream.state, i->decoded[thumb], taken);
+    else tf_stream_x86_prepare(&stream.state, i->decoded[thumb]);
     if (!taken) { ++stream.skipped; return; }
     stream.last = i->decoded[thumb];
     if (thumb && stream.last->id == ARM_INS_IT) stream.it = i->bytes[0];
     if (stream.arm) {
         unsigned n = tf_stream_count_register(stream.last);
-        stream.state.shift_known = n < 15 && (stream.gpr_mask & (1u << n)) &&
-            tf_qemu_read_register_exact(stream.gpr[n],stream.scratch,4);
-        if (stream.state.shift_known) stream.state.shift_count = stream.scratch->data[0];
+        stream.state.shift_known = n < 15 && tf_stream_sample(n);
+        if (stream.state.shift_known) stream.state.shift_count = stream.state.concrete[n] & 255;
         if (stream.trace && n < 15)
             trace_record('K', n, stream.state.shift_known ? stream.state.shift_count : 256u);
     }
@@ -235,7 +252,7 @@ static void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
         i->size = length;
         if (qemu_plugin_insn_data(insn, i->bytes, length) != length) { fail("instruction_bytes"); return; }
         qemu_plugin_register_vcpu_insn_exec_cb(insn, execute,
-            stream.arm ? QEMU_PLUGIN_CB_R_REGS : QEMU_PLUGIN_CB_NO_REGS, i);
+            QEMU_PLUGIN_CB_R_REGS, i);
         qemu_plugin_register_vcpu_mem_cb(insn, memory_event, QEMU_PLUGIN_CB_NO_REGS, QEMU_PLUGIN_MEM_RW, NULL);
     }
 }
@@ -243,11 +260,20 @@ static void translate(qemu_plugin_id_t id, struct qemu_plugin_tb *tb) {
 static void init(qemu_plugin_id_t id, unsigned cpu) {
     (void)id;
     if (cpu) { g_atomic_int_set(&stream.other_cpu, 1); return; }
-    if (!stream.arm) return;
     GArray *list = qemu_plugin_get_registers();
     if (!list) { fail("processor_state"); return; }
     for (unsigned j = 0; j < list->len; ++j) {
         qemu_plugin_reg_descriptor r = g_array_index(list, qemu_plugin_reg_descriptor, j);
+        if (!stream.arm) {
+            /* Keep this order in sync with the x86 slots in dta_stream_x86.c. */
+            static const char *names[] = {"eax","ecx","edx","ebx","esp","ebp","esi","edi"};
+            for (unsigned k=0; k<G_N_ELEMENTS(names); ++k) {
+                if (g_ascii_strcasecmp(r.name,names[k])) continue;
+                stream.gpr[k] = r.handle;
+                stream.gpr_mask |= 1u << k;
+            }
+            continue;
+        }
         if (!g_ascii_strcasecmp(r.name,"cpsr")) { stream.psr = r.handle; stream.psr_found = true; }
         static const char *names[] = {"r0","r1","r2","r3","r4","r5","r6","r7",
                                       "r8","r9","r10","r11","r12","r13","r14"};
@@ -271,6 +297,54 @@ static bool copy_bytes(uint64_t addr, void *dst, unsigned n) {
     return true;
 }
 
+/* The labels belong to the initial input and output streams, not to the
+ * current holders of fd 0 and 1. All aliases share nread and nwritten.
+ * A successful duplication outside the bounded table invalidates the run
+ * if it would make a stream alias unobservable. */
+enum { CHANNEL_NONE, CHANNEL_IN, CHANNEL_OUT };
+static uint8_t channels[4096] = { [0] = CHANNEL_IN, [1] = CHANNEL_OUT };
+static struct {
+    int64_t number;
+    uint32_t fd, argument, flags;
+} fdop;
+
+static unsigned channel_of(uint32_t fd) {
+    return fd < G_N_ELEMENTS(channels) ? channels[fd] : CHANNEL_NONE;
+}
+
+static bool changes_fd(int64_t num, uint32_t cmd) {
+    /* Target syscall numbers, not host SYS_* values. */
+    return num == 6 || num == 41 || num == 63 || num == 436 ||
+           num == (stream.arm ? 358 : 330) ||
+           ((num == 55 || num == 221) && (cmd == 0 || cmd == 1030));
+}
+
+static void finish_fd(int64_t num, int64_t ret) {
+    if (fdop.number != num) { fail("fd_sequence"); return; }
+    fdop.number = 0;
+    unsigned from = channel_of(fdop.fd);
+    if (ret < 0) {
+        /* Linux can release the descriptor even when close reports an I/O
+         * error. Never attribute subsequent reuse to an uncertain stream. */
+        if (num == 6 && from) fail("fd_close");
+        return;
+    }
+    if (num == 6) {
+        if (from) channels[fdop.fd] = CHANNEL_NONE;
+    } else if (num == 436) {
+        /* CLOSE_RANGE_CLOEXEC marks descriptors without closing them. */
+        if (!(fdop.flags & 4u)) {
+            for (uint32_t j = fdop.fd; j < G_N_ELEMENTS(channels) && j <= fdop.argument; ++j)
+                channels[j] = CHANNEL_NONE;
+        }
+    } else {
+        /* dup2 and dup3 can also overwrite a tracked fd with an unrelated
+         * descriptor. Update only on success, including the dup2(x,x) case. */
+        if (ret < (int64_t)G_N_ELEMENTS(channels)) channels[ret] = from;
+        else if (from) fail("fd_limit");
+    }
+}
+
 /* Linux i386 and ARM EABI share the four syscall numbers and 32-bit iovecs.
  * Commit only the successful prefix, including a partial final vector. */
 static void enter_io(qemu_plugin_id_t id, unsigned cpu, int64_t num, uint64_t fd, uint64_t ptr,
@@ -278,13 +352,22 @@ static void enter_io(qemu_plugin_id_t id, unsigned cpu, int64_t num, uint64_t fd
     (void)id; (void)a4; (void)a5; (void)a6; (void)a7; (void)a8;
     if (cpu || stream.failure) return;
     retire();
-    bool reading = num == 3 || num == 145;
-    if (!reading && !((num == 4 || num == 146) && fd == 1)) return;
-    if (reading && fd != 0 && !stream.active) return;
     if (stream.pending) { fail("nested_io"); return; }
+    if (changes_fd(num, (uint32_t)ptr)) {
+        stream.pending = true;
+        fdop.number = num;
+        fdop.fd = (uint32_t)fd;
+        fdop.argument = (uint32_t)ptr;
+        fdop.flags = (uint32_t)size;
+        return;
+    }
+    unsigned channel = channel_of((uint32_t)fd);
+    bool reading = num == 3 || num == 145;
+    if (!reading && !((num == 4 || num == 146) && channel == CHANNEL_OUT)) return;
+    if (reading && channel != CHANNEL_IN && !stream.active) return;
     stream.pending = true;
     stream.reading = reading;
-    stream.source = reading && fd == 0;
+    stream.source = reading && channel == CHANNEL_IN;
     stream.capacity = 0;
     bool vector = num == 145 || num == 146;
     if ((vector && size > VECTORS) || size > UINT32_MAX || ptr > UINT32_MAX) { fail("io_range"); return; }
@@ -310,9 +393,13 @@ static void enter_io(qemu_plugin_id_t id, unsigned cpu, int64_t num, uint64_t fd
 }
 
 static void leave_io(qemu_plugin_id_t id, unsigned cpu, int64_t num, int64_t ret) {
-    (void)id; (void)num;
+    (void)id;
     if (cpu || stream.failure || !stream.pending) return;
     stream.pending = false;
+    if (fdop.number) {
+        finish_fd(num, ret);
+        return;
+    }
     if (stream.trace) {
         trace_record(stream.source ? 'S' : stream.reading ? 'F' : 'O', num, ret);
         for (unsigned i = 0; i < stream.count; ++i)
@@ -362,7 +449,8 @@ static void finish(qemu_plugin_id_t id, void *unused) {
             "\"stdin\":\"%s\",\"stdout\":\"%s\",\"consumed\":%u,\"produced\":%u,"
             "\"reads\":%u,\"writes\":%u,\"calls\":%u,\"across_calls\":%u,\"steps\":%u,"
             "\"unsupported\":%u,\"first\":\"%s\",\"skipped\":%u,\"labels\":[",
-            stream.trace ? 2 : 1, stream.arm?"arm":"i386",stream.state.address?"address":"data",status,
+            stream.trace ? 2 : 1, stream.arm?"arm":"i386",stream.state.select?"select":
+            stream.state.address?"address":"data",status,
             g_checksum_get_string(stream.in_hash),g_checksum_get_string(stream.out_hash),
             stream.nread,stream.nwritten,stream.reads,stream.writes,stream.calls,stream.carried,
             stream.steps,stream.unknown,stream.unsupported,stream.skipped);
@@ -395,7 +483,8 @@ static void finish(qemu_plugin_id_t id, void *unused) {
 int tf_stream_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, char **argv) {
     const char *prefix = "tf-stream-fd=";
     if ((argc != 2 && argc != 3) || !info || info->system_emulation || !info->target_name ||
-        !g_str_has_prefix(argv[0],prefix) || (strcmp(argv[1],"tf-stream=data") && strcmp(argv[1],"tf-stream=address")))
+        !g_str_has_prefix(argv[0],prefix) || (strcmp(argv[1],"tf-stream=data") && strcmp(argv[1],"tf-stream=address")
+         && strcmp(argv[1],"tf-stream=select")))
         return -1;
     stream.arm = !strcmp(info->target_name,"arm");
     if (!stream.arm && strcmp(info->target_name,"i386")) return -1;
@@ -417,6 +506,7 @@ int tf_stream_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc, ch
     }
     stream.fd = fdopen((int)fd,"w");
     if (!stream.fd) return -1;
+    stream.state.select = !strcmp(argv[1],"tf-stream=select");
     stream.state.address = !strcmp(argv[1],"tf-stream=address");
     for (unsigned j=0; j<=(unsigned)stream.arm; ++j) {
         if (cs_open(stream.arm?CS_ARCH_ARM:CS_ARCH_X86, stream.arm?(j?CS_MODE_THUMB:CS_MODE_ARM):CS_MODE_32,
