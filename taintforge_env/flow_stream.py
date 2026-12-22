@@ -6,10 +6,14 @@ sensitivity to all alternative inputs. The optional select policy includes
 bounded byte indices and matched-pointer returns. Treat these as inferred
 dependencies, distinct from direct byte transfers.
 """
+from dataclasses import dataclass
 import hashlib
 import json
 import re
 from pathlib import Path
+
+from .flow_format import hex_padding
+from .flow_records import RecordFlow, RecordModel, fit
 
 
 def _window_start(window):
@@ -126,3 +130,71 @@ def merge_windows(events: list[dict]) -> list[list[int]]:
         for merged, part in zip(result, offsets(e)):
             merged.extend(part)
     return result
+
+
+def _selection(stdin, stdout, events):
+    if (type(stdin) is not bytes or type(stdout) is not bytes or not isinstance(events, (list, tuple))
+            or not events or len(events) > 32 or not isinstance(events[0], dict)):
+        raise ValueError('invalid stream evidence')
+    arch = events[0].get('arch')
+    records = [parse_stream((json.dumps(e) + '\n').encode('ascii'), arch, 'select',
+                            stdin, stdout, window=128*i) for i, e in enumerate(events)]
+    if records[0]['consumed'] != len(stdin):
+        raise ValueError('incomplete input for stream inference')
+    return arch, tuple(map(tuple, merge_windows(records)))
+
+
+def calibrate_records(scope: str, observations) -> RecordModel | None:
+    """Fit an optional record summary to (stdin, stdout, select windows) triples.
+
+    The caller binds scope to one specific image, command and environment,
+    independently checks CLI completion, and keeps calibration inputs separate
+    from the observations to evaluate. An ambiguous fit returns None.
+    """
+    if not isinstance(scope, str) or not scope:
+        raise ValueError('missing stream scope')
+    cases = []
+    arch = None
+    for stdin, stdout, windows in observations:
+        if len(cases) == 32:
+            raise ValueError('too many calibration observations')
+        current, labels = _selection(stdin, stdout, windows)
+        if arch is not None and arch != current:
+            raise ValueError('mixed stream architectures')
+        arch = current
+        cases.append((stdin, stdout, labels))
+    return fit(scope, arch, cases)
+
+
+@dataclass(frozen=True)
+class StreamSummary:
+    """Keep select labels, inferred padding and conditional predictions separate."""
+    labels: tuple[tuple[int, ...], ...]
+    padding: tuple[tuple[int, int], ...]
+    format_matched: bool
+    records: RecordFlow | None
+
+    def with_padding(self) -> tuple[tuple[int, ...], ...]:
+        result = list(self.labels)
+        for pos, index in self.padding:
+            result[pos] = (index,)
+        return tuple(result)
+
+
+def summarize_stream(stdin: bytes, stdout: bytes, events, *, scope: str = '',
+                     model: RecordModel | None = None, check_hex: bool = False) -> StreamSummary:
+    """Refine a complete v2 select observation after the plain CLI check.
+
+    Raw labels are always retained. A prediction describes a specific edit
+    under a fitted model and must not be unioned into the direct labels.
+    """
+    arch, labels = _selection(stdin, stdout, events)
+    records = None
+    if model is not None:
+        if not isinstance(model, RecordModel) or not scope or scope != model.scope or model.arch != arch:
+            raise ValueError('wrong record model for this stream')
+        if model.matches(stdin, stdout, labels):
+            records = RecordFlow(model, stdin, stdout)
+    inferred = hex_padding(stdin, stdout, list(map(list, labels))) if check_hex else None
+    pads = tuple((pos, tag[0]) for pos, tag in (inferred or {}).items())
+    return StreamSummary(labels, pads, inferred is not None, records)

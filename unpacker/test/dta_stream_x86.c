@@ -237,7 +237,57 @@ static Word shift(unsigned id, Word a, Word b, unsigned width, unsigned count) {
     return r;
 }
 
-bool tf_stream_x86(State *s, const cs_insn *ins) {
+/* Keep range facts only across simple instructions writing one explicit
+ * register. Never infer index limits from an observed value alone. */
+static void update_bounds(State *s, const cs_insn *ins) {
+    const cs_x86 *x = &ins->detail->x86;
+    const cs_x86_op *dst = x->operands, *src = dst + 1;
+    int d = dst->type == X86_OP_REG ? slot(dst->reg) : -1;
+    if (x->op_count != 2 || d < 0 || dst->size != 4) goto forget;
+    uint32_t zero = 0;
+    switch (ins->id) {
+    case X86_INS_MOVZX:
+        if (src->size == 1 || src->size == 2) zero = UINT32_MAX << (src->size * 8);
+        break;
+    case X86_INS_MOV:
+        if (src->type == X86_OP_REG && src->size == 4 && slot(src->reg) >= 0)
+            zero = s->zero_bits[slot(src->reg)];
+        break;
+    case X86_INS_AND:
+        if (src->type == X86_OP_IMM) {
+            uint32_t mask = src->imm;
+            if (x->opcode[0] == 0x83 && (mask & 128)) mask |= 0xffffff00u;
+            zero = s->zero_bits[d] | ~mask;
+        }
+        break;
+    case X86_INS_SHR:
+        if (src->type == X86_OP_IMM) zero = ~((~s->zero_bits[d]) >> (src->imm & 31));
+        break;
+    case X86_INS_SHL: case X86_INS_SAL: case X86_INS_OR: case X86_INS_MOVSX:
+        break;
+    default: goto forget;
+    }
+    s->zero_bits[d] = zero;
+    return;
+forget:
+    memset(s->zero_bits,0,sizeof(s->zero_bits));
+}
+
+/* Only omit sign-extension labels if the sign is invariant over every
+ * possible index of this untagged table. The low lane keeps its labels. */
+static bool fixed_sign(State *s, const cs_x86 *x, const cs_x86_op *src) {
+    if (x->addr_size != 4 || src->type != X86_OP_MEM || src->size != 1 || s->nmem != 1)
+        return false;
+    const x86_op_mem *m = &src->mem;
+    if ((m->base && m->index) || !byte_index(s,m,&s->mem[0])) return false;
+    int i = slot(m->base ? m->base : m->index);
+    if (i < 0) return false;
+    uint32_t limit = ~s->zero_bits[i];
+    if (limit > 255 || (s->concrete[i] & s->zero_bits[i])) return false;
+    return tf_stream_uniform_sign((uint32_t)m->disp,limit+1);
+}
+
+static bool propagate(State *s, const cs_insn *ins) {
     if (!ins || !ins->detail || s->nmem > 64) return false;
     const cs_x86 *x = &ins->detail->x86;
     const cs_x86_op *dst = x->operands, *src = dst+1;
@@ -286,7 +336,9 @@ bool tf_stream_x86(State *s, const cs_insn *ins) {
     if (id == X86_INS_MOV || id == X86_INS_MOVZX || id == X86_INS_MOVSX) {
         if (id == X86_INS_MOVSX) {
             if (!src->size || src->size > n) return false;
-            for (unsigned j = src->size; j < n; ++j) b.b[j] = b.b[src->size-1];
+            Tag sign = b.b[src->size-1];
+            if (s->select && sign && fixed_sign(s,x,src)) sign = 0;
+            for (unsigned j = src->size; j < n; ++j) b.b[j] = sign;
         }
         return write_op(s, dst, b);
     }
@@ -416,4 +468,13 @@ bool tf_stream_x86(State *s, const cs_insn *ins) {
     default: return false;
     }
     return write_op(s, dst, r);
+}
+
+bool tf_stream_x86(State *s, const cs_insn *ins) {
+    bool ok = propagate(s,ins);
+    if (s->select) {
+        if (ok) update_bounds(s,ins);
+        else memset(s->zero_bits,0,sizeof(s->zero_bits));
+    }
+    return ok;
 }

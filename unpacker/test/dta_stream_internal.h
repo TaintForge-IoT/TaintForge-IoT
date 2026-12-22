@@ -17,10 +17,12 @@ typedef struct {
     unsigned nmem;
     uint32_t concrete[16]; /* pre-instruction samples, valid only for bits in known */
     unsigned known;
+    uint32_t zero_bits[8]; /* x86 GPR bits proved zero on the current path */
     bool select; /* bounded byte lookup and matched-pointer return */
     bool address; /* also include address influence on loads when true */
 } State;
 bool tf_stream_sample(unsigned n);
+bool tf_stream_uniform_sign(uint32_t base, unsigned count);
 void tf_stream_arm_prepare(State *s, const cs_insn *ins, bool taken);
 void tf_stream_x86_prepare(State *s, const cs_insn *ins);
 Tag tf_stream_load(uint32_t addr);

@@ -297,6 +297,20 @@ static bool copy_bytes(uint64_t addr, void *dst, unsigned n) {
     return true;
 }
 
+/* A byte table can change between loads. Inspect this snapshot only and do
+ * not count the shadow check as a load performed by the guest. */
+bool tf_stream_uniform_sign(uint32_t base, unsigned count) {
+    uint8_t bytes[256];
+    if (!count || count > sizeof(bytes) || !copy_bytes(base,bytes,count)) return false;
+    for (unsigned j = 0; j < count; ++j) {
+        if ((bytes[j] ^ bytes[0]) & 0x80) return false;
+        uint32_t addr = base + j;
+        Shadow *m = g_hash_table_lookup(stream.pages, GUINT_TO_POINTER(addr / PAGE));
+        if (m && m->byte[addr % PAGE]) return false;
+    }
+    return true;
+}
+
 /* The labels belong to the initial input and output streams, not to the
  * current holders of fd 0 and 1. All aliases share nread and nwritten.
  * A successful duplication outside the bounded table invalidates the run
