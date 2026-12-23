@@ -13,6 +13,7 @@ import re
 from pathlib import Path
 
 from .flow_format import hex_padding
+from .flow_structure import StructureFlow, StructureModel, fit_structure
 from .flow_records import RecordFlow, RecordModel, fit
 
 
@@ -166,6 +167,35 @@ def calibrate_records(scope: str, observations) -> RecordModel | None:
     return fit(scope, arch, cases)
 
 
+def _predicates(events):
+    mask = 0
+    for event in events:
+        bits = int(event['branch_mask'], 16) | int(event['select_mask'], 16)
+        mask |= bits << event['window']
+    return mask
+
+
+def calibrate_structure(scope: str, observations) -> StructureModel | None:
+    """Infer a unique transform from disjoint (stdin, stdout, select windows) triples.
+
+    Bind scope to the executable, argv and environment. As for calibrate_records,
+    the caller must check CLI completion and the uninstrumented response.
+    """
+    if not isinstance(scope, str) or not scope:
+        raise ValueError('missing stream scope')
+    cases = []
+    arch = None
+    for stdin, stdout, windows in observations:
+        if len(cases) == 32:
+            raise ValueError('too many calibration observations')
+        current, labels = _selection(stdin, stdout, windows)
+        if arch is not None and arch != current:
+            raise ValueError('mixed stream architectures')
+        arch = current
+        cases.append((stdin, stdout, labels, _predicates(windows)))
+    return fit_structure(scope, arch, cases)
+
+
 @dataclass(frozen=True)
 class StreamSummary:
     """Keep select labels, inferred padding and conditional predictions separate."""
@@ -173,6 +203,7 @@ class StreamSummary:
     padding: tuple[tuple[int, int], ...]
     format_matched: bool
     records: RecordFlow | None
+    structure: StructureFlow | None = None
 
     def with_padding(self) -> tuple[tuple[int, ...], ...]:
         result = list(self.labels)
@@ -182,7 +213,8 @@ class StreamSummary:
 
 
 def summarize_stream(stdin: bytes, stdout: bytes, events, *, scope: str = '',
-                     model: RecordModel | None = None, check_hex: bool = False) -> StreamSummary:
+                     model: RecordModel | None = None, check_hex: bool = False,
+                     structure_model: StructureModel | None = None) -> StreamSummary:
     """Refine a complete v2 select observation after the plain CLI check.
 
     Raw labels are always retained. A prediction describes a specific edit
@@ -197,4 +229,11 @@ def summarize_stream(stdin: bytes, stdout: bytes, events, *, scope: str = '',
             records = RecordFlow(model, stdin, stdout)
     inferred = hex_padding(stdin, stdout, list(map(list, labels))) if check_hex else None
     pads = tuple((pos, tag[0]) for pos, tag in (inferred or {}).items())
-    return StreamSummary(labels, pads, inferred is not None, records)
+    structure = None
+    if structure_model is not None:
+        if (not isinstance(structure_model, StructureModel) or not scope
+                or scope != structure_model.scope or structure_model.arch != arch):
+            raise ValueError('wrong structural model for this stream')
+        if structure_model.matches(stdin, stdout, labels, _predicates(events)):
+            structure = StructureFlow(structure_model, stdin, stdout)
+    return StreamSummary(labels, pads, inferred is not None, records, structure)
