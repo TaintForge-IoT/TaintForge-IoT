@@ -180,9 +180,9 @@ def calibrate_structure(scope: str, observations, *, argv=None) -> StructureMode
 
     Bind scope to the executable, argv and environment. As for calibrate_records,
     the caller must check CLI completion and the uninstrumented response.
-    Optional argv includes argv[0]. It supplies -D/-U for source directives,
-    including symbols not present in the calibration text. Without it this
-    particular model is disabled.
+    Optional argv includes argv[0]. Pass it to enable source directives
+    (-D/-U), wrapping, column ranges, delimiter and line-number profiles.
+    These hypotheses also require corroborating byte and label evidence.
     """
     if not isinstance(scope, str) or not scope:
         raise ValueError('missing stream scope')

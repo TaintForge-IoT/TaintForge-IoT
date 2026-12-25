@@ -8,7 +8,11 @@ from dataclasses import dataclass
 from .flow_csv import matches_csv, render_csv, supports_csv
 from .flow_directives import definitions, matches_directives, render_directives, supports_directives
 from .flow_json import matches_json, render_json, supports_json
+from .flow_json import matches_numeric_json, render_numeric_json, supports_numeric_json
+from .flow_layout import LAYOUTS, fit_layout, matches_layout, render_layout
+from .flow_lines import LINES, fit_lines, matches_lines, render_lines
 from .flow_markdown import matches_markdown, render_markdown, supports_markdown
+from .flow_reflow import fit_reflow, matches_reflow, render_reflow
 
 _ALPHABET = frozenset((9, 10, *range(32, 127)))
 _COUNTERS = ('word_count', 'line_count', 'byte_count')
@@ -50,6 +54,53 @@ def _expand(data, width):
     return bytes(out)
 
 
+def _quintets(data):
+    """Most significant bit first, with zero bits in the last partial group."""
+    bits = count = 0
+    for b in data:
+        bits = (bits << 8) | b
+        count += 8
+        while count >= 5:
+            count -= 5
+            yield (bits >> count) & 31
+        bits &= (1 << count) - 1
+    if count:
+        yield bits << (5 - count)
+
+
+def _base32_shape(data, out, labels):
+    # Verify the entire byte-to-symbol map, including the unlabelled suffix.
+    n = len(data)
+    size = (n * 8 + 4) // 5
+    pad = -size % 8
+    if (not n or len(out) != size + pad + 1 or len(out) > _LIMIT or
+            out[size:] != b'=' * pad + b'\n' or len(labels) != len(out)):
+        return False
+    for j, origins in enumerate(labels):
+        start = 5 * j // 8
+        stop = min(n, (5 * j + 4) // 8 + 1)
+        if tuple(origins) != tuple(range(start, stop)):
+            return False
+    return True
+
+
+def _base32_alphabet(cases):
+    # Infer all 32 entries from calibration only. Require independent evidence
+    # for every final-block size and reject wrapping or ambiguous alphabets.
+    if {len(raw) % 5 for raw, *_ in cases} != set(range(5)):
+        return None
+    seen = {}
+    for raw, out, labels, _ in cases:
+        if not _base32_shape(raw, out, labels):
+            return None
+        for code, char in zip(_quintets(raw), out):
+            if not 33 <= char <= 126 or char == 61 or seen.setdefault(code, char) != char:
+                return None
+    if len(set(seen.values())) != 32:
+        return None
+    return bytes(seen[i] for i in range(32))
+
+
 @dataclass(frozen=True)
 class StructureModel:
     scope: str
@@ -60,6 +111,19 @@ class StructureModel:
     symbols: tuple[tuple[bytes, bool], ...] = ()
 
     def _render(self, data):
+        if self.operation == 'base32':
+            if not data or len(self.table) != 32 or 8 * ((len(data) + 4) // 5) + 1 > _LIMIT:
+                return None
+            symbols = bytes(self.table[i] for i in _quintets(data))
+            return symbols + b'=' * (-len(symbols) % 8) + b'\n'
+        if self.operation in LAYOUTS:
+            return render_layout(self.operation, self.width, self.table, data)
+        if self.operation in LINES:
+            return render_lines(self.operation, self.width, self.table, data)
+        if self.operation == 'word_wrap':
+            return render_reflow(self.width, data)
+        if self.operation == 'numeric_json':
+            return render_numeric_json(data)
         if self.operation == 'compact_json':
             return render_json(data)
         if self.operation == 'conditional_lines':
@@ -89,6 +153,16 @@ class StructureModel:
         return str(value).encode('ascii').rjust(self.width) + b'\n'
 
     def matches(self, data, stdout, labels, predicates):
+        if self.operation == 'base32':
+            return _base32_shape(data, stdout, labels) and self._render(data) == stdout
+        if self.operation in LAYOUTS:
+            return matches_layout(self.operation, self.width, self.table, data, stdout, labels, predicates)
+        if self.operation in LINES:
+            return matches_lines(self.operation, self.width, self.table, data, stdout, labels, predicates)
+        if self.operation == 'word_wrap':
+            return matches_reflow(self.width, data, stdout, labels, predicates)
+        if self.operation == 'numeric_json':
+            return matches_numeric_json(data, stdout, labels, predicates, arch=self.arch)
         if self.operation == 'compact_json':
             return matches_json(data, stdout, labels, predicates)
         if self.operation == 'conditional_lines':
@@ -169,10 +243,22 @@ def fit_structure(scope, arch, cases, *, argv=None):
     table = _table(cases)
     if table is not None:
         hypotheses.append(StructureModel(scope, arch, 'byte_map', table=table))
+    alphabet = _base32_alphabet(cases)
+    if alphabet is not None:
+        hypotheses.append(StructureModel(scope, arch, 'base32', table=alphabet))
     fits = [m for m in hypotheses if all(m.matches(*case) for case in cases)]
     symbols = definitions(argv)
     if supports_directives(cases, symbols):
         fits.append(StructureModel(scope, arch, 'conditional_lines', symbols=symbols))
+    fits.extend(StructureModel(scope, arch, op, width=w, table=sep)
+                for op, w, sep in fit_lines(cases, argv))
+    fits.extend(StructureModel(scope, arch, op, width=w, table=sep)
+                for op, w, sep in fit_layout(cases, argv))
+    wrap_width = fit_reflow(cases, argv)
+    if wrap_width is not None:
+        fits.append(StructureModel(scope, arch, 'word_wrap', width=wrap_width))
+    if supports_numeric_json(cases, arch=arch):
+        fits.append(StructureModel(scope, arch, 'numeric_json'))
     if supports_json(cases):
         fits.append(StructureModel(scope, arch, 'compact_json'))
     if supports_csv(cases):
@@ -188,6 +274,11 @@ class StructureEffect:
     positions: tuple[int, ...]
     stdout: bytes
     previous_length: int | None = None
+
+    @property
+    def length_delta(self):
+        """Signed difference in stdout bytes. A missing baseline is unknown."""
+        return None if self.previous_length is None else self.length - self.previous_length
 
     @property
     def added_positions(self):
@@ -223,8 +314,10 @@ class StructureFlow:
             raise ValueError('invalid single-byte edit')
         replacement = b'' if value is None else bytes([value])
         edited = self.stdin[:index] + replacement + self.stdin[index+delete:]
+        if len(edited) > _LIMIT:
+            return None
         result = self.model._render(edited)
-        if result is None:
+        if result is None or len(result) > _LIMIT:
             return None
         positions = tuple(i for i, (a, b) in enumerate(zip(self.stdout, result)) if a != b)
         return StructureEffect(positions, result, len(self.stdout))

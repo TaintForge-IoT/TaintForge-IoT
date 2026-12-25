@@ -52,6 +52,172 @@ static bool vector_constant(State *s, const cs_arm *a) {
     return false;
 }
 
+/* S(2n), S(2n+1) are the low and high halves of Dn. Select only a
+ * complete scalar here. VMOV.32 is the one partial-lane case below. */
+static Tag *scalar(State *s, const cs_arm_op *o, unsigned bytes) {
+    if (o->type != ARM_OP_REG || o->vector_index >= 0 || o->neon_lane >= 0) return NULL;
+    int r = o->reg;
+    if (bytes == 4 && r >= ARM_REG_S0 && r <= ARM_REG_S31) {
+        unsigned i = r - ARM_REG_S0;
+        return s->vector[i/2] + 4*(i%2);
+    }
+    if (bytes == 8 && r >= ARM_REG_D0 && r <= ARM_REG_D31)
+        return s->vector[r - ARM_REG_D0];
+    return NULL;
+}
+
+static Tag *move_word(State *s, const cs_arm_op *o, int bits) {
+    if (o->type != ARM_OP_REG || o->neon_lane >= 0) return NULL;
+    if (bits == 32 && o->reg >= ARM_REG_D0 && o->reg <= ARM_REG_D31 &&
+        (o->vector_index == 0 || o->vector_index == 1))
+        return s->vector[o->reg - ARM_REG_D0] + 4*o->vector_index;
+    if (o->vector_index >= 0) return NULL;
+    int r = slot(o->reg);
+    return (unsigned)r < 15 ? s->reg[r] : scalar(s, o, 4);
+}
+
+static bool vector_move(State *s, const cs_arm *a) {
+    const cs_arm_op *o = a->operands;
+    if (s->nmem) return false;
+    if (a->op_count == 2) {
+        if (o[1].type != ARM_OP_REG) return vector_constant(s, a);
+        Tag *dst = scalar(s, o, 8), *src = scalar(s, o+1, 8);
+        if (dst && src) {
+            memmove(dst, src, 8*sizeof(Tag));
+            return true;
+        }
+        dst = move_word(s, o, a->vector_size);
+        src = move_word(s, o+1, a->vector_size);
+        if (!dst || !src) return false;
+        memmove(dst, src, 4*sizeof(Tag));
+        return true;
+    }
+    if (a->op_count != 3) return false;
+    bool to_pair = o[0].type == ARM_OP_REG && slot(o[0].reg) >= 0;
+    Tag *d = scalar(s, o+(to_pair ? 2 : 0), 8);
+    const cs_arm_op *pair = o+(to_pair ? 0 : 1);
+    if (!d || pair[0].type != ARM_OP_REG || pair[1].type != ARM_OP_REG) return false;
+    int lo = slot(pair[0].reg), hi = slot(pair[1].reg);
+    if ((unsigned)lo >= 15 || (unsigned)hi >= 15 || (to_pair && lo == hi)) return false;
+    if (to_pair) {
+        memcpy(s->reg[lo], d, 4*sizeof(Tag));
+        memcpy(s->reg[hi], d+4, 4*sizeof(Tag));
+    } else {
+        memcpy(d, s->reg[lo], 4*sizeof(Tag));
+        memcpy(d+4, s->reg[hi], 4*sizeof(Tag));
+    }
+    return true;
+}
+
+/* A Q register is two adjacent D registers. Use the actual D subarrays
+ * rather than walking off the end of the first one. */
+static int vector_base(const cs_arm_op *o, bool quad) {
+    if (o->type != ARM_OP_REG || o->vector_index >= 0 || o->neon_lane >= 0) return -1;
+    int r = o->reg;
+    if (quad && r >= ARM_REG_Q0 && r <= ARM_REG_Q15) return 2*(r-ARM_REG_Q0);
+    if (!quad && r >= ARM_REG_D0 && r <= ARM_REG_D31) return r-ARM_REG_D0;
+    return -1;
+}
+
+static bool neon(State *s, const cs_arm *a, unsigned id) {
+    const cs_arm_op *o = a->operands;
+    if (s->nmem || !a->op_count) return false;
+    bool quad = vector_base(o,true) >= 0;
+    int dst = vector_base(o,quad);
+    if (dst < 0) return false;
+    int count = quad ? 2 : 1;
+    if (id == ARM_INS_VDUP) {
+        int width = a->vector_size;
+        if (a->op_count != 2 || o[1].type != ARM_OP_REG || (unsigned)slot(o[1].reg) >= 15 ||
+            (width != 8 && width != 16 && width != 32)) return false;
+        Word x = word(s,o[1].reg);
+        for (int k = 0; k < count; ++k)
+            for (int j = 0; j < 8; ++j) s->vector[dst+k][j] = x.b[j % (width/8)];
+        return true;
+    }
+    if (a->op_count != 3) return false;
+    int left = vector_base(o+1,quad), right = vector_base(o+2,quad);
+    if (left < 0 || right < 0) return false;
+    if (id == ARM_INS_VCGT || id == ARM_INS_VBIT) {
+        if (a->vector_size || a->vector_data != (id == ARM_INS_VCGT ?
+                ARM_VECTORDATA_U32 : ARM_VECTORDATA_INVALID)) return false;
+        for (int k = 0; k < count; ++k) {
+            Tag *d = s->vector[dst+k], *x = s->vector[left+k], *y = s->vector[right+k];
+            if (id == ARM_INS_VBIT) {
+                /* Masked bit insertion also reads the old destination. */
+                for (int j = 0; j < 8; ++j) d[j] |= x[j] | y[j];
+            } else {
+                /* Gather a full u32 lane before writing an aliased result. */
+                for (int j = 0; j < 8; j += 4) {
+                    Tag t = 0;
+                    for (int i = j; i < j+4; ++i) t |= x[i] | y[i];
+                    for (int i = j; i < j+4; ++i) d[i] = t;
+                }
+            }
+        }
+        return true;
+    }
+    if (id != ARM_INS_VORR && a->vector_data != ARM_VECTORDATA_I32) return false;
+    for (int k = 0; k < count; ++k) {
+        Tag carry_in = 0;
+        for (int j = 0; j < 8; ++j) {
+            /* A low product byte cannot depend on a higher byte, nor can
+             * a carry cross the boundary of an independent i32 lane. */
+            if (id == ARM_INS_VORR || j%4 == 0) carry_in = 0;
+            carry_in |= s->vector[left+k][j] | s->vector[right+k][j];
+            s->vector[dst+k][j] = carry_in;
+        }
+    }
+    return true;
+}
+
+/* Binary64 arithmetic and conversions mix mantissa, sign and exponent.
+ * Conservatively join all bytes of each participating scalar. The VFP
+ * comparison reaches integer conditions only through VMRS. */
+static bool vfp(State *s, const cs_arm *a, unsigned id) {
+    const cs_arm_op *o = a->operands;
+    if (s->nmem) return false;
+    if (id == ARM_INS_VMRS) {
+        if (a->op_count != 2 || o[0].type != ARM_OP_REG || o[1].type != ARM_OP_REG ||
+            o[0].reg != ARM_REG_APSR_NZCV || o[1].reg != ARM_REG_FPSCR) return false;
+        s->flags = s->fpscr_nzcv;
+        return true;
+    }
+    bool compare = id == ARM_INS_VCMP;
+    if (id == ARM_INS_VNEG) {
+        if (a->op_count != 2 || a->vector_data != ARM_VECTORDATA_F64) return false;
+        Tag *dst = scalar(s,o,8), *src = scalar(s,o+1,8);
+        if (!dst || !src) return false;
+        /* VNEG toggles the sign bit without mixing bytes. */
+        memmove(dst,src,8*sizeof(Tag));
+        return true;
+    }
+    unsigned input = 8, output = 8;
+    if (id == ARM_INS_VCVT) {
+        if (a->op_count != 2) return false;
+        switch (a->vector_data) {
+        case ARM_VECTORDATA_F64U32: case ARM_VECTORDATA_F64S32: input = 4; break;
+        case ARM_VECTORDATA_U32F64: case ARM_VECTORDATA_S32F64: output = 4; break;
+        default: return false;
+        }
+    } else if (a->vector_data != ARM_VECTORDATA_F64 ||
+               a->op_count != (compare ? 2 : 3)) return false;
+    Tag tags = 0;
+    for (unsigned i = compare ? 0 : 1; i < a->op_count; ++i) {
+        if (compare && i == 1 && o[i].type == ARM_OP_IMM && !o[i].imm) continue;
+        Tag *src = scalar(s,o+i,input);
+        if (!src) return false;
+        for (unsigned j = 0; j < input; ++j) tags |= src[j];
+    }
+    if (compare) s->fpscr_nzcv = tags;
+    else {
+        Tag *dst = scalar(s,o,output);
+        if (!dst) return false;
+        for (unsigned j = 0; j < output; ++j) dst[j] = tags;
+    }
+    return true;
+}
+
 /* An unknown register shift can select any source byte. Immediate shifts
  * route each output bit to its source, then coalesce within byte lanes. */
 static Word shift(const State *s, Word v, unsigned kind, unsigned n) {
@@ -117,12 +283,41 @@ static Word add(Word x, Word y, uint32_t u, uint32_t v) {
     return x;
 }
 
-static bool byte_index(const cs_arm *a) {
+/* Accept a register-offset read only, with no implicit pointer update.
+ * For wide loads the index is in elements. A32 also uses an unscaled
+ * byte offset for LDRH. Do not treat an arbitrary pointer as a selector. */
+static bool table_read(const cs_arm *a, unsigned id) {
+    if (a->op_count != 2 || a->writeback) return false;
     const cs_arm_op *m = &a->operands[1];
-    return a->op_count == 2 && !a->writeback && m->type == ARM_OP_MEM &&
-        !m->subtracted && !m->shift.type && !m->mem.disp && !m->mem.lshift &&
-        m->mem.scale == 1 && (unsigned)slot(m->mem.base) < 15 &&
-        (unsigned)slot(m->mem.index) < 15;
+    if (m->type != ARM_OP_MEM || m->subtracted || m->mem.disp ||
+        m->mem.scale != 1 || (unsigned)slot(m->mem.base) >= 15 ||
+        (unsigned)slot(m->mem.index) >= 15 || m->mem.base == m->mem.index)
+        return false;
+    unsigned kind = m->shift.type, n = m->shift.value;
+    if (m->mem.lshift && (kind != ARM_SFT_LSL || m->mem.lshift != (int)n))
+        return false;
+    if (id == ARM_INS_LDR)
+        return kind == ARM_SFT_LSL && n == 2;
+    if (id == ARM_INS_LDRH || id == ARM_INS_LDRSH)
+        return !kind || (kind == ARM_SFT_LSL && n == 1);
+    if (id != ARM_INS_LDRB && id != ARM_INS_LDRSB) return false;
+    return !kind || ((kind == ARM_SFT_LSL || kind == ARM_SFT_LSR) && n && n <= 7);
+}
+
+/* Use the pre-instruction registers even when the destination aliases
+ * the index. Reject wrapped addresses and require the observed read. */
+static Tag table_tag(const State *s, const cs_arm *a, Word idx, unsigned width, uint32_t start) {
+    const cs_arm_op *m = &a->operands[1];
+    int bi = slot(m->mem.base), ii = slot(m->mem.index);
+    if (!(s->known & (1u << bi)) || !(s->known & (1u << ii))) return 0;
+    uint64_t offset = s->concrete[ii];
+    if (width > 1 && offset > 255) return 0;
+    if (m->shift.type == ARM_SFT_LSL) offset <<= m->shift.value;
+    if (m->shift.type == ARM_SFT_LSR) offset >>= m->shift.value;
+    /* A byte lookup must stay within the first 256 bytes after shifting.
+     * A shift of at most seven bits cannot discard an entire source byte. */
+    if (width == 1 && offset > 255) return 0;
+    return s->concrete[bi] + offset == start ? all(idx) : 0;
 }
 
 /* One single-threaded stream. Follow just a byte comparison selecting the
@@ -172,7 +367,7 @@ void tf_stream_arm_prepare(State *s, const cs_insn *ins, bool taken) {
     unsigned n = a->op_count, id = ins->id;
     if (match.stage) pointer_step(s,ins,taken);
     if (!taken) return;
-    if (s->select && id == ARM_INS_LDRB && byte_index(a) &&
+    if (s->select && table_read(a,id) &&
         !all(word(s,o[1].mem.base)) && all(word(s,o[1].mem.index))) {
         tf_stream_sample(slot(o[1].mem.index));
         tf_stream_sample(slot(o[1].mem.base));
@@ -192,7 +387,7 @@ void tf_stream_arm_prepare(State *s, const cs_insn *ins, bool taken) {
 static bool transfer(State *s, const cs_arm *a, unsigned id, bool store,
                      unsigned width, bool sign, unsigned first, unsigned count,
                      int base, int index, int post) {
-    bool exclusive = id == ARM_INS_STREX;
+    bool exclusive = id == ARM_INS_STREX || id == ARM_INS_STREXB || id == ARM_INS_STREXH;
     unsigned required = count * width;
     if (!count || first + count > a->op_count) return false;
     uint32_t start = 0;
@@ -213,9 +408,9 @@ static bool transfer(State *s, const cs_arm *a, unsigned id, bool store,
         const cs_arm_op *o = &a->operands[first+i];
         if (o->type != ARM_OP_REG) return false;
         int r = o->reg;
-        if (width == 8) {
-            if (r < ARM_REG_D0 || r > ARM_REG_D31 || o->vector_index >= 0) return false;
-            regs[i] = s->vector[r - ARM_REG_D0];
+        if (width == 8 || id == ARM_INS_VLDR || id == ARM_INS_VSTR) {
+            regs[i] = scalar(s,o,width);
+            if (!regs[i]) return false;
         } else {
             if (slot(r) < 0) return false;
             regs[i] = s->reg[slot(r)];
@@ -223,12 +418,8 @@ static bool transfer(State *s, const cs_arm *a, unsigned id, bool store,
     }
     Word b = word(s,base), idx = word(s,index);
     Tag addr = s->address ? all(b) | all(idx) : 0;
-    if (s->select && id == ARM_INS_LDRB && !all(b) && all(idx) && byte_index(a)) {
-        int bi = slot(base), ii = slot(index);
-        if ((s->known & (1u << bi)) && (s->known & (1u << ii)) &&
-            s->concrete[ii] <= 255 && (uint64_t)s->concrete[bi] + s->concrete[ii] == start)
-            addr |= all(idx);
-    }
+    if (s->select && !store && !all(b) && all(idx) && table_read(a,id))
+        addr |= table_tag(s,a,idx,width,start);
     for (unsigned i = 0; i < count; ++i) {
         Tag *r = regs[i];
         for (unsigned j = 0; j < width; ++j) {
@@ -259,7 +450,7 @@ static bool memop(State *s, const cs_arm *a, unsigned id, bool store,
     const cs_arm_op *o = a->operands;
     unsigned i = 0;
     while (i < a->op_count && o[i].type == ARM_OP_REG) ++i;
-    unsigned first = id == ARM_INS_STREX;
+    unsigned first = id == ARM_INS_STREX || id == ARM_INS_STREXB || id == ARM_INS_STREXH;
     if (i <= first || i >= a->op_count || o[i].type != ARM_OP_MEM) return false;
     int post = i+1 < a->op_count && o[i+1].type == ARM_OP_REG ? o[i+1].reg : 0;
     return transfer(s,a,id,store,width,sign,first,i-first,o[i].mem.base,o[i].mem.index,post);
@@ -317,18 +508,30 @@ bool tf_stream_arm(State *s, const cs_insn *ins) {
     case ARM_INS_STM: case ARM_INS_STMDB: case ARM_INS_STMDA: case ARM_INS_STMIB:
         return n && transfer(s,a,id,true,4,false,1,n-1,o[0].reg,0,0);
     case ARM_INS_LDR: case ARM_INS_LDRD: case ARM_INS_LDREX: return memop(s,a,id,false,4,false);
-    case ARM_INS_LDRB: case ARM_INS_LDRSB: return memop(s,a,id,false,1,id==ARM_INS_LDRSB);
-    case ARM_INS_LDRH: case ARM_INS_LDRSH: return memop(s,a,id,false,2,id==ARM_INS_LDRSH);
+    case ARM_INS_LDREXB: case ARM_INS_LDRB: case ARM_INS_LDRSB: return memop(s,a,id,false,1,id==ARM_INS_LDRSB);
+    case ARM_INS_LDREXH: case ARM_INS_LDRH: case ARM_INS_LDRSH: return memop(s,a,id,false,2,id==ARM_INS_LDRSH);
     case ARM_INS_STR: case ARM_INS_STRD: case ARM_INS_STREX: return memop(s,a,id,true,4,false);
-    case ARM_INS_STRB: return memop(s,a,id,true,1,false);
-    case ARM_INS_STRH: return memop(s,a,id,true,2,false);
-    case ARM_INS_VLDR: case ARM_INS_VLD1: return memop(s,a,id,false,8,false);
-    case ARM_INS_VSTR: case ARM_INS_VST1: return memop(s,a,id,true,8,false);
+    case ARM_INS_STREXB: case ARM_INS_STRB: return memop(s,a,id,true,1,false);
+    case ARM_INS_STREXH: case ARM_INS_STRH: return memop(s,a,id,true,2,false);
+    case ARM_INS_VLDR: case ARM_INS_VSTR:
+        return n == 2 && memop(s,a,id,id == ARM_INS_VSTR,scalar(s,o,4) ? 4 : 8,false);
+    case ARM_INS_VLD1: return memop(s,a,id,false,8,false);
+    case ARM_INS_VST1: return memop(s,a,id,true,8,false);
     case ARM_INS_VMOV:
 #if CS_API_MAJOR >= 5
-    case ARM_INS_FCONSTD:
+    case ARM_INS_FCONSTD: case ARM_INS_FMDHR: case ARM_INS_FMDLR:
 #endif
-        return vector_constant(s,a);
+        return vector_move(s,a);
+    case ARM_INS_VCGT: case ARM_INS_VBIT:
+    case ARM_INS_VDUP: case ARM_INS_VORR: return neon(s,a,id);
+    case ARM_INS_VMUL:
+        if (a->vector_data == ARM_VECTORDATA_I32) return neon(s,a,id);
+        return vfp(s,a,id);
+    case ARM_INS_VADD: case ARM_INS_VSUB: case ARM_INS_VDIV: case ARM_INS_VCVT:
+    case ARM_INS_VNEG: case ARM_INS_VCMP: case ARM_INS_VMRS: return vfp(s,a,id);
+#if CS_API_MAJOR >= 5
+    case ARM_INS_FMSTAT: return vfp(s,a,ARM_INS_VMRS);
+#endif
     case ARM_INS_CMP: case ARM_INS_CMN: case ARM_INS_TEQ: case ARM_INS_TST:
         if (n != 2) return false;
         s->flags = all(operand(s,o)) | all(operand(s,o+1));

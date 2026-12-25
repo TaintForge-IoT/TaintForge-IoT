@@ -9,11 +9,12 @@ import re
 _LIMIT = 4096
 _HEADING = re.compile(br'(#{1,6})(?=[ \t]|$) *(.*)')
 _LIST = re.compile(br'([-+*])(?:[ \t](.*))?')
+_ORDERED = re.compile(br'([0-9]{1,9})\.(?: (.*))?')
 _UNSAFE = re.compile(br'^(?:[ >]|[-+*](?: |$)|[0-9]{1,9}[.)](?: |$)|[=~-]+$)')
 # A delimiter that appears only once cannot form a pair. Reject ambiguous
 # runs that might pair across inline spans or lines.
 _INLINE = re.compile(
-    br'(?P<bold>\*\*|__)(?P<strong>[A-Za-z0-9]+)(?P=bold)'
+    br'(?P<bold>\*\*|__)(?P<strong>[A-Za-z0-9]+[!?.,:;]?)(?P=bold)'
     br'|(?P<uneven>[*_])(?P<word>[A-Za-z0-9]+)(?P=uneven){2}(?=[ !?.,:;]|$)'
     br'|(?P<mark>[*_])(?P<em>[A-Za-z0-9]+)(?P=mark)'
     br'|\x60(?P<code>[A-Za-z0-9 .-]+)\x60'
@@ -72,7 +73,13 @@ def _blocks(data):
                     paired[marker] += 2 * len(m['mark'] or m['bold'])
                 tag = m.lastgroup.encode('ascii')
                 emit(b'<' + tag + b'>')
-                copy(m.lastgroup)
+                # The inline tokenizer handles an image opener separately.
+                # A literal '!' before the closing run is emitted unlabelled.
+                if m['strong'] and m['strong'].endswith(b'!'):
+                    emit(m['strong'][:-1], offset + m.start('strong'))
+                    emit(b'!')
+                else:
+                    copy(m.lastgroup)
                 emit(b'</' + tag + b'>')
             elif m['word']:
                 # A run of one followed by two cannot pair if the first
@@ -114,6 +121,7 @@ def _blocks(data):
     # Leave a list item open until the next line establishes whether
     # it continues the same paragraph, starts another item or ends the list.
     closer = {b'': b'', b'p': b'</p>\n', b'>': b'</p>\n</blockquote>\n',
+              b'ol': b'</li>\n</ol>\n',
               b'-': b'</li>\n</ul>\n', b'*': b'</li>\n</ul>\n', b'+': b'</li>\n</ul>\n'}
     offset = 0
     for line in data.splitlines(keepends=True):
@@ -121,7 +129,7 @@ def _blocks(data):
         start = offset
         offset += len(line)
         if not text.strip(b' \t'):
-            blank_after_list |= current in (b'-', b'*', b'+')
+            blank_after_list |= current in (b'-', b'*', b'+', b'ol')
             emit(closer[current])
             current = b''
             continue
@@ -137,9 +145,19 @@ def _blocks(data):
             text = text.lstrip(b' ')
         heading = _HEADING.fullmatch(text)
         item = _LIST.fullmatch(text)
+        ordered = _ORDERED.fullmatch(text)
+        # Only a list starting with one can interrupt an open paragraph.
+        # A later marker with another number remains literal in that case.
+        literal = bool(ordered and current == b'p' and int(ordered[1]) != 1)
         if heading:
             kind = b'h'
             content = heading[2]
+        elif ordered and not literal:
+            if (blank_after_list or current not in (b'', b'p', b'ol')
+                    or (current != b'ol' and int(ordered[1]) != 1)):
+                return None
+            kind, content = b'ol', ordered[2] or b''
+            item = ordered
         elif item:
             if blank_after_list:
                 return None
@@ -157,7 +175,10 @@ def _blocks(data):
             # Exclude ambiguous setext headings and adjacent empty items.
             if current or (offset < len(data) and data[offset] in b' \t>+-*'):
                 return None
-            if item:
+            if ordered:
+                emit(b'<ol>\n<li></li>\n</ol>\n')
+                blank_after_list = True
+            elif item:
                 emit(b'<ul>\n<li></li>\n</ul>\n')
                 blank_after_list = True
             elif kind == b'>':
@@ -169,7 +190,7 @@ def _blocks(data):
             head = content.rstrip(b'#')
             if len(head) < len(content) and head.endswith(b' '):
                 content = head.rstrip(b' ')
-        if (_UNSAFE.match(content) or (content.startswith(b'#') and _HEADING.fullmatch(content))
+        if ((not literal and _UNSAFE.match(content)) or (content.startswith(b'#') and _HEADING.fullmatch(content))
                 or (b'\t' in content and not (heading and content.startswith(b'\t')))):
             return None
         hard = content.endswith(b'  ') and kind == b'p'
@@ -181,7 +202,9 @@ def _blocks(data):
             return None
         if kind != current:
             emit(closer[current])
-            if item:
+            if kind == b'ol':
+                emit(b'<ol>\n')
+            elif item:
                 emit(b'<ul>\n')
             elif kind == b'>':
                 emit(b'<blockquote>\n<p>')
