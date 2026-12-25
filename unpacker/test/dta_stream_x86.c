@@ -1,4 +1,4 @@
-/* Explicit byte flow in 32-bit integer code. Reads use the observed addresses,
+/* Explicit byte flow in 32-bit code. Reads use the observed addresses,
  * including the order of individual REP iterations, not a decoded EA guess. */
 #include "dta_stream_internal.h"
 
@@ -98,6 +98,41 @@ static const Access *access_of(const State *s, bool writing) {
     for (unsigned j = 0; j < s->nmem; ++j)
         if (s->mem[j].store == writing) return &s->mem[j];
     return NULL;
+}
+
+/* Keep the source layout on the x87 stack for memory transfers. Only
+ * entries pushed during this observation are known. Arithmetic, register
+ * forms and extended-real operands still make the stream partial. */
+static bool x87_transfer(State *s, const cs_x86 *x, unsigned id) {
+    const cs_x86_op *op = x->operands;
+    const Access *m = s->mem;
+    unsigned n = op->size, depth = s->x87_depth;
+    if (x->op_count != 1 || op->type != X86_OP_MEM || (n != 4 && n != 8) ||
+        s->nmem != 1 || m->size != n || m->store != (id != X86_INS_FLD) ||
+        m->addr > UINT32_MAX - (n - 1) || depth > 8)
+        return false;
+    if (id == X86_INS_FLD) {
+        if (depth == 8) return false;
+        Tag addr = s->address ? all(address(s, &op->mem)) : 0;
+        for (unsigned j = 0; j < n; ++j)
+            s->x87[depth].lane[j] = tf_stream_load(m->addr + j) | addr;
+        s->x87[depth].width = n;
+        ++s->x87_depth;
+        return true;
+    }
+    if (!depth) return false;
+    unsigned width = s->x87[depth-1].width;
+    if (width != 4 && width != 8) return false;
+    const Tag *lane = s->x87[depth-1].lane;
+    Tag sources = combine(lane, width);
+    for (unsigned j = 0; j < n; ++j) {
+        /* Across a format conversion, conservatively combine source lanes.
+         * Widening a binary32 significand to binary64 adds 29 zero bits. */
+        Tag t = width == n ? lane[j] : (n == 8 && j < 3 ? 0 : sources);
+        tf_stream_store(m->addr + j, t);
+    }
+    if (id == X86_INS_FSTP) --s->x87_depth;
+    return true;
 }
 
 /* Only the select policy follows a matched-byte comparison through a
@@ -299,6 +334,8 @@ static bool propagate(State *s, const cs_insn *ins) {
         return write_op(s, dst, r);
     }
     switch (id) {
+    case X86_INS_FLD: case X86_INS_FST: case X86_INS_FSTP:
+        return x87_transfer(s, x, id);
     case X86_INS_NOP: case X86_INS_CLD: case X86_INS_STD: case X86_INS_JMP:
     case X86_INS_RET: case X86_INS_ENDBR32: case X86_INS_PAUSE: return true;
     case X86_INS_CLC: case X86_INS_STC: s->reg[CF][0] = 0; return true;

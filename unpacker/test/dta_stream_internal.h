@@ -13,6 +13,8 @@ typedef struct {
     bool shift_known;
     unsigned shift_count;
     Tag vector[32][8];
+    struct { Tag lane[8]; unsigned width; } x87[8];
+    unsigned x87_depth;
     Access mem[64];
     unsigned nmem;
     uint32_t concrete[16]; /* pre-instruction samples, valid only for bits in known */

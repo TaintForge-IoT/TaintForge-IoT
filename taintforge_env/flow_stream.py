@@ -175,11 +175,14 @@ def _predicates(events):
     return mask
 
 
-def calibrate_structure(scope: str, observations) -> StructureModel | None:
+def calibrate_structure(scope: str, observations, *, argv=None) -> StructureModel | None:
     """Infer a unique transform from disjoint (stdin, stdout, select windows) triples.
 
     Bind scope to the executable, argv and environment. As for calibrate_records,
     the caller must check CLI completion and the uninstrumented response.
+    Optional argv includes argv[0]. It supplies -D/-U for source directives,
+    including symbols not present in the calibration text. Without it this
+    particular model is disabled.
     """
     if not isinstance(scope, str) or not scope:
         raise ValueError('missing stream scope')
@@ -193,7 +196,7 @@ def calibrate_structure(scope: str, observations) -> StructureModel | None:
             raise ValueError('mixed stream architectures')
         arch = current
         cases.append((stdin, stdout, labels, _predicates(windows)))
-    return fit_structure(scope, arch, cases)
+    return fit_structure(scope, arch, cases, argv=argv)
 
 
 @dataclass(frozen=True)

@@ -1,16 +1,37 @@
-"""Conditional predictions for a single edit to a checked ASCII input.
+"""Conditional predictions for a single edit to a checked input.
 
 Fit from independent executions. These hypotheses never replace stream labels.
 The caller identifies the executable, arguments and environment in the scope.
 """
 from dataclasses import dataclass
 
+from .flow_csv import matches_csv, render_csv, supports_csv
+from .flow_directives import definitions, matches_directives, render_directives, supports_directives
+from .flow_json import matches_json, render_json, supports_json
+from .flow_markdown import matches_markdown, render_markdown, supports_markdown
+
 _ALPHABET = frozenset((9, 10, *range(32, 127)))
+_COUNTERS = ('word_count', 'line_count', 'byte_count')
+_COUNT_TEXT = _ALPHABET.union(b'\v\f\r')
 _LIMIT = 4096
 
 
 def _text(data):
     return type(data) is bytes and len(data) <= _LIMIT and _ALPHABET.issuperset(data)
+
+
+def _count_text(data, words=False):
+    """Keep byte coordinates for UTF-8. Avoid locale-sensitive word boundaries."""
+    if type(data) is not bytes or len(data) > _LIMIT:
+        return False
+    if data.isascii():
+        return _COUNT_TEXT.issuperset(data)
+    try:
+        text = data.decode('utf-8')
+    except UnicodeDecodeError:
+        return False
+    return all(ord(c) in _COUNT_TEXT if c.isascii() else not (words and c.isspace())
+               for c in text)
 
 
 def _expand(data, width):
@@ -36,9 +57,22 @@ class StructureModel:
     operation: str
     width: int = 0
     table: bytes = b''
+    symbols: tuple[tuple[bytes, bool], ...] = ()
 
     def _render(self, data):
-        if not _text(data):
+        if self.operation == 'compact_json':
+            return render_json(data)
+        if self.operation == 'conditional_lines':
+            return render_directives(data, self.symbols)
+        if self.operation == 'quoted_csv':
+            return render_csv(data)
+        if self.operation == 'markdown_blocks':
+            return render_markdown(data)
+        if self.operation in _COUNTERS:
+            if (not _count_text(data, self.operation == 'word_count')
+                    or type(self.width) is not int or not 0 <= self.width < _LIMIT):
+                return None
+        elif not _text(data):
             return None
         if self.operation == 'byte_count':
             value = len(data)
@@ -52,9 +86,17 @@ class StructureModel:
             return data.translate(self.table)
         else:
             raise ValueError('invalid structural hypothesis')
-        return str(value).encode('ascii') + b'\n'
+        return str(value).encode('ascii').rjust(self.width) + b'\n'
 
     def matches(self, data, stdout, labels, predicates):
+        if self.operation == 'compact_json':
+            return matches_json(data, stdout, labels, predicates)
+        if self.operation == 'conditional_lines':
+            return matches_directives(data, stdout, labels, predicates, self.symbols)
+        if self.operation == 'quoted_csv':
+            return matches_csv(data, stdout, labels, predicates)
+        if self.operation == 'markdown_blocks':
+            return matches_markdown(data, stdout, labels, predicates)
         if not _text(stdout) or self._render(data) != stdout or len(labels) != len(stdout):
             return False
         # A predicate hit is a guard, never a per-output dependence. A length
@@ -103,14 +145,24 @@ def _table(cases):
     return bytes(seen.get(i, i) for i in range(256))
 
 
-def fit_structure(scope, arch, cases):
+def _count_width(cases):
+    """Only leading spaces provide evidence of a minimum decimal field width."""
+    widths = {len(out) - 1 for _, out, _, _ in cases if out.startswith(b' ')}
+    if len(widths) > 1:
+        return None
+    return next(iter(widths), 0)
+
+
+def fit_structure(scope, arch, cases, *, argv=None):
     if (len(cases) < 3 or len({data for data, *_ in cases}) != len(cases)
-            or not all(_text(data) and _text(out) for data, out, *_ in cases)):
+            or not all(type(data) is bytes and len(data) <= _LIMIT
+                       and type(out) is bytes and len(out) <= _LIMIT for data, out, *_ in cases)):
         return None
     hypotheses = []
-    if len({len(raw) for raw, *_ in cases}) >= 3 and len({out for _, out, *_ in cases}) >= 3:
-        for operation in ('word_count', 'line_count', 'byte_count'):
-            hypotheses.append(StructureModel(scope, arch, operation))
+    width = _count_width(cases)
+    if width is not None and len({len(raw) for raw, *_ in cases}) >= 3 and len({out for _, out, *_ in cases}) >= 3:
+        for operation in _COUNTERS:
+            hypotheses.append(StructureModel(scope, arch, operation, width=width))
     if (sum(b'\t' in raw for raw, *_ in cases) >= 2
             and any(b'\n' in raw and b'\t' in raw.split(b'\n', 1)[1] for raw, *_ in cases)):
         hypotheses.extend(StructureModel(scope, arch, 'tab_stops', width=n) for n in range(2, 33))
@@ -118,6 +170,15 @@ def fit_structure(scope, arch, cases):
     if table is not None:
         hypotheses.append(StructureModel(scope, arch, 'byte_map', table=table))
     fits = [m for m in hypotheses if all(m.matches(*case) for case in cases)]
+    symbols = definitions(argv)
+    if supports_directives(cases, symbols):
+        fits.append(StructureModel(scope, arch, 'conditional_lines', symbols=symbols))
+    if supports_json(cases):
+        fits.append(StructureModel(scope, arch, 'compact_json'))
+    if supports_csv(cases):
+        fits.append(StructureModel(scope, arch, 'quoted_csv'))
+    if supports_markdown(cases):
+        fits.append(StructureModel(scope, arch, 'markdown_blocks'))
     return fits[0] if len(fits) == 1 else None
 
 
@@ -126,6 +187,21 @@ class StructureEffect:
     """Absolute positions changed in the shared span and the complete new stdout."""
     positions: tuple[int, ...]
     stdout: bytes
+    previous_length: int | None = None
+
+    @property
+    def added_positions(self):
+        """Absolute offsets now present beyond the old end, not an alignment."""
+        if self.previous_length is None:
+            return None
+        return range(self.previous_length, self.length)
+
+    @property
+    def removed_positions(self):
+        """Absolute offsets which no longer exist in the shortened output."""
+        if self.previous_length is None:
+            return None
+        return range(self.length, self.previous_length)
 
     @property
     def length(self):
@@ -151,4 +227,4 @@ class StructureFlow:
         if result is None:
             return None
         positions = tuple(i for i, (a, b) in enumerate(zip(self.stdout, result)) if a != b)
-        return StructureEffect(positions, result)
+        return StructureEffect(positions, result, len(self.stdout))

@@ -30,6 +30,28 @@ static bool put(State *s, int r, Word v) {
 static Tag all(Word v) { return v.b[0] | v.b[1] | v.b[2] | v.b[3]; }
 static Word repeat(Tag x) { return (Word){{x,x,x,x}}; }
 
+/* An immediate replaces the entire destination. Qn aliases D(2n) and
+ * D(2n+1). Register sources and partial-lane moves need other semantics. */
+static bool vector_constant(State *s, const cs_arm *a) {
+    const cs_arm_op *o = a->operands;
+    if (s->nmem || a->op_count != 2 || o[0].type != ARM_OP_REG ||
+        o[0].vector_index >= 0 || o[0].neon_lane >= 0) return false;
+    bool i32 = a->vector_data == ARM_VECTORDATA_I32 && o[1].type == ARM_OP_IMM;
+    bool f64 = a->vector_data == ARM_VECTORDATA_F64 && o[1].type == ARM_OP_FP;
+    int r = o[0].reg;
+    if ((i32 || f64) && r >= ARM_REG_D0 && r <= ARM_REG_D31) {
+        memset(s->vector[r - ARM_REG_D0], 0, sizeof(s->vector[0]));
+        return true;
+    }
+    if (i32 && r >= ARM_REG_Q0 && r <= ARM_REG_Q15) {
+        int d = 2 * (r - ARM_REG_Q0);
+        memset(s->vector[d], 0, sizeof(s->vector[0]));
+        memset(s->vector[d+1], 0, sizeof(s->vector[0]));
+        return true;
+    }
+    return false;
+}
+
 /* An unknown register shift can select any source byte. Immediate shifts
  * route each output bit to its source, then coalesce within byte lanes. */
 static Word shift(const State *s, Word v, unsigned kind, unsigned n) {
@@ -155,7 +177,8 @@ void tf_stream_arm_prepare(State *s, const cs_insn *ins, bool taken) {
         tf_stream_sample(slot(o[1].mem.index));
         tf_stream_sample(slot(o[1].mem.base));
     }
-    if (n < 2 || (id != ARM_INS_ADD && id != ARM_INS_ADDW && id != ARM_INS_AND)) return;
+    if (n < 2 || (id != ARM_INS_ADD && id != ARM_INS_ADDW &&
+                  id != ARM_INS_AND && id != ARM_INS_UXTAB)) return;
     if (id == ARM_INS_AND && o[n-1].type == ARM_OP_IMM) return;
     if (!(all(operand(s,&o[n-2])) | all(operand(s,&o[n-1])))) return;
     for (unsigned j = n-2; j < n; ++j) {
@@ -301,6 +324,11 @@ bool tf_stream_arm(State *s, const cs_insn *ins) {
     case ARM_INS_STRH: return memop(s,a,id,true,2,false);
     case ARM_INS_VLDR: case ARM_INS_VLD1: return memop(s,a,id,false,8,false);
     case ARM_INS_VSTR: case ARM_INS_VST1: return memop(s,a,id,true,8,false);
+    case ARM_INS_VMOV:
+#if CS_API_MAJOR >= 5
+    case ARM_INS_FCONSTD:
+#endif
+        return vector_constant(s,a);
     case ARM_INS_CMP: case ARM_INS_CMN: case ARM_INS_TEQ: case ARM_INS_TST:
         if (n != 2) return false;
         s->flags = all(operand(s,o)) | all(operand(s,o+1));
@@ -375,6 +403,30 @@ bool tf_stream_arm(State *s, const cs_insn *ins) {
     case ARM_INS_ADD: case ARM_INS_ADDW:
         r = add(x,y,upper(s,&o[n-2],x),upper(s,&o[n-1],y));
         break;
+    case ARM_INS_UXTAB: {
+        /* The shifter selects a byte before zero extension and addition.
+         * Only a sampled, unlabelled byte can tighten the carry bound. */
+        if (n != 3 || dst == ARM_REG_PC || o[1].type != ARM_OP_REG ||
+            (unsigned)slot(o[1].reg) >= 15 || o[1].shift.type ||
+            o[2].type != ARM_OP_REG || (unsigned)slot(o[2].reg) >= 15 ||
+            (o[2].shift.type && o[2].shift.type != ARM_SFT_ROR)) return false;
+        unsigned rot = o[2].shift.value, j = slot(o[2].reg);
+        if (rot > 24 || rot % 8 || (rot && !o[2].shift.type)) return false;
+        unsigned bound = !y.b[0] && (s->known & (1u << j)) ?
+                         (s->concrete[j] >> rot) & 255 : 255;
+        r = add(x,(Word){{y.b[0]}},upper(s,o+1,x),bound);
+        break;
+    }
+    case ARM_INS_RSC:
+        /* A32 Operand2 - Rn - (1 - C). Capstone 5 reports update_flags
+         * even on RSC without S, so read bit 20 of the A32 encoding. */
+        if (n != 3 || ins->size != 4 || dst == ARM_REG_PC ||
+            o[1].type != ARM_OP_REG || slot(o[1].reg) < 0 ||
+            (o[2].type != ARM_OP_IMM &&
+             (o[2].type != ARM_OP_REG || slot(o[2].reg) < 0))) return false;
+        r = same ? repeat(s->flags) : carry(x,y,s->flags);
+        if (ins->bytes[2] & 0x10) s->flags = all(r);
+        return put(s,dst,r);
     case ARM_INS_SUB: case ARM_INS_SUBW:
     case ARM_INS_RSB: case ARM_INS_ADC: case ARM_INS_SBC: case ARM_INS_MUL:
         if (same && (id==ARM_INS_SUB || id==ARM_INS_RSB)) break;
