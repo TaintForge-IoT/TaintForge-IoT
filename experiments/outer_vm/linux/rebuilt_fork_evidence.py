@@ -9,7 +9,8 @@ from taintforge_env.rebuilt_input import import_rebuilt
 from unpacker import unpack
 from unpacker.mvp import ct_elf
 from .fork_case import PACKED_SHA256, PROBE_CASE, PROBE_REPLY, REBUILT_SHA256, digest
-from .fork_evidence import MIB, PLUGIN, QEMU, disk_file, save_file
+from .fork_evidence import PLUGIN, QEMU, save_file
+from .output import report_text
 
 
 RECORDS = ("cases.json", "summary.json", "rebuild.json", "comparisons.json", "runtime.json",
@@ -94,16 +95,16 @@ def verify_archive(local, recorded, writer, plugin, qemu_sha):
         require(reconstruction == read("rebuild.json") and decoded.read_bytes() == (local / "rebuilt.elf").read_bytes(),
                 "archived ELF differs from the host reconstruction")
         receipt = import_rebuilt(local, Path(tmp) / "imported.elf")
-    return receipt, {"archive": local.name, "capture_session_id": run.session_id,
+    return receipt, {"archive": local.name, "capture_session_id": report_text(run.session_id),
                      "packed_sha256": receipt["packed_sha256"], "rebuilt_sha256": receipt["rebuilt_sha256"],
                      "observed_dump_sha256": receipt["dump_sha256"], "reconstructed_from_dump": True,
                      "probe_replays": 4}
 
 
-def collect_archives(disk, boot, destination, writers, runtime):
+def collect_archives(reader, boot, destination, writers, runtime):
     tools = destination / "unpack-runtime"
     for suffix in ("", ".runtime.json"):
-        save_file(disk, Path(PLUGIN).parent, tools, Path(PLUGIN).name + suffix, 8 * MIB)
+        save_file(reader, Path(PLUGIN).parent, tools, Path(PLUGIN).name + suffix, "plugin")
     plugin = Phase1Runtime.load(tools / Path(PLUGIN).name)
     require(plugin.plugin_sha256 == runtime[PLUGIN], "unpack plugin differs from Phase 2")
     archives = {}
@@ -111,23 +112,23 @@ def collect_archives(disk, boot, destination, writers, runtime):
         folder = "unpack-" + writer
         recorded, local = boot / folder, destination / folder
         for name in archive_files():
-            save_file(disk, recorded, local, name)
+            save_file(reader, recorded, local, name)
         archives[writer] = verify_archive(local, recorded, writer, plugin, runtime[QEMU])
     return archives
 
 
-def verify_rejection(disk, boot, destination, exit_code):
+def verify_rejection(reader, boot, destination, exit_code):
     good = destination / "unpack-child"
     image = (good / "rebuilt.elf").read_bytes()
-    damaged = save_file(disk, boot, destination, "damaged/rebuilt.elf")
+    damaged = save_file(reader, boot, destination, "damaged/rebuilt.elf")
     require(damaged == image[:-1] + bytes([image[-1] ^ 1]), "unexpected damaged-image control")
     for name in archive_files():
         if name != "rebuilt.elf":
-            require(disk_file(disk, boot / "damaged" / name, MIB) == (good / name).read_bytes(),
+            require(reader.read(boot / "damaged" / name) == (good / name).read_bytes(),
                     "damaged control changed another archive member")
-    message = save_file(disk, boot, destination, "rejection.log", 16384)
+    message = save_file(reader, boot, destination, "rejection.log", "rejection")
     require(type(exit_code) is int and exit_code == 1
             and b"rebuilt ELF identity, entry or size differs from the receipts" in message,
             "unrelated import failure")
-    disk_file(disk, boot / "rejected", 0, missing=True)
+    reader.read(boot / "rejected", missing=True)
     return {"exit_code": 1, "attempt_created": False, "damaged_sha256": digest(damaged)}

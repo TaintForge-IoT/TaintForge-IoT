@@ -66,12 +66,12 @@ def command(qemu, accel, private):
             "-qmp", "stdio"]
 
 
-def controller(channel, args, errors, qmp_endpoint, *, command_timeout=START_SECONDS + 5):
+def controller(channel, args, errors, qmp_endpoint, *, command_timeout=START_SECONDS + 5, pass_fds=()):
     """Own QEMU and enforce the deadline even if the guest stops responding."""
     owner = os.getpid()
-    with errors.open("xb") as log, subprocess.Popen(
-        args, stdin=qmp_endpoint, stdout=qmp_endpoint, stderr=log,
-        preexec_fn=lambda: die_with_parent(owner), close_fds=True) as vm:
+    with subprocess.Popen(
+        args, stdin=qmp_endpoint, stdout=qmp_endpoint, stderr=errors,
+        preexec_fn=lambda: die_with_parent(owner), close_fds=True, pass_fds=pass_fds) as vm:
         qmp_endpoint.close()
         try:
             channel.send(str(vm.pid).encode())
@@ -182,7 +182,8 @@ def scenario(name, qemu, accel, base, out):
             monitor_end.close()
             try:
                 die_with_parent(outer)
-                controller(child_channel, args, out / (name + ".stderr"), vm_end)
+                with (out / (name + ".stderr")).open("xb") as log:
+                    controller(child_channel, args, log, vm_end)
             except BaseException as exc:
                 try:
                     child_channel.send(("error: " + str(exc)).encode()[:4096])
