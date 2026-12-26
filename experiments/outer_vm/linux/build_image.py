@@ -26,7 +26,7 @@ def copy_sources(root, pipeline=False, *, fork_file=False):
     paths = subprocess.check_output(["git", "ls-files", "-z", "--", *SOURCE_PATHS], cwd=PROJECT)
     names = {os.fsdecode(p) for p in paths.split(b"\0") if p}
     # The patch can be applied without adding its new guest driver to the index.
-    guest_files = {"experiments/outer_vm/linux/" + name for name in ("guest.py", "build_plugins.sh")}
+    guest_files = {"experiments/outer_vm/linux/" + name for name in ("guest.py", "build_plugins.sh", "output.py")}
     if pipeline:
         guest_files.add("experiments/outer_vm/linux/build_pipeline.sh")
         names.add("tests/test_afl_warm_mounts.py")
@@ -203,7 +203,7 @@ def build_image(directory, cache, out, *, pipeline=False, fork_file=False, rebui
             "packages_lock_sha256": sha(HERE / "packages.lock"), "project_files_sha256": sources,
             "recipe_sha256": {name: sha(HERE / name) for name in
                 ("init.sh", "build_image.py", "packages.py", "capsule.service", "guest.py",
-                 "build_plugins.sh", "build_chroot.sh", "lifecycle.py", "recovery.py")}}
+                 "build_plugins.sh", "build_chroot.sh", "lifecycle.py", "recovery.py", "output.py")}}
     shutil.copyfile(HERE / "packages.lock", out / "packages.lock")
     if fork_file:
         info["recipe_sha256"]["fork_evidence.py"] = sha(HERE / "fork_evidence.py")

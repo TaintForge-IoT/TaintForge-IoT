@@ -104,7 +104,7 @@ class EvidenceTests(unittest.TestCase):
         stats = b"execs_done : 4\ncommand_line : /usr/bin/afl-fuzz\n"
         with patch.object(vm, "PIPELINE_SHA256", self.digest):
             return vm.validate_pipeline(self.guest, {"nonce": "new"}, self.accept, self.manifest,
-                                        self.binary, stats, self.recipe)
+                                        hashlib.sha256(self.binary).hexdigest(), stats, self.recipe)
 
     def test_receipts_bind_binary_runtime_and_all_phases(self):
         self.assertEqual(self.check()["phase2_cases"], 4)

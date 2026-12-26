@@ -9,6 +9,8 @@ import subprocess
 import sys
 import traceback
 
+from experiments.outer_vm.linux.output import FILE_LIMITS, LOG_LIMITS, TCP_STDOUT
+
 PROJECT = Path("/opt/tf")
 WORK = Path("/n")
 RECEIPT = Path("/tf-result.json")
@@ -39,6 +41,13 @@ def wait_for_fault(result):
     os.sync()
     with open("/dev/ttyS0", "wb", buffering=0) as serial:
         serial.write(f"\nTF-FAULT-READY {result['job']} {result['nonce']} {result['boot_id']}\n".encode())
+        if result["job"] == "serial_limit":
+            # The host must stop this boot while Linux is still running.
+            chunk = b"x" * 4096
+            for _ in range(LOG_LIMITS["console.log"] // len(chunk) + 1):
+                serial.write(chunk)
+    if result["job"] == "artifact_limit":
+        return
     if result["job"] == "guest_timeout":
         if "panic=0" not in Path("/proc/cmdline").read_text().split():
             raise RuntimeError("fault fixture requires the no-reboot panic setting")
@@ -88,7 +97,7 @@ def execute(result):
     # Exclusive creation detects earlier boots or stale acceptance output.
     WORK.mkdir()
     result["fresh_work_directory"] = True
-    if result["job"] in ("guest_timeout", "controller_loss", "supervisor_loss"):
+    if result["job"] in ("guest_timeout", "controller_loss", "supervisor_loss", "serial_limit", "artifact_limit"):
         return wait_for_fault(result)
     if result["job"] == "pipeline":
         return pipeline(result)
@@ -135,7 +144,8 @@ def execute(result):
     result["fixture_build"] = read(dest / "tcp/input/build.json")
     run, = (dest / "tcp/pipeline/session/iterations").glob("*/run")
     result["inner_qemu_exit"] = read(run / "logs/capsule/supervisor.json")["qemu_exit"]
-    result["stdout_hex"] = (run / "logs/runtime_stdout.log").read_bytes().hex()
+    with (run / "logs/runtime_stdout.log").open("rb") as stream:
+        result["stdout_hex"] = stream.read(FILE_LIMITS[TCP_STDOUT] + 1).hex()
     result["fixture_sha256"] = sha(dest / "tcp/input/client.elf")
 
 
@@ -148,7 +158,11 @@ def main():
         result["error"] = f"{type(exc).__name__}: {exc}"
         traceback.print_exc()
     # Host harvests the evidence from the private disk after waitpid.
-    RECEIPT.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
+    receipt = json.dumps(result, indent=2, sort_keys=True) + "\n"
+    if result.get("job") == "artifact_limit" and result["status"] == "completed":
+        # A valid JSON prefix must still fail when an extra byte follows it.
+        receipt = receipt.ljust(FILE_LIMITS[str(RECEIPT)] + 1)
+    RECEIPT.write_text(receipt)
     return int(result["status"] != "completed")
 
 

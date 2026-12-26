@@ -1,5 +1,5 @@
-/* Explicit byte flow in 32-bit integer code. Reads use the observed addresses,
- * including the order of individual REP iterations, not a decoded EA guess. */
+/* Explicit byte flow in 32-bit code. REP follows the observed memory order.
+ * See x87_address for extended-real transfers performed by QEMU helpers. */
 #include "dta_stream_internal.h"
 
 enum { AX, CX, DX, BX, SP, BP, SI, DI, CF };
@@ -43,6 +43,7 @@ static Tag predicate_flags(const State *s, unsigned id) {
     switch (id) {
     case X86_INS_JAE: case X86_INS_JB: case X86_INS_SETAE: case X86_INS_SETB:
     case X86_INS_CMOVAE: case X86_INS_CMOVB:
+    case X86_INS_FCMOVB: case X86_INS_FCMOVNB:
         return s->reg[CF][0];
     case X86_INS_JA: case X86_INS_JBE: case X86_INS_SETA: case X86_INS_SETBE:
     case X86_INS_CMOVA: case X86_INS_CMOVBE:
@@ -58,7 +59,8 @@ void tf_stream_x86_condition(const State *s, const cs_insn *ins, void (*emit)(bo
         emit(true, combine(s->reg[CX], id == X86_INS_JCXZ ? 2 : 4));
     } else if (id >= X86_INS_JAE && id <= X86_INS_JS && id != X86_INS_JMP) {
         emit(true, predicate_flags(s, id));
-    } else if ((id >= X86_INS_SETAE && id <= X86_INS_SETS && id != X86_INS_SETSSBSY) ||
+    } else if (id == X86_INS_FCMOVE || id == X86_INS_FCMOVB || id == X86_INS_FCMOVNB ||
+               (id >= X86_INS_SETAE && id <= X86_INS_SETS && id != X86_INS_SETSSBSY) ||
                (id >= X86_INS_CMOVA && id <= X86_INS_CMOVS && ins->mnemonic[0] == 'c')) {
         emit(false, predicate_flags(s, id));
     }
@@ -98,6 +100,175 @@ static const Access *access_of(const State *s, bool writing) {
     for (unsigned j = 0; j < s->nmem; ++j)
         if (s->mem[j].store == writing) return &s->mem[j];
     return NULL;
+}
+
+/* QEMU 11.0.1 implements extended-real transfers in helpers without a
+ * memory callback. Recover only those addresses, using the pre-instruction
+ * GPR samples and the flat Linux i386 address space. Require callbacks
+ * for the other widths and reject incomplete or contradictory evidence. */
+static bool x87_address(const State *s, const cs_x86 *x, bool store, uint32_t *addr) {
+    const cs_x86_op *op = x->operands;
+    const x86_op_mem *m = &op->mem;
+    unsigned n = op->size;
+    if (s->nmem == 1 && s->mem[0].size == n && s->mem[0].store == store) {
+        *addr = s->mem[0].addr;
+    } else {
+        if (n != 10 || s->nmem || x->addr_size != 4 || m->segment != X86_REG_INVALID)
+            return false;
+        *addr = m->disp;
+        if (m->base) {
+            int b = slot(m->base);
+            if (b < 0 || !(s->known & (1u << b))) return false;
+            *addr += s->concrete[b];
+        }
+        if (m->index) {
+            int i = slot(m->index);
+            if (i < 0 || !(s->known & (1u << i))) return false;
+            *addr += s->concrete[i] * m->scale;
+        }
+    }
+    return *addr <= UINT32_MAX - (n - 1);
+}
+
+/* Plain moves retain the source lanes. Integer conversions and arithmetic
+ * may mix the entire significand and exponent, including rounding effects. */
+static X87Value x87_result(Tag t) {
+    X87Value result = { .width = 10 };
+    for (unsigned j = 0; j < 10; ++j) result.lane[j] = t;
+    return result;
+}
+
+static bool x87_memory(State *s, const cs_x86 *x, unsigned id) {
+    const cs_x86_op *op = x->operands;
+    unsigned n = op->size, depth = s->x87_depth;
+    bool real = n == 4 || n == 8 || n == 10;
+    bool integer = n == 2 || n == 4 || n == 8;
+    bool store = id == X86_INS_FST || id == X86_INS_FSTP || id == X86_INS_FISTP ||
+                 id == X86_INS_FNSTCW;
+    uint32_t p;
+    if (x->op_count != 1 || !(real || integer) || !x87_address(s,x,store,&p)) return false;
+    X87Value v = { .width = n };
+    if (!store) {
+        Tag addr = s->address ? all(address(s, &op->mem)) : 0;
+        for (unsigned j = 0; j < n; ++j) v.lane[j] = tf_stream_load(p+j) | addr;
+    }
+    if (id == X86_INS_FLDCW || id == X86_INS_FNSTCW) {
+        if (n != 2) return false;
+        for (unsigned j = 0; j < 2; ++j) {
+            if (store) tf_stream_store(p+j, s->x87_control[j]);
+            else s->x87_control[j] = v.lane[j];
+        }
+        return true;
+    }
+    if ((id == X86_INS_FLD && real) || (id == X86_INS_FILD && integer)) {
+        if (depth == 8) return false;
+        Tag src = combine(v.lane,n);
+        s->x87[depth] = id == X86_INS_FLD ? v : x87_result(src);
+        ++s->x87_depth;
+        s->x87_status |= src;
+        return true;
+    }
+    if (!depth) return false;
+    X87Value *top = &s->x87[depth-1];
+    Tag src = combine(top->lane,top->width);
+    if ((id == X86_INS_FST && real && n != 10) || (id == X86_INS_FSTP && real) ||
+        (id == X86_INS_FISTP && integer)) {
+        bool fp = id != X86_INS_FISTP;
+        if (!fp || n < top->width) src |= combine(s->x87_control,2);
+        for (unsigned j = 0; j < n; ++j) {
+            Tag t = fp && top->width == n ? top->lane[j] : src;
+            /* Widening binary32 to binary64 adds 29 zero bits. */
+            if (fp && top->width == 4 && n == 8 && j < 3) t = 0;
+            tf_stream_store(p+j,t);
+        }
+        s->x87_status |= src;
+        if (id != X86_INS_FST) --s->x87_depth;
+        return true;
+    }
+    if ((id == X86_INS_FMUL && (n == 4 || n == 8)) ||
+        (id == X86_INS_FIMUL && (n == 2 || n == 4)) ||
+        (id == X86_INS_FIDIV && (x->modrm & 0x38) == 0x30 &&
+         ((n == 2 && x->opcode[0] == 0xde) || (n == 4 && x->opcode[0] == 0xda)))) {
+        src |= combine(v.lane,n) | combine(s->x87_control,2);
+        *top = x87_result(src);
+        s->x87_status |= src;
+        return true;
+    }
+    return false;
+}
+
+/* Only entries pushed during this observation are known. Capstone 5
+ * reports FADDP as FADD on some builds. The primary opcode determines
+ * the destination and whether the arithmetic pops the stack. */
+static bool x87_step(State *s, const cs_x86 *x, unsigned id) {
+    unsigned depth = s->x87_depth;
+    if (depth > 8) return false;
+    if (x->op_count && x->operands[0].type == X86_OP_MEM)
+        return x87_memory(s,x,id);
+    if (s->nmem || x->modrm < 0xc0) return false;
+    unsigned op = x->opcode[0], i = x->modrm & 7;
+    if (id == X86_INS_FLDZ || id == X86_INS_FLD1 || id == X86_INS_FLD) {
+        if (depth == 8 || (id == X86_INS_FLD && i >= depth)) return false;
+        s->x87[depth] = id == X86_INS_FLD ? s->x87[depth-1-i] : x87_result(0);
+        ++s->x87_depth;
+        return true;
+    }
+    if (id == X86_INS_FNSTSW) {
+        if (x->op_count != 1 || x->operands[0].reg != X86_REG_AX) return false;
+        s->reg[AX][0] = s->reg[AX][1] = s->x87_status;
+        return true;
+    }
+    if (!depth) return false;
+    if (id == X86_INS_FABS || id == X86_INS_FCHS) return true;
+    if (id == X86_INS_FPREM) i = 1;
+    if (i >= depth) return false;
+    X87Value *top = &s->x87[depth-1], *other = &s->x87[depth-1-i];
+    Tag t = combine(top->lane,top->width) | combine(other->lane,other->width);
+    switch (id) {
+    case X86_INS_FCMOVE: case X86_INS_FCMOVB: case X86_INS_FCMOVNB: {
+        const cs_x86_op *args = x->operands;
+        if (x->op_count != 2 || args[0].type != X86_OP_REG || args[1].type != X86_OP_REG ||
+            args[0].size != 10 || args[1].size != 10 ||
+            args[0].reg != X86_REG_ST0 || args[1].reg != X86_REG_ST0 + i ||
+            op != (id == X86_INS_FCMOVNB ? 0xdb : 0xda) ||
+            (x->modrm & 0xf8) != (id == X86_INS_FCMOVE ? 0xc8 : 0xc0))
+            return false;
+        /* Like CMOV, retain both alternatives and the controlling flag. */
+        Tag cond = predicate_flags(s,id);
+        if (top->width != other->width) *top = x87_result(t | cond);
+        else for (unsigned j = 0; j < top->width; ++j)
+            top->lane[j] |= other->lane[j] | cond;
+        return true;
+    }
+    case X86_INS_FXCH: {
+        X87Value tmp = *other;
+        *other = *top;
+        *top = tmp;
+        return true;
+    }
+    case X86_INS_FST: case X86_INS_FSTP:
+        *other = *top;
+        if (id == X86_INS_FSTP) --s->x87_depth;
+        return true;
+    case X86_INS_FUCOMI: case X86_INS_FUCOMPI:
+        flags(s,t);
+        s->x87_status |= t;
+        if (id == X86_INS_FUCOMPI) --s->x87_depth;
+        return true;
+    case X86_INS_FADD: case X86_INS_FMUL: case X86_INS_FMULP:
+    case X86_INS_FSUB: case X86_INS_FSUBR: case X86_INS_FSUBP: case X86_INS_FSUBRP:
+        if (op != 0xd8 && op != 0xdc && op != 0xde) return false;
+        t |= combine(s->x87_control,2);
+        *(op == 0xd8 ? top : other) = x87_result(t);
+        if (op == 0xde) --s->x87_depth;
+        s->x87_status |= t;
+        return true;
+    case X86_INS_FPREM:
+        *top = x87_result(t);
+        s->x87_status |= t;
+        return true;
+    default: return false;
+    }
 }
 
 /* Only the select policy follows a matched-byte comparison through a
@@ -140,13 +311,20 @@ static void sample_reg(x86_reg reg) {
 
 void tf_stream_x86_prepare(State *s, const cs_insn *ins) {
     const cs_x86 *x = &ins->detail->x86;
+    if ((ins->id == X86_INS_FLD || ins->id == X86_INS_FSTP) &&
+        x->op_count == 1 && x->operands[0].type == X86_OP_MEM && x->operands[0].size == 10) {
+        sample_reg(x->operands[0].mem.base);
+        sample_reg(x->operands[0].mem.index);
+    }
     if (s->select && match.stage != IDLE) match_step(s, ins, x);
     bool arithmetic = ins->id == X86_INS_AND || ins->id == X86_INS_OR || ins->id == X86_INS_ADD;
     for (unsigned j = 0; j < x->op_count; ++j) {
         const cs_x86_op *op = &x->operands[j];
         if (op->type == X86_OP_REG && (arithmetic || (j && op->reg == X86_REG_CL)))
             sample_reg(op->reg);
-        if (s->select && op->type == X86_OP_MEM && op->size == 1) {
+        if (s->select && op->type == X86_OP_MEM &&
+            (op->size == 1 || (x->addr_size == 4 && op->mem.index &&
+             (op->size == 2 || op->size == 4) && op->mem.scale == op->size))) {
             sample_reg(op->mem.base);
             sample_reg(op->mem.index);
         }
@@ -182,12 +360,37 @@ static Tag byte_index(State *s, const x86_op_mem *m, const Access *access) {
     return addr == access->addr && addr > 255 ? tag : 0;
 }
 
+/* A scaled SIB operand can index a table with a fixed base or a
+ * displacement. Verify exactly one tagged index and the retired address.
+ * Keep fixed_sign() restricted to contiguous byte tables. */
+static Tag table_index(State *s, const cs_x86_op *op, const Access *access) {
+    const x86_op_mem *m = &op->mem;
+    if (op->size == 1 && (!m->index || m->scale == 1))
+        return byte_index(s,m,access);
+    if (!access || access->store || access->size != op->size ||
+        m->segment != X86_REG_INVALID || !m->index) return 0;
+    if (op->size == 1) {
+        if (m->scale != 2 && m->scale != 4 && m->scale != 8) return 0;
+    } else if ((op->size != 2 && op->size != 4) || m->scale != op->size) return 0;
+    int i = slot(m->index);
+    if (i < 0 || !(s->known & (1u << i)) || s->concrete[i] > 255) return 0;
+    if (op->size == 1 && s->concrete[i] * m->scale > 255) return 0;
+    int64_t base = (uint32_t)m->disp;
+    if (m->base) {
+        int b = slot(m->base);
+        if (b < 0 || !(s->known & (1u << b)) || combine(s->reg[b],4)) return 0;
+        base = (int64_t)s->concrete[b] + (int32_t)m->disp;
+    }
+    if (base <= 255 || base + s->concrete[i] * m->scale != access->addr) return 0;
+    return combine(s->reg[i],4);
+}
+
 static bool read_op(State *s, const cs_x86_op *op, Word *v) {
     if (op->type == X86_OP_IMM) return true;
     if (op->type == X86_OP_MEM) {
         const Access *m = access_of(s, false);
         Tag addr = s->address ? all(address(s, &op->mem)) : 0;
-        if (s->select && op->size == 1) addr = byte_index(s, &op->mem, m);
+        if (s->select) addr = table_index(s,op,m);
         return load(m, op->size, addr, v);
     }
     if (op->type != X86_OP_REG || !op->size || op->size > 4) return false;
@@ -203,6 +406,145 @@ static bool write_op(State *s, const cs_x86_op *op, Word v) {
     Tag *r = part(s, op->reg);
     if (!r) return false;
     memcpy(r, v.b, op->size * sizeof(Tag));
+    return true;
+}
+
+/* Legacy SSE/SSE2 in i386 mode. MMX aliases the x87 stack, so do not
+ * interpret its MOVD, MOVQ or packed instructions as XMM operations. */
+static Tag *xmm(State *s, const cs_x86_op *op) {
+    if (op->type != X86_OP_REG || op->size != 16 ||
+        op->reg < X86_REG_XMM0 || op->reg > X86_REG_XMM7) return NULL;
+    return s->xmm[op->reg - X86_REG_XMM0];
+}
+
+static Tag *movd_gpr(State *s, const cs_x86_op *op) {
+    if (s->nmem || op->type != X86_OP_REG || op->size != 4 ||
+        op->reg < X86_REG_EAX || op->reg > X86_REG_ESP) return NULL;
+    return part(s,op->reg);
+}
+
+/* Require the entire transfer observed in one QEMU memory callback.
+ * Capstone's access field is unreliable for some vector stores. */
+static bool xmm_memory(const State *s, const cs_x86_op *op, unsigned n, bool writing) {
+    return op->type == X86_OP_MEM && op->size == n && s->nmem == 1 &&
+           s->mem[0].store == writing && s->mem[0].size == n &&
+           s->mem[0].addr <= UINT32_MAX - (n - 1);
+}
+
+static bool xmm_step(State *s, const cs_x86 *x, unsigned id) {
+    const cs_x86_op *dst = x->operands, *src = dst + 1;
+    Tag *d = xmm(s,dst), *b = xmm(s,src);
+    if (x->opcode[0] != 0x0f || x->op_count != (id == X86_INS_PSHUFD ? 3 : 2))
+        return false;
+    unsigned n = 16; /* source width */
+    bool move = false;
+    switch (id) {
+    case X86_INS_MOVD: case X86_INS_MOVSS:
+        n = 4; move = true; break;
+    case X86_INS_MOVQ: case X86_INS_MOVSD:
+        n = 8; move = true; break;
+    case X86_INS_MOVAPS: case X86_INS_MOVUPS: case X86_INS_MOVAPD:
+    case X86_INS_MOVUPD: case X86_INS_MOVDQA: case X86_INS_MOVDQU:
+        move = true; break;
+    case X86_INS_CVTSS2SD: case X86_INS_ADDSS: case X86_INS_SUBSS:
+    case X86_INS_MULSS: case X86_INS_DIVSS: n = 4; break;
+    case X86_INS_CVTSD2SS: case X86_INS_ADDSD: case X86_INS_SUBSD:
+    case X86_INS_MULSD: case X86_INS_DIVSD: n = 8; break;
+    case X86_INS_XORPS: case X86_INS_XORPD: case X86_INS_PXOR:
+    case X86_INS_PAND: case X86_INS_PANDN: case X86_INS_POR:
+    case X86_INS_PSHUFD: case X86_INS_PUNPCKLDQ: case X86_INS_PMULUDQ:
+    case X86_INS_PSUBD: case X86_INS_PCMPGTD: break;
+    default: return false;
+    }
+    if (!d) {
+        if (!move || !b) return false;
+        if (id == X86_INS_MOVD && dst->type == X86_OP_REG) {
+            Tag *gpr = movd_gpr(s,dst);
+            if (!gpr) return false;
+            memcpy(gpr,b,4*sizeof(Tag));
+            return true;
+        }
+        if (!xmm_memory(s,dst,n,true)) return false;
+        for (unsigned j = 0; j < n; ++j) tf_stream_store(s->mem[0].addr+j,b[j]);
+        return true;
+    }
+    Tag buffer[16];
+    if (b) {
+        if (s->nmem || id == X86_INS_MOVD) return false;
+    } else if (id == X86_INS_MOVD && src->type == X86_OP_REG) {
+        b = movd_gpr(s,src);
+        if (!b) return false;
+    } else {
+        if (!xmm_memory(s,src,n,false)) return false;
+        Tag addr = s->address ? all(address(s,&src->mem)) : 0;
+        if (s->select) addr = table_index(s,src,s->mem);
+        for (unsigned j = 0; j < n; ++j) buffer[j] = tf_stream_load(s->mem[0].addr+j) | addr;
+        b = buffer;
+    }
+    if (move) {
+        /* Only register-register MOVSS/MOVSD preserve the upper lanes. */
+        if (b != d) memcpy(d,b,n*sizeof(Tag));
+        if (n < 16 && (id == X86_INS_MOVD || id == X86_INS_MOVQ || src->type == X86_OP_MEM))
+            memset(d+n,0,(16-n)*sizeof(Tag));
+        return true;
+    }
+    if (n < 16) {
+        /* Scalar arithmetic can mix all bytes of its operands. Widening
+         * binary32 to binary64 appends 29 zero fraction bits. */
+        Tag t = combine(b,n);
+        unsigned out = n;
+        if (id == X86_INS_CVTSS2SD) out = 8;
+        else if (id == X86_INS_CVTSD2SS) out = 4;
+        else t |= combine(d,n);
+        for (unsigned j = 0; j < out; ++j)
+            d[j] = id == X86_INS_CVTSS2SD && j < 3 ? 0 : t;
+        return true;
+    }
+
+    /* Snapshot both inputs until all lanes have been computed. */
+    Tag r[16] = {0};
+    switch (id) {
+    case X86_INS_XORPS: case X86_INS_XORPD: case X86_INS_PXOR:
+    case X86_INS_PAND: case X86_INS_PANDN: case X86_INS_POR:
+        if (d != b || id == X86_INS_PAND || id == X86_INS_POR)
+            for (unsigned j = 0; j < 16; ++j) r[j] = d[j] | b[j];
+        break;
+    case X86_INS_PSHUFD:
+        if (dst[2].type != X86_OP_IMM || dst[2].size != 1) return false;
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned from = ((uint8_t)dst[2].imm >> (2*j)) & 3;
+            memcpy(r+4*j,b+4*from,4*sizeof(Tag));
+        }
+        break;
+    case X86_INS_PUNPCKLDQ:
+        for (unsigned j = 0; j < 2; ++j) {
+            memcpy(r+8*j,d+4*j,4*sizeof(Tag));
+            memcpy(r+8*j+4,b+4*j,4*sizeof(Tag));
+        }
+        break;
+    case X86_INS_PMULUDQ:
+        /* Each even dword pair produces a separate eight-byte product. */
+        for (unsigned i = 0; i < 16; i += 8) {
+            Tag t = 0;
+            for (unsigned j = 0; j < 8; ++j) {
+                if (j < 4) t |= d[i+j] | b[i+j];
+                r[i+j] = t;
+            }
+        }
+        break;
+    case X86_INS_PSUBD: case X86_INS_PCMPGTD:
+        if (d == b) break;
+        for (unsigned i = 0; i < 16; i += 4) {
+            Tag t = id == X86_INS_PCMPGTD ? combine(d+i,4) | combine(b+i,4) : 0;
+            for (unsigned j = i; j < i + 4; ++j) {
+                t |= d[j] | b[j];
+                r[j] = t;
+            }
+        }
+        break;
+    default: return false;
+    }
+    memcpy(d,r,sizeof(r));
     return true;
 }
 
@@ -298,6 +640,10 @@ static bool propagate(State *s, const cs_insn *ins) {
         r.b[0] = (id == X86_INS_SETB || id == X86_INS_SETAE) ? s->reg[CF][0] : s->flags;
         return write_op(s, dst, r);
     }
+    if (x->opcode[0] >= 0xd8 && x->opcode[0] <= 0xdf)
+        return x87_step(s,x,id);
+    if (x->op_count >= 2 && (xmm(s,dst) || xmm(s,src)))
+        return xmm_step(s,x,id);
     switch (id) {
     case X86_INS_NOP: case X86_INS_CLD: case X86_INS_STD: case X86_INS_JMP:
     case X86_INS_RET: case X86_INS_ENDBR32: case X86_INS_PAUSE: return true;

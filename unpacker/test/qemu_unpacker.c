@@ -6802,6 +6802,11 @@ static void vcpu_insn_exec_impl(unsigned int cpu_index, void *udata) {
                 dse_aux_carry_x86_df(&aux, stored_entry, g_trace, previous_aux);
             if (g_ir_enabled && is_i386 && g_ir_runtime.options.replay.x86.tls32_ram)
                 dse_read_tls_snapshot(&aux);
+            else if (is_i386 && tf_concolic_needs_gs(g_concolic, stored_entry)) {
+                uint32_t base, selector;
+                bool ok = dse_read_tls(DSE_TLS_GS, &base, &selector);
+                dse_aux_set_tls(&aux, DSE_TLS_GS, base, selector, ok);
+            }
             dse_read_gs_load(&aux, stored_entry, false);
             unsigned xmm;
             const IrX86Options *x86 = &g_ir_runtime.options.replay.x86;
@@ -8140,6 +8145,8 @@ static void vcpu_syscall_ret_impl(qemu_plugin_id_t id, unsigned int vcpu_idx, in
                      guest_read_bytes(address, bytes, size);
         tf_concolic_return_bytes(g_concolic, vcpu_idx, num, ret, valid ? bytes : NULL,
                                  valid ? size : 0);
+        if (valid)
+            tf_concolic_capture_ram(g_concolic, guest_read_bytes);
     }
     stage_pending_mutable_return(num, ret);
     stage_pending_msync_return(num, ret);

@@ -6,19 +6,27 @@
 #include <capstone/capstone.h>
 
 typedef unsigned __int128 Tag;
+typedef struct { Tag lane[10]; unsigned width; } X87Value;
 typedef struct { uint32_t addr; unsigned size; bool store; } Access;
 typedef struct {
     Tag reg[20][4]; /* private ISA-specific slots, little endian */
     Tag flags;
+    Tag fpscr_nzcv;
     bool shift_known;
     unsigned shift_count;
-    Tag vector[32][8];
+    union {
+        Tag vector[32][8]; /* ARM D registers, also addressed as S lanes */
+        Tag xmm[8][16];    /* i386 XMM registers */
+    };
+    X87Value x87[8];
+    Tag x87_control[2], x87_status;
+    unsigned x87_depth;
     Access mem[64];
     unsigned nmem;
     uint32_t concrete[16]; /* pre-instruction samples, valid only for bits in known */
     unsigned known;
     uint32_t zero_bits[8]; /* x86 GPR bits proved zero on the current path */
-    bool select; /* bounded byte lookup and matched-pointer return */
+    bool select; /* bounded table lookup and matched-pointer return */
     bool address; /* also include address influence on loads when true */
 } State;
 bool tf_stream_sample(unsigned n);

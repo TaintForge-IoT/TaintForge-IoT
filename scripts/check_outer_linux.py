@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Run fixed TaintForge acceptances in disposable offline Linux guests."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -19,17 +18,20 @@ sys.path.insert(0, str(PROJECT))
 from experiments.outer_vm.linux.build_image import build
 from experiments.outer_vm.linux.packages import sha
 from experiments.outer_vm.linux.fork_case import FORK_JOBS, PROFILES as FORK_PROFILES, REBUILT_JOBS
-from experiments.outer_vm.linux.lifecycle import FAULTS, await_fault, run_owned
+from experiments.outer_vm.linux.lifecycle import FAULTS, await_fault, fault_marker, run_owned
+from experiments.outer_vm.linux.output import (CASE_BYTES, EXTRACT_SECONDS, FILE_LIMITS, FORK_LIMITS,
+                                               HASH_LIMITS, LOG_LIMITS, TCP_STDOUT, OutputLimit, extract, report_text)
 from experiments.outer_vm.linux.recovery import guarded, recover
 from scripts.check_outer_vm import inspect_machine, readable
 from taintforge_env.network_acceptance import require, write_json
 
 STDOUT = b"NET6_OK\n"
 FIXTURE_SHA256 = "8628f715831b9ae4cb0f51b93128659bb745ceabd4311739e2f562233476a2eb"
-CASE_ROOT = "/n/net/tcp/pipeline/session/iterations/0000/run"
 DEADLINE = 900
 PIPELINE_SHA256 = "3a184c787b92cb468c96a3209f8387a89b3f8956de2178a72940828f60087710"
 LIFECYCLE_CASES = ("guest_timeout", "first", "controller_loss", "cold_restart", "pipeline")
+LIMIT_CASES = {"serial_limit": ("boot", "console.log", LOG_LIMITS["console.log"]),
+               "artifact_limit": ("extract", "/tf-result.json", FILE_LIMITS["/tf-result.json"])}
 
 
 def command(qemu, accel, image, disk, nonce, job="tcp", virtual_clock=False):
@@ -40,7 +42,7 @@ def command(qemu, accel, image, disk, nonce, job="tcp", virtual_clock=False):
     return [qemu, "-no-user-config", "-nodefaults", "-machine", "pc", "-accel", accelerator, *timing,
             "-cpu", "host" if accel == "kvm" else "max", "-smp", "3", "-m", "4096M" if job == "pipeline" else "2304M",
             "-L", str(image / "firmware"), "-bios", "bios-256k.bin",
-            "-display", "none", "-parallel", "none", "-serial", "file:console.log", "-nic", "none",
+            "-display", "none", "-parallel", "none", "-serial", "chardev:console", "-nic", "none",
             "-no-reboot", "-S", "-qmp", "stdio", "-kernel", str(image / "vmlinuz"),
             "-initrd", str(image / "initramfs"), "-append",
             "console=ttyS0,115200 root=/dev/vda rw rdinit=/init systemd.unit=tf-capsule.service "
@@ -59,10 +61,9 @@ def pci_network(devices):
 
 
 def boot(row, destination, disk, image, qemu, accel, *, checkpoint=None, notice=None):
-    job = row.get("job") or (row["case"] if row["case"] in (*FAULTS, "pipeline") else "tcp")
+    job = row.get("job") or (row["case"] if row["case"] in (*FAULTS, *LIMIT_CASES, "pipeline") else "tcp")
     virtual_clock = row["guest_clock"] == "icount"
     argv = command(qemu, accel, image, disk, row["nonce"], job, virtual_clock)
-    write_json(destination / "qemu-command.json", argv)
     # A host without offline chroot support also compiles warm QEMU in this boot.
     deadline = 5400 if job == "pipeline" else DEADLINE
     if accel == "tcg" and job in FORK_JOBS:
@@ -90,18 +91,17 @@ def boot(row, destination, disk, image, qemu, accel, *, checkpoint=None, notice=
             return "deadline" if job == "guest_timeout" else "controller_loss"
         return "finish" if readable(vmfd, deadline) else "deadline"
 
-    run_owned(row, destination, argv, drive, deadline)
+    run_owned(row, destination, argv, drive, deadline, serial=True)
 
 
-def extract(disk, guest_path):
-    result = subprocess.run(["debugfs", "-R", "cat " + guest_path, disk],
-                            capture_output=True, timeout=30, check=True)
-    require(result.stdout, f"missing {guest_path}: {result.stderr.decode(errors='replace')[-350:]}")
-    return result.stdout
+def report_runtime(data):
+    runtime = data["runtime_sha256"]
+    require(isinstance(runtime, dict) and 1 <= len(runtime) <= 3, "invalid runtime inventory")
+    return {report_text(path): report_text(digest) for path, digest in runtime.items()}
 
 
 def validate_guest(data, nonce, stdout):
-    require(data.get("status") == "completed", "guest: " + str(data.get("error", data.get("status"))))
+    require(data.get("status") == "completed", "guest: " + str(data.get("error", data.get("status")))[:512])
     require(data["arch"] == "x86_64" and data["nonce"] == nonce and data["fresh_work_directory"] is True,
             "stale or unexpected Linux guest")
     require(data["interfaces_before"] == data["interfaces_after"] == ["lo"], "guest retained a network device")
@@ -124,12 +124,12 @@ def validate_guest(data, nonce, stdout):
     require(data["fixture_build"]["definitions"]["NET6_PORT"] == 4444
             and attempt["input_sha256"] == data["fixture_build"]["binary_sha256"] == data["fixture_sha256"] == FIXTURE_SHA256,
             "the executed ELF differs from the fixed-port build")
-    uuid.UUID(data["boot_id"])
-    uuid.UUID(attempt["lifecycle_attempt"])
-    return {"boot_id": data["boot_id"], "attempt_id": attempt["attempt_id"],
-            "lifecycle_attempt": attempt["lifecycle_attempt"], "kernel": data["kernel"],
+    uuid.UUID(report_text(data["boot_id"]))
+    uuid.UUID(report_text(attempt["lifecycle_attempt"]))
+    return {"boot_id": data["boot_id"], "attempt_id": report_text(attempt["attempt_id"]),
+            "lifecycle_attempt": attempt["lifecycle_attempt"], "kernel": report_text(data["kernel"]),
             "fixture_sha256": data["fixture_sha256"], "stdout": stdout.decode(), "inner_qemu_exit": 0,
-            "runtime_sha256": data["runtime_sha256"]}
+            "runtime_sha256": report_runtime(data)}
 
 
 def validate_fault(data, row):
@@ -137,19 +137,19 @@ def validate_fault(data, row):
             and data["boot_id"] == row["boot_id"] and data["job"] == row["case"]
             and data["fresh_work_directory"] is True and data["interfaces_before"] == ["lo"]
             and data["shared_mounts_before"] == [], "fault receipt differs from this offline boot")
-    uuid.UUID(data["boot_id"])
+    uuid.UUID(report_text(data["boot_id"]))
 
 
-def validate_pipeline(data, row, acceptance, manifest, executable, stats, recipe):
+def validate_pipeline(data, row, acceptance, manifest, executable_sha256, stats, recipe):
     require(data["job"] == "pipeline" and data["nonce"] == row["nonce"] and data["arch"] == "x86_64"
             and data["fresh_work_directory"] is True and data["returncode"] == 0
             and data["interfaces_before"] == data["interfaces_after"] == ["lo"]
             and data["shared_mounts_before"] == data["shared_mounts_after"] == [], "wrong pipeline guest")
-    uuid.UUID(data["boot_id"])
+    uuid.UUID(report_text(data["boot_id"]))
     binary = manifest["launch"]["binary_path"]
-    require(hashlib.sha256(executable).hexdigest() == manifest["assets"][binary] == PIPELINE_SHA256,
+    require(executable_sha256 == manifest["assets"][binary] == PIPELINE_SHA256,
             "three-phase campaign executed a different ELF")
-    runtime = data["runtime_sha256"]
+    runtime = report_runtime(data)
     require(runtime["/usr/bin/afl-fuzz"] == recipe["afl_fuzz_sha256"]
             and data["built_warm_in_guest"] is (recipe["warm_build"] == "inside_pipeline_guest")
             and (data["built_warm_in_guest"] or runtime["/opt/tf-warm/qemu-i386"] == recipe["warm_qemu_sha256"]),
@@ -170,39 +170,49 @@ def validate_pipeline(data, row, acceptance, manifest, executable, stats, recipe
             counters[key.strip()] = value.strip()
     require(int(counters["execs_done"]) > 0 and "afl-fuzz" in counters["command_line"],
             "AFL statistics contain no executions")
-    return {"boot_id": data["boot_id"], "kernel": data["kernel"], "fixture_sha256": PIPELINE_SHA256,
+    return {"boot_id": data["boot_id"], "kernel": report_text(data["kernel"]), "fixture_sha256": PIPELINE_SHA256,
             "runtime_sha256": runtime, "phase1_runs": acceptance["phase1_runs"], "phase1_retired": True,
             "phase2_cases": acceptance["phase2_cases"], "afl_execs": int(counters["execs_done"]),
             "queue_entries": acceptance["queue_entries"], "afl_exit": manifest["afl_exit"]}
 
 
+def read_record(row, disk, path, target):
+    raw = extract(disk, path, row)
+    record = json.loads(raw)
+    require(isinstance(record, dict), f"expected a JSON object in {path}")
+    # Only publish a complete file. Re-indenting nested guest JSON can expand it.
+    target.write_bytes(raw)
+    return record
+
+
+def collect_fault(row, destination, disk):
+    fault = read_record(row, disk, "/tf-fault.json", destination / "fault.json")
+    validate_fault(fault, row)
+    row["kernel"] = report_text(fault["kernel"])
+
+
 def collect_case(row, destination, disk, recipe):
     if row["case"] in FAULTS:
-        fault = json.loads(extract(disk, "/tf-fault.json"))
-        write_json(destination / "fault.json", fault)
-        validate_fault(fault, row)
-        row["kernel"] = fault["kernel"]
-        return
-    data = json.loads(extract(disk, "/tf-result.json"))
-    write_json(destination / "guest.json", data)
+        return collect_fault(row, destination, disk)
+    data = read_record(row, disk, "/tf-result.json", destination / "guest.json")
     if row["case"] == "pipeline":
         try:
-            accept = json.loads(extract(disk, "/n/p/acceptance.json"))
-            write_json(destination / "acceptance.json", accept)
+            accept = read_record(row, disk, "/n/p/acceptance.json", destination / "acceptance.json")
+        except OutputLimit:
+            raise
         except ValueError:
             if data.get("status") == "completed":
                 raise
-    require(data.get("status") == "completed", "guest: " + str(data.get("error")))
+    require(data.get("status") == "completed", "guest: " + str(data.get("error"))[:512])
     if row["case"] == "pipeline":
-        manifest = json.loads(extract(disk, "/n/p/campaign/campaign.json"))
-        elf = extract(disk, "/n/p/fixture/guest-i386")
-        stats = extract(disk, "/n/p/campaign/afl/default/fuzzer_stats")
+        manifest = read_record(row, disk, "/n/p/campaign/campaign.json", destination / "campaign.json")
+        elf_sha256 = extract(disk, "/n/p/fixture/guest-i386", row)
+        stats = extract(disk, "/n/p/campaign/afl/default/fuzzer_stats", row)
         for path in ("/opt/tf-warm/qemu-i386", "/usr/bin/afl-fuzz"):
-            require(hashlib.sha256(extract(disk, path)).hexdigest() == data["runtime_sha256"][path],
+            require(extract(disk, path, row) == data["runtime_sha256"][path],
                     "executed tool differs from the private disk")
-        write_json(destination / "campaign.json", manifest)
         (destination / "fuzzer_stats").write_bytes(stats)
-        row.update(validate_pipeline(data, row, accept, manifest, elf, stats, recipe))
+        row.update(validate_pipeline(data, row, accept, manifest, elf_sha256, stats, recipe))
         return
     if row.get("job") in FORK_JOBS:
         from experiments.outer_vm.linux.fork_evidence import collect_boot
@@ -211,11 +221,30 @@ def collect_case(row, destination, disk, recipe):
         except (TypeError, AttributeError, IndexError) as exc:
             raise ValueError(f"malformed fork-file evidence: {exc}") from exc
         return
-    stdout = extract(disk, CASE_ROOT + "/logs/runtime_stdout.log")
+    stdout = extract(disk, TCP_STDOUT, row)
     (destination / "fixture.stdout").write_bytes(stdout)
-    elf = extract(disk, "/n/net/tcp/input/client.elf")
-    require(hashlib.sha256(elf).hexdigest() == FIXTURE_SHA256, "unexpected ELF bytes on disk")
+    require(extract(disk, "/n/net/tcp/input/client.elf", row) == FIXTURE_SHA256, "unexpected ELF bytes on disk")
     row.update(validate_guest(data, row["nonce"], stdout))
+
+
+def verify_limit(row, destination, disk):
+    stage, source, limit = LIMIT_CASES[row["case"]]
+    details = row["output_limit"]
+    require(details["scope"] == "stream" and details["stage"] == stage and details["source"] == source
+            and details["limit_bytes"] == row["output_bytes"][source] == limit
+            and details["observed_bytes"] == limit + 1, "unexpected output limit")
+    require(row["qemu_reaped"] and row["controller_returncode"] == 0, "missing exit evidence")
+    if stage == "boot":
+        require(row["qemu_returncode"] == -signal.SIGKILL, "serial overrun did not stop QEMU")
+    else:
+        require(row["qemu_returncode"] == 0 and row.get("shutdown") == {"guest": True, "reason": "guest-shutdown"}
+                and details["reader_returncode"] in (0, -signal.SIGKILL) and not (destination / "guest.json").exists(),
+                "incomplete cleanup after artifact overrun")
+    with (destination / "console.log").open("rb") as stream:
+        console = stream.read(LOG_LIMITS["console.log"] + 1)
+    require(len(console) == row["output_bytes"]["console.log"] and fault_marker(row, console),
+            "missing output fault marker")
+    collect_fault(row, destination, disk)
 
 
 def run_case(row, out, image, qemu, accel, base_sha, recipe=None, *, workspace=None, **boot_hooks):
@@ -231,8 +260,16 @@ def run_case(row, out, image, qemu, accel, base_sha, recipe=None, *, workspace=N
             row["initial_disk_sha256"] = sha(disk)
             require(row["initial_disk_sha256"] == base_sha, "unclean initial disk")
             row["guest_clock"] = "icount" if recipe is not None and accel == "tcg" else "default"
-            boot(row, destination, disk, image, qemu, accel, **boot_hooks)
-            collect_case(row, destination, disk, recipe)
+            try:
+                boot(row, destination, disk, image, qemu, accel, **boot_hooks)
+                collect_case(row, destination, disk, recipe)
+            except OutputLimit:
+                row["workload_status"] = "failed"
+                if row["case"] not in LIMIT_CASES:
+                    raise
+                verify_limit(row, destination, disk)
+            else:
+                require(row["case"] not in LIMIT_CASES, "expected output limit was not enforced")
     finally:
         row["private_disk_removed"] = not disk.exists()
         row["disk_directory_removed"] = not disk.parent.exists()
@@ -277,6 +314,11 @@ def supervisor_loss(row, out, image, qemu, accel, base_sha, recipe):
         observed = report["runs"][0]
         name = observed["disk_directory"]
         require(name.startswith("disk-") and Path(name).name == name, "invalid registered disk location")
+        # The supervisor may have drained more bytes between its notice and SIGKILL.
+        for log in ("console.log", "qemu.stderr"):
+            size = (destination / log).stat().st_size
+            require(size <= LOG_LIMITS[log], f"oversized {log} after supervisor loss")
+            observed["output_bytes"][log] = size
         collect_case(observed, destination, work / name / "root.raw", recipe)
 
     started = time.monotonic()
@@ -298,16 +340,21 @@ def supervisor_loss(row, out, image, qemu, accel, base_sha, recipe):
 
 
 def run(out, accel, cache, profile="tcp"):
-    out = out.absolute()
+    # Phase1Run checks that the saved capture directory is canonical. Keep
+    # the leaf untouched so guarded() still rejects an existing path or link.
+    out = out.parent.resolve() / out.name
     profiles = {"tcp": "outer-linux-capsule-tcp-v1", "lifecycle": "outer-linux-lifecycle-pipeline-v1",
-                "recovery": "outer-linux-supervisor-recovery-v1", "fork-file": "outer-linux-fork-file-v1",
-                "rebuilt-fork-file": "outer-linux-rebuilt-fork-file-v1"}
+                "recovery": "outer-linux-supervisor-recovery-v1", "limits": "outer-linux-output-limits-v1",
+                "fork-file": "outer-linux-fork-file-v1", "rebuilt-fork-file": "outer-linux-rebuilt-fork-file-v1"}
     report = {"profile": profiles[profile], "accelerator": accel, "status": "blocked",
               "stage": "preflight", "kvm_verified": False, "runs": [],
+              "output_limits": {"case_bytes": CASE_BYTES, "extract_seconds": EXTRACT_SECONDS,
+                                "stream_bytes": {**LOG_LIMITS, **FILE_LIMITS, **HASH_LIMITS}},
               "base_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=PROJECT, text=True).strip()}
 
     if profile in FORK_PROFILES:
         report.update(fixture_only=True, hostile_sample_ready=False)
+        report["output_limits"]["fork_read_bytes"] = FORK_LIMITS
 
     def execute(report, image, notice):
         check_run(report, out, image, accel, cache, profile)
@@ -329,14 +376,16 @@ def check_run(report, out, image, accel, cache, profile):
                   qemu_sha256=sha(Path(qemu)), stage="build", status="running")
     checkpoint()
     print("Building the pinned Linux guest", flush=True)
-    pipeline = profile in ("lifecycle", "recovery")
+    pipeline = profile in ("lifecycle", "recovery", "limits")
     fork_jobs = FORK_PROFILES.get(profile)
     info = build(image, cache, out, pipeline=pipeline, fork_file=bool(fork_jobs),
                  rebuilt_file=profile == "rebuilt-fork-file")
     base_sha = info["images_sha256"]["base.raw"]
     cases = LIFECYCLE_CASES if pipeline else ("first", "cold_restart")
-    if profile == "recovery":
+    if profile in ("recovery", "limits"):
         cases += ("supervisor_loss", "recovery_tcp")
+    if profile == "limits":
+        cases += ("serial_limit", "serial_recovery_tcp", "artifact_limit", "artifact_recovery_tcp")
     for name in cases:
         row = {"case": name, "nonce": uuid.uuid4().hex, "status": "running", "qemu_reaped": False}
         if fork_jobs:
@@ -350,18 +399,27 @@ def check_run(report, out, image, accel, cache, profile):
                 supervisor_loss(row, out, image, qemu, accel, base_sha, info.get("pipeline"))
             else:
                 run_case(row, out, image, qemu, accel, base_sha, info.get("pipeline"), checkpoint=checkpoint)
+            for log in ("console.log", "qemu.stderr"):
+                require((out / name / log).stat().st_size == row["output_bytes"][log], f"incomplete {log}")
             row["status"] = "passed"
-        except (OSError, ValueError, RuntimeError, KeyError, EOFError, subprocess.SubprocessError) as exc:
-            row.update(status="failed", error=f"{type(exc).__name__}: {exc}")
+        except (OSError, ValueError, RuntimeError, KeyError, TypeError, EOFError, subprocess.SubprocessError) as exc:
+            error = f"{type(exc).__name__}: {exc}"[:1024].encode(errors="replace").decode()
+            row.update(status="failed", error=error)
+        row["output_total_bytes"] = sum(row.get("output_bytes", {}).values())
         checkpoint()
     report["final_base_sha256"] = sha(image / "base.raw")
     require(report["final_base_sha256"] == base_sha, "base disk changed")
     by_name = {r["case"]: r for r in report["runs"]}
-    require(all(r["status"] == "passed" and r["qemu_reaped"] and r["private_disk_removed"]
+    require(all(r["status"] == "passed" and r["output_total_bytes"] <= CASE_BYTES
+                and r["qemu_reaped"] and r["private_disk_removed"]
                 and r["disk_directory_removed"] for r in by_name.values()), "one or more Linux scenarios failed")
-    validate_repeat([by_name["first"], by_name["cold_restart"]], info["runtime_sha256"])
-    if profile == "recovery":
-        validate_repeat([by_name["cold_restart"], by_name["recovery_tcp"]], info["runtime_sha256"])
+    if fork_jobs:
+        validate_repeat([by_name["first"], by_name["cold_restart"]], info["runtime_sha256"])
+    else:
+        tcp = [by_name[name] for name in cases if name in ("first", "cold_restart") or name.endswith("_tcp")]
+        for a, b in zip(tcp, tcp[1:]):
+            validate_repeat([a, b], info["runtime_sha256"])
+        require(len({r["lifecycle_attempt"] for r in tcp}) == len(tcp), "reused TCP execution")
     require(len({r["boot_id"] for r in by_name.values()}) == len(cases), "reused Linux boot ID")
     report.update(status="passed", kvm_verified=accel == "kvm", stage="completed")
 
@@ -369,7 +427,7 @@ def check_run(report, out, image, accel, cache, profile):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     action = parser.add_mutually_exclusive_group()
-    action.add_argument("--profile", choices=("tcp", "lifecycle", "recovery", *FORK_PROFILES), default="tcp")
+    action.add_argument("--profile", choices=("tcp", "lifecycle", "recovery", "limits", *FORK_PROFILES), default="tcp")
     action.add_argument("--recover", type=Path, help="finish cleanup of one previously registered result directory")
     parser.add_argument("--accel", choices=("kvm", "tcg"), default="kvm")
     parser.add_argument("--out", type=Path, help="new result directory; default: unique workdir/outer-linux-*")
