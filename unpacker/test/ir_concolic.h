@@ -97,6 +97,7 @@ typedef struct TfConcolic TfConcolic;
  * computations between reads. Other syscalls and changed read geometry remain
  * unsupported. The host must externally replay every candidate before using it. */
 bool tf_concolic_configure(TfConcolic **out, int argc, char **argv);
+bool tf_concolic_needs_gs(const TfConcolic *run, const TraceEntry *entry);
 void tf_concolic_vcpu(TfConcolic *run, unsigned vcpu, unsigned previous_vcpus);
 void tf_concolic_instruction(TfConcolic *run, const TraceBuffer *trace, const DseAuxRing *aux,
                              DcfgGraph *graph, uint64_t seq, bool flags_verified);
@@ -107,6 +108,8 @@ void tf_concolic_syscall_ex(TfConcolic *run, const TraceBuffer *trace, uint64_t 
                             int64_t number, const uint64_t args[6], const char *path);
 bool tf_concolic_read_span(const TfConcolic *run, int64_t returned, uint32_t *address,
                            uint32_t *size);
+/* Observe-only snapshot immediately after a regular stdin read returns. */
+void tf_concolic_capture_ram(TfConcolic *run, bool (*read_bytes)(uint64_t, uint8_t *, uint32_t));
 void tf_concolic_return_bytes(TfConcolic *run, unsigned vcpu, int64_t number, int64_t returned,
                               const uint8_t *bytes, uint32_t size);
 bool tf_concolic_read_address(const TfConcolic *run, uint32_t *address);

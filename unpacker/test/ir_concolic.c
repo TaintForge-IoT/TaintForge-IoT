@@ -5,6 +5,7 @@
 #include "ir_opt.h"
 #include "ir_phase_profile.h"
 #include "ir_ssa.h"
+#include "stdin_startup.h"
 #include <errno.h>
 #include <glib.h>
 #include <inttypes.h>
@@ -26,13 +27,68 @@ static IrConcolicReadResult unknown(const char *reason) {
     return (IrConcolicReadResult){.status = "UNKNOWN", .reason = reason};
 }
 
+/* The catalogue contains only read-before-write bytes. Repeated indices
+ * can touch fewer bytes on a second execution even with an identical PC
+ * prefix. Preserve the address order and sample the new guest at the same
+ * read boundary. Never transfer byte values between runs. */
+#define MAX_STDIN_RAM 512U
+typedef struct {
+    uint32_t count, restored, address[MAX_STDIN_RAM];
+    uint8_t bytes[MAX_STDIN_RAM];
+    bool captured;
+} StdinRam;
+
+static void hash_cell(GChecksum *fixed, IrInputId id, const IrInputCell *c) {
+    char text[256];
+    int length =
+        snprintf(text, sizeof(text), "%u:%u:%u:%" PRIu64 ":%u:%u:%" PRIu64 ":%" PRIu64 "\n",
+                 id, c->kind, c->state, c->address, c->bit_offset, c->width,
+                 c->observed.known_mask, c->observed.value & c->observed.known_mask);
+    g_checksum_update(fixed, (const guchar *)text, (gssize)length);
+}
+
+/* Schema 3 has only register slices followed by RAM. The original catalogue
+ * IDs are used for comparison only. Solver bindings always remain local. */
+static bool compare_ram(StdinRam *ram, const IrInputs *inputs, IrStateId state,
+                        const IrConcolicRead *source, IrConcolicReadResult *out,
+                        IrInputId first, GChecksum *fixed) {
+    uint32_t matched = 0;
+    for (uint32_t i = 0; i < ram->count; ++i) {
+        uint32_t addr = ram->address[i];
+        IrInputId id = ir_inputs_find_byte(inputs, state, addr);
+        const IrInputCell *actual = ir_inputs_cell(inputs, id);
+        if (actual) {
+            if (!ir_bits_complete(actual->observed, 8) || actual->observed.value != ram->bytes[i])
+                return false;
+            ++matched;
+        }
+        bool selected = false;
+        for (uint32_t j = 0; j < source->count; ++j) {
+            if (source->address + source->offsets[j] != addr)
+                continue;
+            if (!actual)
+                return false;
+            out->inputs[j] = first + i;
+            selected = true;
+        }
+        if (!selected) {
+            IrInputCell cell = {.kind = IR_INPUT_MEMORY_BYTE, .state = state,
+                                .address = addr, .width = 8, .observed = ir_bits_known(ram->bytes[i], 8)};
+            hash_cell(fixed, first + i, &cell);
+        }
+    }
+    /* Every actually read address must occur in the unique original list. */
+    ram->restored = ram->count - matched;
+    return matched == ir_inputs_info(inputs).count - (first - 1);
+}
+
 /* The inversion policy is shared by post-read and chronological-source replay.
  * Only the selected catalogue cells vary; every other boundary cell stays fixed. */
 static IrConcolicReadResult invert_replay(const ReplayInput *input, IrReplay *replay,
                                           IrReplayBuildInfo build,
                                           const IrConcolicRead *source,
                                           IrStateId source_state, bool solve,
-                                          const IrInvertOptions *limits) {
+                                          const IrInvertOptions *limits, StdinRam *ram) {
     IrConcolicReadResult out;
     IrBranches *branches = NULL;
     IrInvertResult inverted = {.status = IR_INVERT_UNKNOWN};
@@ -107,18 +163,25 @@ static IrConcolicReadResult invert_replay(const ReplayInput *input, IrReplay *re
         goto done;
     }
     for (IrInputId current = 1; current <= ir_inputs_info(inputs).count; ++current) {
+        const IrInputCell *c = ir_inputs_cell(inputs, current);
+        if (ram && c->kind == IR_INPUT_MEMORY_BYTE) {
+            if (ram->captured) {
+                if (!compare_ram(ram, inputs, source_state, source, &out, current, fixed)) {
+                    g_checksum_free(fixed);
+                    out = unknown("stdin_ram_catalogue_changed");
+                    goto done;
+                }
+                break;
+            }
+            if (ram->count < MAX_STDIN_RAM)
+                ram->address[ram->count] = (uint32_t)c->address;
+            ++ram->count;
+        }
         bool selected_input = false;
         for (uint32_t i = 0; i < symbolic_count; ++i)
             selected_input |= symbolic[i] == current;
-        if (selected_input)
-            continue;
-        const IrInputCell *c = ir_inputs_cell(inputs, current);
-        char text[256];
-        int length =
-            snprintf(text, sizeof(text), "%u:%u:%u:%" PRIu64 ":%u:%u:%" PRIu64 ":%" PRIu64 "\n",
-                     current, c->kind, c->state, c->address, c->bit_offset, c->width,
-                     c->observed.known_mask, c->observed.value & c->observed.known_mask);
-        g_checksum_update(fixed, (const guchar *)text, (gssize)length);
+        if (!selected_input)
+            hash_cell(fixed, current, c);
     }
     memcpy(out.fixed_inputs_sha256, g_checksum_get_string(fixed), 65);
     g_checksum_free(fixed);
@@ -201,11 +264,62 @@ done:
     return out;
 }
 
+/* Stdin can reuse the ordinary TLS frontend when the only overrides in
+ * the window are observed scalar GS loads under the same selector/base.
+ * The decoder still determines operands and width. Replay checks the
+ * linear address and data in the same RAM model as unsegmented reads. */
+static bool stdin_gs_read_window(const ReplayInput *input) {
+    const ReplayStep *first = replay_input_step(input, 0);
+    const InsnAux *initial = first ? replay_input_aux(input, first->entry.seq_id) : NULL;
+    const unsigned gs = DSE_TLS_GS;
+    if (!initial || !(initial->tls_valid_mask & (1U << gs)))
+        return false;
+    bool used = false;
+    for (uint32_t n = 0; n < replay_input_count(input); ++n) {
+        const ReplayStep *step = replay_input_step(input, n);
+        const InsnDesc *d = &step->descriptor;
+        if (!step->descriptor_valid || !d->size || d->size > MAX_INSN_BYTES)
+            return false;
+        unsigned prefixes = 0;
+        bool gs_read = false;
+        for (; prefixes < d->size; ++prefixes) {
+            switch (d->bytes[prefixes]) {
+            case 0x66: case 0x67: case 0x26: case 0x2e: case 0x36:
+            case 0x3e: case 0xf0: case 0xf2: case 0xf3:
+                continue;
+            case 0x64:
+                return false;
+            case 0x65:
+                gs_read = true;
+                continue;
+            }
+            break;
+        }
+        if (!gs_read)
+            continue;
+        const InsnAux *aux = replay_input_aux(input, step->entry.seq_id);
+        const InsnOccurrence *o = &step->occurrence;
+        if (prefixes != 1 || prefixes == d->size || d->effects.branch_kind != TRACE_BRANCH_NONE ||
+            !o->dynamic_effects_available || !o->execution_complete || o->incomplete_reasons ||
+            o->mem_read_count != 1 || o->mem_read_total != 1 || o->mem_write_total ||
+            o->mem_write_count || o->mem_reads[0].kind != TRACE_MEM_READ ||
+            !o->mem_reads[0].value_valid || o->mem_reads[0].size > 4 ||
+            !aux || !(aux->tls_valid_mask & (1U << gs)) ||
+            aux->tls_selector[gs] != initial->tls_selector[gs] ||
+            aux->tls_base[gs] != initial->tls_base[gs])
+            return false;
+        used = true;
+    }
+    return used;
+}
+
 static IrConcolicReadResult concolic_read(const ReplayInput *input, const IrConcolicRead *source,
                                           bool solve, const IrInvertOptions *limits,
-                                          IrReplayCountedLoop loop) {
+                                          IrReplayCountedLoop loop, StdinRam *ram) {
     IrConcolicReadResult out = unknown("direct_read_evidence_missing");
     uint32_t count = replay_input_count(input);
+    if (ram && ram->count && (solve || !ram->captured))
+        return unknown("stdin_ram_snapshot_unavailable");
     if (!source || !source->completed_read || !source->read_seq || source->read_seq == UINT64_MAX ||
         !count || count > CONCOLIC_MAX_STEPS || !source->count ||
         source->count > IR_CONCOLIC_MAX_BYTES || !source->read_size ||
@@ -226,6 +340,7 @@ static IrConcolicReadResult concolic_read(const ReplayInput *input, const IrConc
         return unknown("read_boundary_identity");
     IrReplayOptions options = ir_replay_default_options();
     options.counted_loop = loop;
+    options.x86.tls32_ram = ram && stdin_gs_read_window(input);
     options.x86.flat32_ram = true;
     options.max_steps = CONCOLIC_MAX_STEPS;
     IrReplayBuildInfo build;
@@ -233,12 +348,12 @@ static IrConcolicReadResult concolic_read(const ReplayInput *input, const IrConc
     IrReplay *replay = ir_replay_x86_build(input, &options, &build);
     ir_phase_stop(IR_PHASE_LIFT, phase);
     IrStateId state = replay ? ir_replay_state(replay)->memory : 0;
-    return invert_replay(input, replay, build, source, state, solve, limits);
+    return invert_replay(input, replay, build, source, state, solve, limits, ram);
 }
 
 IrConcolicReadResult ir_concolic_read(const ReplayInput *input, const IrConcolicRead *source,
                                       bool solve, const IrInvertOptions *limits) {
-    return concolic_read(input, source, solve, limits, (IrReplayCountedLoop){0});
+    return concolic_read(input, source, solve, limits, (IrReplayCountedLoop){0}, NULL);
 }
 
 IrConcolicReadResult ir_concolic_stdin_sequence(const ReplayInput *input,
@@ -279,12 +394,13 @@ IrConcolicReadResult ir_concolic_stdin_sequence(const ReplayInput *input,
     options.x86.flat32_ram = true;
     options.max_steps = CONCOLIC_MAX_STEPS;
     options.stdin_source = file;
+    options.x86.tls32_ram = stdin_gs_read_window(input);
     IrReplayBuildInfo build;
     uint64_t phase = ir_phase_start();
     IrReplay *replay = ir_replay_x86_build(input, &options, &build);
     ir_phase_stop(IR_PHASE_LIFT, phase);
     IrStateId state = replay ? ir_replay_stdin_state(replay) : 0;
-    return invert_replay(input, replay, build, &selection, state, solve, limits);
+    return invert_replay(input, replay, build, &selection, state, solve, limits, NULL);
 }
 
 IrConcolicResult ir_concolic_byte(const ReplayInput *input, IrConcolicByte source, bool solve,
@@ -329,6 +445,9 @@ struct TfConcolic {
     dev_t file_device;
     ino_t file_inode;
     bool opened, stdin_span, stdin_sequence;
+    StdinRam ram;
+    TfStdinStartup startup;
+    GChecksum *startup_path;
     IrReplayStdinRead reads[IR_CONCOLIC_MAX_READS];
     uint32_t read_count;
     uint32_t fd, cursor, read_offset, requested;
@@ -339,6 +458,16 @@ struct TfConcolic {
     int64_t last_syscall_number;
     bool has_syscall_context;
 };
+
+bool tf_concolic_needs_gs(const TfConcolic *run, const TraceEntry *entry) {
+    if (!run || run->finished || run->failure || !(run->stdin_span || run->stdin_sequence))
+        return false;
+    /* Sequence replay starts on the first read, span replay just after it. */
+    if (run->armed)
+        return entry->seq_id == run->source.read_seq + 1 || entry->instr_bytes[0] == 0x65;
+    return run->stdin_sequence && entry->size == 2 &&
+           entry->instr_bytes[0] == 0xcd && entry->instr_bytes[1] == 0x80;
+}
 
 static void fail(TfConcolic *run, const char *reason) {
     if (run && !run->finished && !run->failure)
@@ -447,6 +576,21 @@ static bool stdin_identity(const TfConcolic *run, off_t position) {
            st.st_size == run->file_size && lseek(STDIN_FILENO, 0, SEEK_CUR) == position;
 }
 
+static bool ram_addresses(StdinRam *ram, const char *value) {
+    if (!*value)
+        return false;
+    gchar **items = g_strsplit(value, ":", MAX_STDIN_RAM + 1);
+    bool ok = true;
+    for (unsigned i = 0; ok && items[i]; ++i) {
+        ok = i < MAX_STDIN_RAM && number(items[i], UINT32_MAX, &ram->address[i]);
+        for (unsigned j = 0; ok && j < i; ++j)
+            ok = ram->address[i] != ram->address[j];
+        ram->count = i + 1;
+    }
+    g_strfreev(items);
+    return ok;
+}
+
 bool tf_concolic_configure(TfConcolic **out, int argc, char **argv) {
     if (!out)
         return false;
@@ -509,6 +653,10 @@ bool tf_concolic_configure(TfConcolic **out, int argc, char **argv) {
         } else if (OPTION("concolic-stdin-reads")) {
             field = 1024;
             stdin_sequence_seed = value;
+        } else if (OPTION("concolic-stdin-ram")) {
+            field = 2048;
+            if (!ram_addresses(&options.ram, value))
+                return false;
         } else
             return false;
 #undef OPTION
@@ -521,6 +669,8 @@ bool tf_concolic_configure(TfConcolic **out, int argc, char **argv) {
     unsigned file_fields = fields & (64 | 128);
     bool stdin_span = (fields & 512) != 0;
     bool stdin_sequence = (fields & 1024) != 0;
+    if ((fields & 2048) && (!stdin_span || options.solve))
+        return false;
     if ((fields & 3) != 3 || (stdin_span && stdin_sequence) ||
         (stdin_span || stdin_sequence ? !(fields & 256) || file_fields || (fields & 4)
                     : file_fields ? file_fields != (64 | 128) || !(fields & 256) || (fields & 4)
@@ -547,6 +697,8 @@ bool tf_concolic_configure(TfConcolic **out, int argc, char **argv) {
         free(run);
         return false;
     }
+    if (stdin_span || stdin_sequence)
+        run->startup_path = g_checksum_new(G_CHECKSUM_SHA256);
     *out = run;
     return true;
 }
@@ -608,6 +760,29 @@ void tf_concolic_syscall_ex(TfConcolic *run, const TraceBuffer *trace, uint64_t 
         fail(run, "syscall_arguments_missing");
         return;
     }
+    if (run->startup_path && !run->source.read_seq) {
+        const TraceEntry *entry = trace_find_seq(trace, seq, NULL);
+        if (vcpu || run->startup.pending || !seq || !entry || entry->vcpu_index ||
+            !run->instructions || seq != run->first_seq + run->instructions - 1 ||
+            entry->size != 2 || entry->instr_bytes[0] != 0xcd || entry->instr_bytes[1] != 0x80) {
+            fail(run, "unsupported_syscall_prefix");
+            return;
+        }
+        if (num != 3) {
+            if (!tf_startup_call(&run->startup, false, num, args[0])) {
+                fail(run, "unsupported_syscall_prefix");
+                return;
+            }
+            guint32 call = GUINT32_TO_LE((uint32_t)num);
+            g_checksum_update(run->startup_path, (const guchar *)&call, sizeof(call));
+            return;
+        }
+        /* The first read itself is retained for identity and counts as step 1.
+         * All later reads in sequence mode share this same bounded window. */
+        run->startup.steps = run->instructions - 1;
+        run->first_seq = seq;
+        run->instructions = 1;
+    }
     if (run->stdin_sequence) {
         const TraceEntry *entry = trace_find_seq(trace, seq, NULL);
         if (run->pending || num != 3 || args[0] != 0 || !args[2] ||
@@ -642,7 +817,10 @@ void tf_concolic_syscall_ex(TfConcolic *run, const TraceBuffer *trace, uint64_t 
     if (run->stdin_span) {
         const TraceEntry *entry = trace_find_seq(trace, seq, NULL);
         if (run->pending || run->armed || run->source.completed_read || run->syscall_count ||
-            num != 3 || args[0] != 0 || !args[2] || args[2] > IR_CONCOLIC_MAX_READ ||
+            num != 3 || args[0] != 0 || !args[2] || args[2] > UINT32_MAX ||
+            /* A larger request can only consume a bounded regular file.
+             * The return callback still enforces the actual byte limit. */
+            (args[2] > IR_CONCOLIC_MAX_READ && run->file_size > IR_CONCOLIC_MAX_READ) ||
             args[1] > UINT32_MAX || args[1] + args[2] > (UINT64_C(1) << 32) || vcpu ||
             !seq || !entry || entry->vcpu_index || entry->size != 2 ||
             entry->instr_bytes[0] != 0xcd || entry->instr_bytes[1] != 0x80) {
@@ -732,10 +910,28 @@ bool tf_concolic_read_span(const TfConcolic *run, int64_t returned, uint32_t *ad
     return true;
 }
 
+void tf_concolic_capture_ram(TfConcolic *run, bool (*read_bytes)(uint64_t, uint8_t *, uint32_t)) {
+    if (!run || run->failure || run->finished || !run->armed || !run->ram.count || run->ram.captured)
+        return;
+    for (uint32_t i = 0; i < run->ram.count; ++i) {
+        if (!read_bytes(run->ram.address[i], &run->ram.bytes[i], 1)) {
+            fail(run, "stdin_ram_snapshot_unavailable");
+            return;
+        }
+    }
+    run->ram.captured = true;
+}
+
 void tf_concolic_return_bytes(TfConcolic *run, unsigned vcpu, int64_t num, int64_t returned,
                               const uint8_t *bytes, uint32_t size) {
     if (!run || run->finished || run->failure)
         return;
+    if (run->startup.pending) {
+        if (vcpu || run->pending || num != run->startup.pending)
+            fail(run, "syscall_return_identity");
+        run->startup.pending = 0;
+        return;
+    }
     if (run->stdin_sequence) {
         if (!run->pending || !run->syscall_count || vcpu || num != 3 ||
             run->syscall_count != run->read_count + 1 ||
@@ -1121,7 +1317,8 @@ static void report(TfConcolic *run, const TraceBuffer *trace, const DseAuxRing *
         source.read_seq = run->reads[0].seq;
         source.address = run->reads[0].address;
     } else
-        result = concolic_read(input, &source, run->solve, NULL, run->loop);
+        result = concolic_read(input, &source, run->solve, NULL, run->loop,
+                               run->stdin_span ? &run->ram : NULL);
     replay_input_destroy(input);
     IrPhaseTime total = ir_phase_elapsed(started);
     ir_phase_profile = previous_profile;
@@ -1129,6 +1326,16 @@ static void report(TfConcolic *run, const TraceBuffer *trace, const DseAuxRing *
     fprintf(f, "{\"schema\":%u,\"status\":\"%s\",\"reason\":\"%s\",",
             run->stdin_sequence ? 4U : run->stdin_span ? 3U : run->guest_file ? 2U : 1U,
             result.status, result.reason);
+    if (run->startup_path)
+        fprintf(f, "\"startup\":{\"steps\":%u,\"calls\":%u,\"path_sha256\":\"%s\"},",
+                run->startup.steps, run->startup.calls, g_checksum_get_string(run->startup_path));
+    if (run->stdin_span && run->ram.count && run->ram.count <= MAX_STDIN_RAM &&
+        result.fixed_inputs_sha256[0]) {
+        fprintf(f, "\"stdin_ram_restored\":%u,\"stdin_ram\":[", run->ram.restored);
+        for (uint32_t i = 0; i < run->ram.count; ++i)
+            fprintf(f, "%s%u", i ? "," : "", run->ram.address[i]);
+        fputs("],", f);
+    }
     phase_profile_json(f, &profile, total);
     if (result.replay_build_attempted) {
         IrOrigin stopped = result.replay_stopped_origin;
@@ -1276,6 +1483,25 @@ void tf_concolic_instruction(TfConcolic *run, const TraceBuffer *trace, const Ds
     run->source.flags_verified = true;
     if (!run->instructions)
         run->first_seq = seq;
+    if (run->startup_path && !run->source.read_seq) {
+        if (run->startup.pending || !entry->size || entry->size > MAX_INSN_BYTES) {
+            fail(run, "startup_identity");
+            return;
+        }
+        if (run->instructions >= TF_STARTUP_STEPS) {
+            fail(run, "startup_instruction_budget");
+            return;
+        }
+        /* Keep a compact control-flow fingerprint even when startup is
+         * longer than the trace ring. Include the read instruction. */
+        guint64 pc = GUINT64_TO_LE(entry->pc);
+        guchar width = (guchar)entry->size;
+        g_checksum_update(run->startup_path, (const guchar *)&pc, sizeof(pc));
+        g_checksum_update(run->startup_path, &width, 1);
+        g_checksum_update(run->startup_path, entry->instr_bytes, width);
+        ++run->instructions;
+        return;
+    }
     if (run->selected_seq) {
         report(run, trace, aux, graph, seq);
         return;
@@ -1331,6 +1557,8 @@ void tf_concolic_destroy(TfConcolic *run) {
         return;
     if (!tf_concolic_finish(run))
         fprintf(stderr, "[CONCOLIC] report close failed\n");
+    if (run->startup_path)
+        g_checksum_free(run->startup_path);
     free(run->guest_file);
     free(run->file_bytes);
     free(run);

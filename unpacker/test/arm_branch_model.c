@@ -23,13 +23,23 @@ typedef struct {
     IrValueId byte_value; /* low byte of a register written by STRB */
 } StoredByte;
 
+typedef struct { Value result, n, z, c, v; } FlagValues;
+
 typedef struct {
     IrModule *ir;
     IrBlockId block;
     IrOrigin origin;
     Value regs[15], left, right, cmn_hi, result_zero, result_carry, shift_negative;
     uint8_t result_nzcv;
+    FlagValues flags;
+    Value result_overflow;
+    bool check_flags, check_cmp;
+    IrValueId cmp_snapshot[ARM_BRANCH_STEPS];
+    IrValueId flag_nzcv[ARM_BRANCH_STEPS];
+    const char *flag_error[ARM_BRANCH_STEPS];
+    const char *active_flag_error;
     uint32_t compare_pc;
+    const ArmBranchStep *cmp_step;
     Value it_flag;
     uint8_t itstate;
     bool it_flag_set;
@@ -44,6 +54,8 @@ typedef struct {
     uint64_t mapped_source;
     uint8_t mapped_byte;
     IrValueId predicate_ids[ARM_OBSERVE_MAX_STEPS];
+    /* At most one store instruction per step, with one value per word. */
+    IrValueId store_values[ARM_BRANCH_STEPS][ARM_PUSH_MAX_WORDS];
 } Model;
 
 static uint64_t all_sources(ArmSources s) {
@@ -85,7 +97,37 @@ static Value operand(Model *m, const cs_arm_op *op) {
     return n >= 0 ? m->regs[n] : (Value){0};
 }
 
+/* C or V may be preserved from outside the modelled window. A snapshot
+ * is sufficient to check preservation, but cannot supply a branch input. */
+static Value flag_condition(Model *m, arm_cc cc) {
+    FlagValues f = m->flags;
+    Value value;
+    switch (cc) {
+    case ARM_CC_EQ: case ARM_CC_NE: value = f.z; break;
+    case ARM_CC_HS: case ARM_CC_LO: value = f.c; break;
+    case ARM_CC_MI: case ARM_CC_PL: value = f.n; break;
+    case ARM_CC_VS: case ARM_CC_VC: value = f.v; break;
+    case ARM_CC_HI: case ARM_CC_LS:
+        if (!f.c.id) return (Value){0};
+        value = emit(m, IR_OP_AND, 1, 0, f.c, emit(m, IR_OP_NOT, 1, 0, f.z, (Value){0}));
+        break;
+    case ARM_CC_GE: case ARM_CC_LT: case ARM_CC_GT: case ARM_CC_LE:
+        if (!f.v.id) return (Value){0};
+        value = emit(m, IR_OP_EQ, 1, 0, f.n, f.v);
+        if (cc == ARM_CC_GT || cc == ARM_CC_LE)
+            value = emit(m, IR_OP_AND, 1, 0, value, emit(m, IR_OP_NOT, 1, 0, f.z, (Value){0}));
+        break;
+    default: return (Value){0};
+    }
+    if (!value.id) return (Value){0};
+    if (cc == ARM_CC_NE || cc == ARM_CC_LO || cc == ARM_CC_PL || cc == ARM_CC_VC ||
+        cc == ARM_CC_LS || cc == ARM_CC_LT || cc == ARM_CC_LE)
+        value = emit(m, IR_OP_NOT, 1, 0, value, (Value){0});
+    return value;
+}
+
 static Value condition(Model *m, arm_cc cc) {
+    if (m->flags.z.id) return flag_condition(m, cc);
     if (m->result_zero.id) {
         if (cc == ARM_CC_MI && m->shift_negative.id) return m->shift_negative;
         if (cc == ARM_CC_PL && m->shift_negative.id)
@@ -124,7 +166,34 @@ static Value condition(Model *m, arm_cc cc) {
     }
 }
 
-static const char *branch(Model *m, const cs_insn *insn, uint32_t next, bool last) {
+static void record_cmp_snapshot(Model *m, const ArmBranchStep *s);
+
+static const char *conditional_edge(Model *m, Value cond, uint32_t pc, uint32_t compare_pc,
+                                    uint32_t target, uint32_t fallthrough, uint32_t next, bool last) {
+    bool taken = next == target;
+    if (!cond.id) return "unsupported_flags_or_condition";
+    if (!last) {
+        /* All preceding branches retain the outcomes observed by QEMU. */
+        m->result.prefix_branches++;
+        if (!taken) cond = emit(m, IR_OP_NOT, 1, 0, cond, (Value){0});
+        return guard(m, cond) ? NULL : "guard_build";
+    }
+    m->result.pc = pc;
+    m->result.compare_pc = compare_pc;
+    m->result.offsets = cond.offsets;
+    m->result.observed_offsets = all_sources(cond.live);
+    m->result.taken = taken;
+    m->result.destination = target;
+    m->result.fallthrough = fallthrough;
+    IrTerminator term = {.kind = IR_TERM_CJUMP, .condition = cond.id, .origin = m->origin,
+        .successors = {{.kind = IR_TARGET_ADDRESS, .address = target},
+                       {.kind = IR_TARGET_ADDRESS, .address = fallthrough}},
+        .has_observation = true, .observed_taken = taken, .observed_target = next};
+    return ir_block_terminate(m->ir, m->block, term) ? NULL : "branch_build";
+}
+
+static const char *branch(Model *m, const cs_insn *insn, const ArmBranchStep *s,
+                          uint32_t next, uint8_t next_nzcv, bool last) {
     const cs_arm *a = &insn->detail->arm;
     bool tests_register = insn->id == ARM_INS_CBZ || insn->id == ARM_INS_CBNZ;
     unsigned dest = tests_register ? 1 : 0;
@@ -141,28 +210,25 @@ static const char *branch(Model *m, const cs_insn *insn, uint32_t next, bool las
             return "compare_branch_operand";
         cond = emit(m, IR_OP_EQ, 1, 0, value, constant(m, 0));
         if (insn->id == ARM_INS_CBNZ) cond = emit(m, IR_OP_NOT, 1, 0, cond, (Value){0});
+    } else if (!m->observation && a->cc == ARM_CC_LO &&
+               m->left.id && m->right.id) {
+        /* CMP sets C on no borrow. BLO (BCC) is the unsigned less-than
+         * case. Keep the original NZCV check separate from the branch:
+         * only a prefix branch should restrict a different input. */
+        if ((pc & (m->trace->thumb ? 1u : 3u)) || s->nzcv > 15 || next_nzcv != s->nzcv ||
+            taken != ((s->nzcv & 2u) == 0)) return "blo_flags_mismatch";
+        /* A non-flag-setting instruction can overwrite either register.
+         * Its incoming NZCV must still agree with the comparison. */
+        if (!m->cmp_step || m->cmp_step >= s) return "unsupported_flags_or_condition";
+        for (const ArmBranchStep *p = m->cmp_step + 1; p < s; ++p)
+            if (p->nzcv != s->nzcv) return "blo_flags_mismatch";
+        record_cmp_snapshot(m, s);
+        cond = emit(m, IR_OP_ULT, 1, 0, m->left, m->right);
     } else {
         cond = condition(m, a->cc);
     }
-    if (!cond.id) return "unsupported_flags_or_condition";
-    if (!last) {
-        /* All preceding branches retain the outcomes observed by QEMU. */
-        m->result.prefix_branches++;
-        if (!taken) cond = emit(m, IR_OP_NOT, 1, 0, cond, (Value){0});
-        return guard(m, cond) ? NULL : "guard_build";
-    }
-    m->result.pc = pc;
-    m->result.compare_pc = tests_register ? pc : m->compare_pc;
-    m->result.offsets = cond.offsets;
-    m->result.observed_offsets = all_sources(cond.live);
-    m->result.taken = taken;
-    m->result.destination = target;
-    m->result.fallthrough = fallthrough;
-    IrTerminator term = {.kind = IR_TERM_CJUMP, .condition = cond.id, .origin = m->origin,
-        .successors = {{.kind = IR_TARGET_ADDRESS, .address = target},
-                       {.kind = IR_TARGET_ADDRESS, .address = fallthrough}},
-        .has_observation = true, .observed_taken = taken, .observed_target = next};
-    return ir_block_terminate(m->ir, m->block, term) ? NULL : "branch_build";
+    return conditional_edge(m, cond, pc, tests_register ? pc : m->compare_pc,
+                            target, fallthrough, next, last);
 }
 
 static uint64_t source_bit(Model *m, uint32_t absolute) {
@@ -297,7 +363,7 @@ static bool project_bits(Model *m, IrValueId id, uint8_t bits[32], unsigned dept
 static ArmSources register_sources(Model *m, Value value) {
     ArmSources live = value.live;
     /* Only project direct inputs. Refills may use a different input numbering. */
-    if (!m->trace->thumb || m->trace->mark_window_inputs || m->trace->retained || m->bit_origins ||
+    if ((!m->trace->thumb && m->observation) || m->trace->mark_window_inputs || m->trace->retained || m->bit_origins ||
         m->opaque_reload ||
         !live.data || live.address || live.predicate || value.external_data) return live;
     uint8_t bits[32];
@@ -309,6 +375,16 @@ static ArmSources register_sources(Model *m, Value value) {
     }
     if (!(data & ~live.data)) live.data = data;
     return live;
+}
+
+/* Only narrow offsets if every source is direct data and the projection
+ * succeeds. Conditional or opaque inputs retain their conservative mask. */
+static Value project_direct(Model *m, Value value) {
+    if (value.offsets == value.live.data) {
+        value.live = register_sources(m, value);
+        value.offsets = value.live.data;
+    }
+    return value;
 }
 
 static bool record_byte_access(Model *m, const ArmBranchStep *s, Value v, bool store) {
@@ -414,14 +490,38 @@ static const char *load_byte(Model *m, const cs_arm_op *op, const ArmBranchStep 
     const StoredByte *stored = m->written_bytes ?
         g_hash_table_lookup(m->written_bytes, GUINT_TO_POINTER(s->address)) : NULL;
     Value byte;
+    /* STRB already holds the exact 8-bit expression. Use it before
+     * falling back to the concrete byte of an untainted word store. */
     if (stored && stored->byte_value) {
         byte = (Value){stored->byte_value, stored->offsets, stored->live, stored->external_data};
+    } else if (!m->observation && stored && stored->written_here) {
+        if (stored->spill) {
+            Value word = {stored->spill, stored->offsets, stored->live, stored->external_data};
+            byte = emit(m, IR_OP_EXTRACT, 8, 8 * stored->lane, word, (Value){0});
+        } else {
+            byte = emit(m, IR_OP_CONST, 8, stored->byte, (Value){0}, (Value){0});
+        }
     } else {
         if (m->trace->after_eof) return "load_outside_carried_bytes";
         uint32_t offset = s->address - m->trace->address;
-        if (s->address < m->trace->address || offset >= m->trace->length ||
-            s->load_values[0] != tf_arm_read_bytes(m->trace)[offset]) return "load_outside_stdin_snapshot";
-        byte = stdin_byte(m, offset);
+        if (s->address >= m->trace->address && offset < m->trace->length) {
+            if (s->load_values[0] != tf_arm_read_bytes(m->trace)[offset])
+                return "load_outside_stdin_snapshot";
+            byte = stdin_byte(m, offset);
+        } else {
+            /* Only a fixed-address DSE read can bind a concrete boundary
+             * byte. Keep observation windows and tracked stores separate. */
+            if (m->observation || !s->byte.checked) return "load_outside_stdin_snapshot";
+            if (!stored) {
+                if (!m->written_bytes)
+                    m->written_bytes = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
+                StoredByte *entry = g_new0(StoredByte, 1);
+                entry->known = true;
+                entry->byte = s->load_values[0];
+                g_hash_table_insert(m->written_bytes, GUINT_TO_POINTER(s->address), entry);
+            }
+            byte = emit(m, IR_OP_CONST, 8, s->load_values[0], (Value){0}, (Value){0});
+        }
     }
     byte.live.address |= all_sources(address.live);
     byte.offsets |= address.offsets;
@@ -438,11 +538,43 @@ static const char *load_byte(Model *m, const cs_arm_op *op, const ArmBranchStep 
     return NULL;
 }
 
+static const char *branch_byte_load(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                                    uint32_t next, uint8_t next_nzcv) {
+    ArmByteLoad b;
+    const cs_arm_op *op = a->operands;
+    if (!tf_arm_ldrb(s, m->trace->thumb, &b) || a->cc != ARM_CC_AL || a->update_flags ||
+        a->op_count != (b.post ? 3 : 2) || a->writeback != b.writeback ||
+        op[0].type != ARM_OP_REG || index_of(op[0].reg) != (int)b.rt ||
+        op[1].type != ARM_OP_MEM || index_of(op[1].mem.base) != (int)b.rn ||
+        (b.rm < 0 ? op[1].mem.index != ARM_REG_INVALID : index_of(op[1].mem.index) != b.rm) ||
+        op[1].mem.disp != (b.post ? 0 : b.displacement)) return "unsupported_byte_load";
+    /* A32 commonly represents subtraction with a flag, Thumb with a
+     * signed immediate. Normalize in unsigned arithmetic, including -0. */
+    if (b.post && (op[2].type != ARM_OP_IMM || op[2].shift.type != ARM_SFT_INVALID ||
+        (op[2].subtracted ? 0u - (uint32_t)op[2].imm : (uint32_t)op[2].imm) !=
+        (uint32_t)b.displacement)) return "byte_load_post_offset";
+    if (!s->byte.started || !s->byte.checked || s->load_count != 1 || s->load_size != 1 ||
+        s->load_values[0] > 255 || s->byte.result != s->load_values[0])
+        return "byte_load_readback_mismatch";
+    if (next != s->pc + s->size || s->nzcv > 15 || next_nzcv != s->nzcv)
+        return "byte_load_successor";
+    uint32_t adjusted = s->byte.base + (b.rm < 0 ? (uint32_t)b.displacement : s->byte.index);
+    if (s->address != (b.post ? s->byte.base : adjusted)) return "byte_load_event_address";
+    if (s->byte.base_after != (b.writeback ? adjusted : b.rt == b.rn ? s->byte.result : s->byte.base))
+        return "byte_load_base_mismatch";
+    Value base = m->regs[b.rn];
+    const char *error = load_byte(m, op + 1, s, b.rt, false);
+    if (error || !b.writeback) return error;
+    /* A post-indexed address uses the old base, but both forms write Rn+imm. */
+    m->regs[b.rn] = emit(m, IR_OP_ADD, 32, 0, base, constant(m, (uint32_t)b.displacement));
+    return NULL;
+}
+
 static const char *load_literal(Model *m, const cs_arm_op *op, const ArmBranchStep *s, int rd) {
     if (s->load_size != 4 || op->type != ARM_OP_MEM || op->mem.base != ARM_REG_PC ||
         op->mem.index != ARM_REG_INVALID || op->shift.type != ARM_SFT_INVALID || op->mem.lshift)
         return "unsupported_word_load";
-    uint32_t address = ((s->pc + 4) & ~3u) + (uint32_t)op->mem.disp;
+    uint32_t address = tf_arm_literal_base(s, m->trace->thumb) + (uint32_t)op->mem.disp;
     if (address != s->address) return "literal_address_mismatch";
     if ((uint64_t)address < (uint64_t)m->trace->address + m->trace->length &&
         (uint64_t)m->trace->address < (uint64_t)address + 4) return "literal_overlaps_stdin";
@@ -473,15 +605,18 @@ static Value observed_word(Model *m, uint32_t address, uint32_t word) {
     return result;
 }
 
-static const char *observe_word_load(Model *m, const cs_arm *a, const ArmBranchStep *s,
-                                     bool pair, uint8_t next_nzcv) {
+static const char *word_load(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                             bool pair, uint8_t next_nzcv) {
     unsigned words = pair ? 2 : 1;
-    if (a->op_count != words + 1 || (pair && !tf_thumb_ldrd_offset(s))) return "unsupported_word_load";
+    ThumbPair transfer = {0};
+    if (a->op_count != words + 1 || (pair && !tf_thumb_ldrd_offset(s, &transfer)))
+        return "unsupported_word_load";
     const cs_arm_op *mem = &a->operands[words];
     bool indexed = !pair && m->trace->thumb && s->size == 2 && (s->insn & 0xfe00u) == 0x5800;
     if (mem->type != ARM_OP_MEM || mem->mem.lshift || mem->shift.type != ARM_SFT_INVALID ||
         (indexed ? mem->mem.disp != 0 : mem->mem.index != ARM_REG_INVALID)) return "unsupported_word_load";
-    int base = index_of(mem->mem.base);
+    bool literal = !pair && !m->observation && mem->mem.base == ARM_REG_PC;
+    int base = literal ? 15 : index_of(mem->mem.base);
     if (base < 0) return "unsupported_word_load";
     int dest[2];
     for (unsigned i = 0; i < words; i++) {
@@ -489,15 +624,29 @@ static const char *observe_word_load(Model *m, const cs_arm *a, const ArmBranchS
         if (dest[i] < 0 || (pair && dest[i] == 13)) return "unsupported_word_load";
     }
     if (pair && dest[0] == dest[1]) return "unsupported_word_load";
+    if (!m->observation) {
+        if (pair) {
+            if (transfer.rn != (unsigned)base || transfer.rt != (unsigned)dest[0] ||
+                transfer.rt2 != (unsigned)dest[1] || transfer.displacement != (uint32_t)mem->mem.disp)
+                return "unsupported_word_load";
+        } else {
+            ArmWordLoad load;
+            if (!tf_arm_ldr_imm(s, m->trace->thumb, &load) ||
+                load.rn != (unsigned)base || load.rt != (unsigned)dest[0] || load.disp != mem->mem.disp)
+                return "unsupported_word_load";
+        }
+        if (!literal && m->regs[base].offsets) return "input_dependent_address";
+    }
     bool wide = pair && s->load_size == 8 && s->load_count == 1;
     if (!wide && !(s->load_size == 4 && s->load_count == words)) return "incomplete_word_load";
-    if ((pair && (s->address & 3)) || (uint64_t)s->address + 4 * words > (UINT64_C(1) << 32))
+    if (((pair || !m->observation) && (s->address & 3)) || (uint64_t)s->address + 4 * words > (UINT64_C(1) << 32))
         return "word_load_range";
     if (s->nzcv != next_nzcv) return "word_load_changed_flags";
     int index = indexed ? index_of(mem->mem.index) : -1;
     if (indexed && index < 0) return "unsupported_word_load";
     Value offset = indexed ? m->regs[index] : constant(m, (uint32_t)mem->mem.disp);
-    Value address = emit(m, IR_OP_ADD, 32, 0, m->regs[base], offset);
+    Value base_value = literal ? constant(m, tf_arm_literal_base(s, m->trace->thumb)) : m->regs[base];
+    Value address = emit(m, IR_OP_ADD, 32, 0, base_value, offset);
     if (!guard(m, emit(m, IR_OP_EQ, 1, 0, address, constant(m, s->address)))) return "load_address_guard";
     /* Capture the original base before either destination (possibly Rn) changes. */
     for (unsigned i = 0; i < words; i++) {
@@ -511,21 +660,15 @@ static const char *observe_word_load(Model *m, const cs_arm *a, const ArmBranchS
     return NULL;
 }
 
-static const char *observe_stack_pop(Model *m, const ArmBranchStep *s, unsigned list,
-                                     uint32_t next, uint8_t next_nzcv) {
-    unsigned count = __builtin_popcount(list), bytes = 4 * count;
-    if (s->load_size != 4 || s->load_count != count) return "incomplete_stack_pop";
-    if ((s->address & 3) || s->address > UINT32_MAX - bytes) return "stack_pop_address";
+static const char *stack_pop(Model *m, const ArmBranchStep *s, unsigned list,
+                             uint32_t next, uint8_t next_nzcv) {
+    const char *error = tf_arm_pop_effect(s, list, m->trace->thumb, next, next_nzcv);
+    if (error) return error;
+    unsigned bytes = 4 * __builtin_popcount(list);
     if ((uint64_t)s->address < (uint64_t)m->trace->address + m->trace->length &&
         (uint64_t)m->trace->address < (uint64_t)s->address + bytes) return "stack_pop_overlaps_stdin";
-    if (list & THUMB_POP_PC) {
-        if ((next & 1) || s->load_values[count - 1] != (next | 1u)) return "stack_pop_successor_mismatch";
-        if (with_stored_sources(m, (Value){0}, s->address + bytes - 4, 4).offsets)
-            return "input_dependent_stack_return";
-    } else if (next != s->pc + s->size) {
-        return "nonsequential_instruction";
-    }
-    if (s->nzcv != next_nzcv) return "stack_pop_changed_flags";
+    if ((list & ARM_POP_PC) && with_stored_sources(m, (Value){0}, s->address + bytes - 4, 4).offsets)
+        return "input_dependent_stack_return";
 
     Value sp = m->regs[13];
     if (sp.offsets) return "input_dependent_stack_address";
@@ -549,7 +692,7 @@ static Value with_predicate(Value value, Value pred) {
 }
 
 static void remember_store(Model *m, uint32_t address, unsigned width, uint32_t concrete,
-                           Value value, Value pred, bool stack, bool executes) {
+                           Value value, Value pred, bool keep_word, bool executes) {
     if (!m->written_bytes)
         m->written_bytes = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, g_free);
     for (unsigned i = 0; i < width; i++) {
@@ -565,7 +708,7 @@ static void remember_store(Model *m, uint32_t address, unsigned width, uint32_t 
             byte->written_here = true;
             byte->external_data = value.external_data;
             byte->byte = concrete >> (8 * i);
-            byte->spill = width == 4 && stack && value.offsets ? value.id : 0;
+            byte->spill = width == 4 && keep_word && value.offsets ? value.id : 0;
             byte->byte_value = width == 1 ? value.id : 0;
             byte->lane = i;
             selected = value;
@@ -576,11 +719,10 @@ static void remember_store(Model *m, uint32_t address, unsigned width, uint32_t 
     }
 }
 
-static const char *observe_push(Model *m, const ArmBranchStep *s, unsigned list, uint32_t next, uint8_t next_nzcv) {
-    unsigned count = __builtin_popcount(list), bytes = count * 4;
-    if (!s->has_store || s->store_count != count || s->load_size || s->load_count) return "incomplete_stack_push";
-    if (!s->has_store_base || (s->store_base & 3) || s->store_base < bytes ||
-        s->address != s->store_base - bytes) return "stack_push_address";
+static const char *stack_push(Model *m, const ArmBranchStep *s, unsigned list, uint32_t next, uint8_t next_nzcv) {
+    const char *error = tf_arm_push_effect(s, list, next, next_nzcv);
+    if (error) return error;
+    unsigned bytes = 4u * s->store_count;
     if ((uint64_t)s->address < (uint64_t)m->trace->address + m->trace->length &&
         m->trace->address < s->store_base) return "stack_push_overlaps_stdin";
     if (next != s->pc + s->size || s->nzcv != next_nzcv) return "stack_push_successor";
@@ -592,7 +734,13 @@ static const char *observe_push(Model *m, const ArmBranchStep *s, unsigned list,
         if (!(list & (1u << regno))) continue;
         Value reg = m->regs[regno];
         uint32_t concrete = s->store_words[word];
-        if (!guard(m, emit(m, IR_OP_EQ, 1, 0, reg, constant(m, concrete)))) return "stack_push_guard";
+        if (m->observation) {
+            if (!guard(m, emit(m, IR_OP_EQ, 1, 0, reg, constant(m, concrete)))) return "stack_push_guard";
+        } else {
+            /* Validate the original execution in stores_match. A later load
+             * still refers to the saved expression, including stdin bytes. */
+            m->store_values[s - m->trace->steps][word] = reg.id;
+        }
         remember_store(m, s->address + 4*word, 4, concrete, reg, (Value){0}, true, true);
         word++;
     }
@@ -606,7 +754,7 @@ static bool supported_store_range(Model *m, uint32_t address, unsigned width) {
            (end <= m->trace->address || address >= (uint64_t)m->trace->address + m->trace->length);
 }
 
-static const char *observe_strd(Model *m, const ArmBranchStep *s, uint8_t next_nzcv, ThumbStorePair store) {
+static const char *store_doubleword(Model *m, const ArmBranchStep *s, uint8_t next_nzcv, ThumbPair store) {
     if (!s->has_store || s->store_count != 2 || s->load_count || s->load_size) return "incomplete_doubleword_store";
     if (!s->has_store_base || s->address != s->store_base + store.displacement || (s->address & 3))
         return "doubleword_store_address";
@@ -619,15 +767,17 @@ static const char *observe_strd(Model *m, const ArmBranchStep *s, uint8_t next_n
     if (!guard(m, emit(m, IR_OP_EQ, 1, 0, effective, constant(m, s->address)))) return "store_guard";
     for (unsigned i = 0; i < G_N_ELEMENTS(regs); i++) {
         uint32_t observed = s->store_words[i];
-        if (!guard(m, emit(m, IR_OP_EQ, 1, 0, regs[i], constant(m, observed)))) return "store_guard";
+        if (m->observation) {
+            if (!guard(m, emit(m, IR_OP_EQ, 1, 0, regs[i], constant(m, observed)))) return "store_guard";
+        } else m->store_values[s - m->trace->steps][i] = regs[i].id;
         remember_store(m, s->address + 4*i, 4, observed, regs[i], (Value){0}, stack, true);
     }
     return NULL;
 }
 
-/* Preserve the expression for a staged byte or a data-dependent stack word. */
-static const char *observe_store(Model *m, const ArmBranchStep *s, uint8_t next_nzcv,
-                                 ThumbStore store, Value pred, bool executes) {
+/* Preserve staged bytes, stack spills and aligned ordinary A32 word stores. */
+static const char *scalar_store(Model *m, const ArmBranchStep *s, uint8_t next_nzcv,
+                                 ArmStore store, Value pred, bool executes) {
     if (s->has_store != executes || s->load_count || s->load_size) return "missing_or_mixed_store";
     bool stack = store.rn == 13;
     if ((!executes || stack || store.width == 1) && !s->has_store_base) return "missing_store_base";
@@ -649,7 +799,7 @@ static const char *observe_store(Model *m, const ArmBranchStep *s, uint8_t next_
             stack = disp_def && disp_def->op == IR_OP_CONST && !disp_def->immediate;
         }
     }
-    if (base.offsets || (store.width == 4 && !stack && executes &&
+    if (base.offsets || (m->observation && store.width == 4 && !stack && executes &&
         (pred.id ? (value.live.data | value.live.address) : value.offsets)))
         return "input_dependent_store";
     Value effective = emit(m, IR_OP_ADD, 32, 0, base, constant(m, disp));
@@ -657,12 +807,16 @@ static const char *observe_store(Model *m, const ArmBranchStep *s, uint8_t next_
         if (s->store_value > UINT8_MAX) return "invalid_byte_store_value";
         value = emit(m, IR_OP_EXTRACT, 8, 0, value, (Value){0});
     }
-    Value concrete = emit(m, IR_OP_CONST, 8 * store.width, s->store_value, (Value){0}, (Value){0});
-    if (!guard(m, emit(m, IR_OP_EQ, 1, 0, effective, constant(m, address))) ||
-        (executes && !guard(m, emit(m, IR_OP_EQ, 1, 0, value, concrete))))
-        return "store_guard";
+    if (!guard(m, emit(m, IR_OP_EQ, 1, 0, effective, constant(m, address)))) return "store_guard";
+    if (!m->observation) {
+        /* Verify symbolic data on the original input without pinning a later reload. */
+        m->store_values[s - m->trace->steps][0] = value.id;
+    } else if (executes) {
+        Value concrete = emit(m, IR_OP_CONST, 8 * store.width, s->store_value, (Value){0}, (Value){0});
+        if (!guard(m, emit(m, IR_OP_EQ, 1, 0, value, concrete))) return "store_guard";
+    }
     if (!executes && !pred.offsets) return NULL;
-    remember_store(m, address, store.width, s->store_value, value, pred, stack, executes);
+    remember_store(m, address, store.width, s->store_value, value, pred, stack || !m->observation, executes);
     if (store.width == 1 && executes && !record_byte_access(m, s, value, true))
         return "unsupported_bit_projection";
     return NULL;
@@ -709,7 +863,7 @@ static const char *check_readback(Model *m, const ArmBranchStep *s) {
     if (!m->written_bytes || !s->load_count) return NULL;
     unsigned size = s->load_size, bytes = size * s->load_count;
     if ((size != 1 && size != 4 && size != 8) || (size == 8 && s->load_count != 1) ||
-        s->load_count > THUMB_POP_MAX_WORDS || (uint64_t)s->address + bytes > (UINT64_C(1) << 32))
+        s->load_count > ARM_POP_MAX_WORDS || (uint64_t)s->address + bytes > (UINT64_C(1) << 32))
         return "store_readback_mismatch";
     IrValueId spill = 0;
     unsigned lanes = 0;
@@ -723,7 +877,7 @@ static const char *check_readback(Model *m, const ArmBranchStep *s) {
             if (entry->known && entry->byte != byte) return "store_readback_mismatch";
             entry->byte = byte;
             entry->known = true;
-            if (entry->spill) {
+            if (entry->spill && (m->observation || size != 1)) {
                 if (size == 1 || entry->lane != lane || (spill && entry->spill != spill))
                     return "partial_stack_spill";
                 spill = entry->spill;
@@ -811,16 +965,23 @@ static const char *register_write(Model *m, const cs_insn *insn, int rd, Value *
     return "unsupported_instruction";
 }
 
-static bool guard_nzcv(Model *m, Value n, Value z, Value c, Value v, uint8_t nzcv) {
-    if (nzcv > 15) return false;
+static Value pack_nzcv(Model *m, Value n, Value z, Value c, Value v) {
     Value nz = emit(m, IR_OP_CONCAT, 2, 0, n, z);
     Value cv = emit(m, IR_OP_CONCAT, 2, 0, c, v);
-    Value flags = emit(m, IR_OP_CONCAT, 4, 0, nz, cv);
+    return emit(m, IR_OP_CONCAT, 4, 0, nz, cv);
+}
+
+static bool guard_flags(Model *m, Value flags, uint8_t nzcv) {
+    if (nzcv > 15) return false;
     Value snapshot = emit(m, IR_OP_CONST, 4, nzcv, (Value){0}, (Value){0});
     return guard(m, emit(m, IR_OP_EQ, 1, 0, flags, snapshot));
 }
 
-static bool guard_cmp(Model *m, Value lhs, Value rhs, uint8_t nzcv) {
+static bool guard_nzcv(Model *m, Value n, Value z, Value c, Value v, uint8_t nzcv) {
+    return guard_flags(m, pack_nzcv(m, n, z, c, v), nzcv);
+}
+
+static FlagValues cmp_flags(Model *m, Value lhs, Value rhs) {
     Value diff = emit(m, IR_OP_SUB, 32, 0, lhs, rhs);
     Value n = emit(m, IR_OP_EXTRACT, 1, 31, diff, (Value){0});
     Value z = emit(m, IR_OP_EQ, 1, 0, lhs, rhs);
@@ -828,7 +989,23 @@ static bool guard_cmp(Model *m, Value lhs, Value rhs, uint8_t nzcv) {
     Value overflow = emit(m, IR_OP_AND, 32, 0, emit(m, IR_OP_XOR, 32, 0, lhs, rhs),
                           emit(m, IR_OP_XOR, 32, 0, lhs, diff));
     Value v = emit(m, IR_OP_EXTRACT, 1, 31, overflow, (Value){0});
-    return guard_nzcv(m, n, z, c, v, nzcv);
+    return (FlagValues){diff, n, z, c, v};
+}
+
+static Value cmp_nzcv(Model *m, Value lhs, Value rhs) {
+    FlagValues f = cmp_flags(m, lhs, rhs);
+    return pack_nzcv(m, f.n, f.z, f.c, f.v);
+}
+
+/* Record the comparison at its consumer. Registers may have changed
+ * since CMP, so reuse the captured operands rather than reading them again. */
+static void record_cmp_snapshot(Model *m, const ArmBranchStep *s) {
+    m->cmp_snapshot[s - m->trace->steps] = cmp_nzcv(m, m->left, m->right).id;
+    m->check_cmp = true;
+}
+
+static bool guard_cmp(Model *m, Value lhs, Value rhs, uint8_t nzcv) {
+    return guard_flags(m, cmp_nzcv(m, lhs, rhs), nzcv);
 }
 
 /* Adjacent IT condition codes are complements. The mask switches slots
@@ -845,9 +1022,23 @@ static bool it_base_taken(unsigned base, uint8_t nzcv) {
     }
 }
 
+/* The IT predicate may change on another input. Check original CMP flags
+ * without inserting an equality constraint on the entire NZCV snapshot. */
+static bool check_thumb_cmp(Model *m, const ArmBranchStep *s, const char *error) {
+    if (!m->cmp_step || m->cmp_step >= s) return false;
+    for (const ArmBranchStep *p = m->cmp_step + 1; p < s; ++p)
+        if (p->nzcv != s->nzcv) return false;
+    unsigned i = m->cmp_step - m->trace->steps;
+    m->flag_nzcv[i] = cmp_nzcv(m, m->left, m->right).id;
+    m->flag_error[i] = error;
+    m->check_flags = true;
+    return m->flag_nzcv[i] != 0;
+}
+
 static const char *start_it(Model *m, const ArmBranchStep *s, uint32_t next, uint8_t next_nzcv, bool last) {
     unsigned base = (s->insn >> 4) & 14;
-    if (m->itstate || s->load_size || last || next != s->pc + 2 || (base && !m->observation))
+    if (m->itstate || s->load_size || last || next != s->pc + 2 ||
+        (!m->observation && (base > 2 || s->load_count || (s->pc & 1) || s->insn > 0xffff)))
         return "unsupported_it_header";
     arm_cc cc;
     switch (base) {
@@ -860,10 +1051,17 @@ static const char *start_it(Model *m, const ArmBranchStep *s, uint32_t next, uin
     default: return "unsupported_it_header";
     }
     if (base >= 8 && s->nzcv != next_nzcv) return "it_header_changed_flags";
-    m->it_flag = condition(m, cc);
+    if (!m->observation) {
+        if (s->nzcv > 15 || s->nzcv != next_nzcv) return "it_header_changed_flags";
+        bool cmp = m->left.id && m->right.id;
+        if (cmp && !check_thumb_cmp(m, s, "it_compare_flags")) return "it_compare_flags";
+        m->it_flag = cmp && base == 2 ? cmp_flags(m, m->left, m->right).c : condition(m, cc);
+    } else {
+        m->it_flag = condition(m, cc);
+    }
     if (!m->it_flag.id) return "unknown_it_flags";
     if (base == 4 && (!m->shift_negative.id || s->nzcv != next_nzcv)) return "it_negative_flags";
-    if (base && base != 4 && (!m->left.id || !m->right.id || !guard_cmp(m, m->left, m->right, s->nzcv)))
+    if (m->observation && base && base != 4 && (!m->left.id || !m->right.id || !guard_cmp(m, m->left, m->right, s->nzcv)))
         return "it_compare_flags";
     m->itstate = s->insn & 255;
     m->it_flag_set = it_base_taken(base, s->nzcv);
@@ -879,10 +1077,10 @@ static const char *start_it(Model *m, const ArmBranchStep *s, uint32_t next, uin
     return NULL;
 }
 
-static Value it_select(Model *m, Value pred, bool executed, Value written, Value old) {
+static Value select_value(Model *m, Value pred, bool executed, Value written, Value old, unsigned width) {
     if (written.id == old.id) return old;
     Value live = executed ? written : old;
-    IrInstSpec select = {.op = IR_OP_ITE, .type = ir_type_bv(32),
+    IrInstSpec select = {.op = IR_OP_ITE, .type = ir_type_bv(width),
                          .args = {pred.id, written.id, old.id}, .origin = m->origin};
     live = with_predicate(live, pred);
     live.id = ir_emit_value(m->ir, m->block, select);
@@ -890,15 +1088,19 @@ static Value it_select(Model *m, Value pred, bool executed, Value written, Value
     return live;
 }
 
+static Value select_register(Model *m, Value pred, bool executed, Value written, Value old) {
+    return select_value(m, pred, executed, written, old, 32);
+}
+
 static const char *it_memory(Model *m, const cs_arm *a, const ArmBranchStep *s,
                              Value pred, bool executed, uint8_t next_nzcv) {
     unsigned form = s->insn & ~0x7ffu;
-    ThumbStore store;
+    ArmStore store;
     bool is_store = tf_thumb_word_store(s, &store);
     if (s->size != 2 || a->op_count != 2 || (!is_store && form != 0x6800 && form != 0x7800))
         return "unsupported_it_slot";
     if (s->nzcv != next_nzcv) return "it_memory_changed_flags";
-    if (is_store) return observe_store(m, s, next_nzcv, store, pred, executed);
+    if (is_store) return scalar_store(m, s, next_nzcv, store, pred, executed);
     unsigned width = form == 0x6800 ? 4 : 1;
     if (s->has_store || s->load_count != (unsigned)executed ||
         s->load_size != (executed ? width : 0)) return "it_memory_event_mismatch";
@@ -909,28 +1111,80 @@ static const char *it_memory(Model *m, const cs_arm *a, const ArmBranchStep *s,
         m->regs[rd] = with_predicate(old, pred);
         return NULL;
     }
-    const char *err = form == 0x6800 ? observe_word_load(m, a, s, false, next_nzcv) :
+    const char *err = form == 0x6800 ? word_load(m, a, s, false, next_nzcv) :
                                       load_byte(m, &a->operands[1], s, rd, false);
-    if (!err) m->regs[rd] = it_select(m, pred, true, m->regs[rd], old);
+    if (!err) m->regs[rd] = select_register(m, pred, true, m->regs[rd], old);
     return err;
+}
+
+static void save_branch_flags(Model *m, const ArmBranchStep *s, uint8_t next_nzcv,
+                              FlagValues f, const char *error);
+static FlagValues prior_flags(Model *m);
+
+/* BX LR T1 in the final IT slot is a conditional return. Even when skipped,
+ * both possible successors must be known, distinct and in Thumb state. */
+static const char *it_return(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                             uint32_t next, uint8_t next_nzcv, bool last, Value pred, bool executed) {
+    if ((m->itstate & 7) || s->size != 2 || s->insn != 0x4770 || (s->pc & 1) ||
+        a->op_count != 1 || a->operands[0].reg != ARM_REG_LR || a->update_flags ||
+        s->load_size || s->load_count || s->has_store) return "unsupported_it_return";
+    if (s->nzcv != next_nzcv) return "it_slot_changed_flags";
+    unsigned width;
+    Value lr = m->regs[14];
+    const IrInstSpec *def = value_definition(m, lr.id, &width);
+    if (lr.offsets || !def || def->op != IR_OP_CONST || width != 32 || !(def->immediate & 1))
+        return "indirect_target_unknown";
+    uint32_t target = (uint32_t)def->immediate & ~1u, fallthrough = s->pc + 2u;
+    if (target == fallthrough || next != (executed ? target : fallthrough))
+        return "branch_successor";
+    m->result.it_slots++;
+    m->result.it_executed += executed;
+    m->itstate = 0;
+    return conditional_edge(m, pred, s->pc, m->compare_pc, target, fallthrough, next, last);
+}
+
+/* CMP (immediate) T1 writes all four flags if executed. Retain the old
+ * flag expressions in the skipped arm, including C and V. */
+static const char *it_cmp_imm(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                              uint8_t next_nzcv, Value pred, bool executed, int rn) {
+    if ((m->itstate & 7) || !a->update_flags || s->size != 2 || (s->insn & ~0x7ffu) != 0x2800 ||
+        rn != (int)((s->insn >> 8) & 7) || a->op_count != 2 ||
+        a->operands[1].type != ARM_OP_IMM || a->operands[1].imm != (int)(s->insn & 255))
+        return "unsupported_it_flags";
+    if (next_nzcv > 15 || (!executed && s->nzcv != next_nzcv)) return "it_cmp_flags_mismatch";
+    FlagValues old = prior_flags(m);
+    if (!old.n.id || !old.z.id || !old.c.id || !old.v.id) return "unknown_it_flags";
+    FlagValues f = cmp_flags(m, m->regs[rn], constant(m, s->insn & 255));
+    f.n = select_value(m, pred, executed, f.n, old.n, 1);
+    f.z = select_value(m, pred, executed, f.z, old.z, 1);
+    f.c = select_value(m, pred, executed, f.c, old.c, 1);
+    f.v = select_value(m, pred, executed, f.v, old.v, 1);
+    f.result = (Value){0};
+    uint32_t prior_pc = m->compare_pc;
+    save_branch_flags(m, s, next_nzcv, f, "it_cmp_flags_mismatch");
+    if (!executed) m->compare_pc = prior_pc;
+    return NULL;
 }
 
 static const char *it_slot(Model *m, const cs_insn *insn, const ArmBranchStep *s,
                            uint32_t next, uint8_t next_nzcv, bool last) {
     const cs_arm *a = &insn->detail->arm;
     bool flag_set = it_base_taken((m->itstate >> 4) & 14, s->nzcv);
-    if (last || next != s->pc + s->size || flag_set != m->it_flag_set ||
+    if (flag_set != m->it_flag_set ||
         a->writeback || a->cc != ARM_CC_AL || !a->op_count || a->operands[0].type != ARM_OP_REG)
         return "unsupported_it_slot";
-    int rd = index_of(a->operands[0].reg);
-    bool lr_result = m->observation && rd == 14 && insn->id == ARM_INS_EOR &&
-                     insn->size == 4 && !a->update_flags;
-    if (rd < 0 || (rd >= 13 && !lr_result)) return "unsupported_it_destination";
     /* Even conditions test the flag, odd conditions test its complement. */
     bool positive = !(m->itstate & 16);
     bool executed = positive == m->it_flag_set;
     Value pred = m->it_flag;
     if (!positive) pred = emit(m, IR_OP_NOT, 1, 0, pred, (Value){0});
+    if (!m->observation && insn->id == ARM_INS_BX)
+        return it_return(m, a, s, next, next_nzcv, last, pred, executed);
+    if (last || next != s->pc + s->size) return "unsupported_it_slot";
+    int rd = index_of(a->operands[0].reg);
+    bool lr_result = m->observation && rd == 14 && insn->id == ARM_INS_EOR &&
+                     insn->size == 4 && !a->update_flags;
+    if (rd < 0 || (rd >= 13 && !lr_result)) return "unsupported_it_destination";
     if (m->observation && (insn->id == ARM_INS_LDR || insn->id == ARM_INS_LDRB || insn->id == ARM_INS_STR)) {
         const char *err = it_memory(m, a, s, pred, executed, next_nzcv);
         if (err) return err;
@@ -941,6 +1195,9 @@ static const char *it_slot(Model *m, const cs_insn *insn, const ArmBranchStep *s
         if (s->nzcv != next_nzcv) return "it_slot_changed_flags";
     } else if (s->load_count || s->load_size || s->has_store) {
         return "unsupported_it_slot";
+    } else if (!m->observation && insn->id == ARM_INS_CMP) {
+        const char *err = it_cmp_imm(m, a, s, next_nzcv, pred, executed, rd);
+        if (err) return err;
     } else if (m->observation && insn->id == ARM_INS_CMP) {
         /* CMP (immediate) T1 carries an unmodified imm8. T2 uses
          * ThumbExpandImm, which forbids replicated all-zero imm8 forms. */
@@ -951,8 +1208,8 @@ static const char *it_slot(Model *m, const cs_insn *insn, const ArmBranchStep *s
         Value rhs = operand(m, a->operands + 1);
         if (!rhs.id || !m->left.id || !m->right.id || !guard_cmp(m, m->left, m->right, s->nzcv))
             return "it_compare_flags";
-        m->left = it_select(m, pred, executed, m->regs[rd], m->left);
-        m->right = it_select(m, pred, executed, rhs, m->right);
+        m->left = select_register(m, pred, executed, m->regs[rd], m->left);
+        m->right = select_register(m, pred, executed, rhs, m->right);
         if (!guard_cmp(m, m->left, m->right, next_nzcv)) return "it_compare_flags";
         if (executed) m->compare_pc = s->pc;
     } else {
@@ -960,16 +1217,105 @@ static const char *it_slot(Model *m, const cs_insn *insn, const ArmBranchStep *s
          * inside IT. Explicit wide flag writes need their own semantics. */
         if (a->update_flags && s->size != 2) return "unsupported_it_flags";
         unsigned base = (m->itstate >> 4) & 14;
-        if (m->observation && (insn->id == ARM_INS_AND || base >= 8) &&
+        if ((!m->observation || insn->id == ARM_INS_AND || base >= 8) &&
             s->nzcv != next_nzcv) return "it_slot_changed_flags";
         Value written = {0};
         if (register_write(m, insn, rd, &written)) return "unsupported_it_slot";
-        m->regs[rd] = it_select(m, pred, executed, written, m->regs[rd]);
+        m->regs[rd] = select_register(m, pred, executed, written, m->regs[rd]);
     }
     m->result.it_slots++;
     m->result.it_executed += executed;
     /* ARM ITAdvance: shift the mask unless the current slot was the last. */
     m->itstate = (m->itstate & 7) ? ((m->itstate & 0xe0) | ((m->itstate << 1) & 31)) : 0;
+    return NULL;
+}
+
+static FlagValues add_flags(Model *m, Value lhs, Value rhs) {
+    Value sum = emit(m, IR_OP_ADD, 32, 0, lhs, rhs);
+    Value n = emit(m, IR_OP_EXTRACT, 1, 31, sum, (Value){0});
+    Value z = emit(m, IR_OP_EQ, 1, 0, sum, constant(m, 0));
+    Value c = emit(m, IR_OP_ULT, 1, 0, sum, lhs);
+    Value lhs_change = emit(m, IR_OP_XOR, 32, 0, lhs, sum);
+    Value rhs_change = emit(m, IR_OP_XOR, 32, 0, rhs, sum);
+    Value v = emit(m, IR_OP_EXTRACT, 1, 31, emit(m, IR_OP_AND, 32, 0, lhs_change, rhs_change), (Value){0});
+    return (FlagValues){sum, n, z, c, v};
+}
+
+static uint32_t rotate_right32(uint32_t value, unsigned rotation) {
+    return rotation ? (value >> rotation) | (value << (32 - rotation)) : value;
+}
+
+/* Validate the modified immediate against the instruction bytes, independent
+ * of Capstone. Only the unshifted register form is supported here. */
+static bool cmn_operands(const cs_arm *a, const ArmBranchStep *s, bool thumb) {
+    const cs_arm_op *op = a->operands;
+    if (s->size != 4 || !a->update_flags || a->cc != ARM_CC_AL || a->writeback ||
+        a->op_count != 2 || op[0].type != ARM_OP_REG || op[0].subtracted || op[1].subtracted ||
+        op[0].shift.type != ARM_SFT_INVALID || op[1].shift.type != ARM_SFT_INVALID) return false;
+    uint32_t bits = s->insn;
+    int rn = (bits >> (thumb ? 0 : 16)) & 15;
+    if (rn == 15 || rn == 13 || index_of(op[0].reg) != rn) return false;
+    if (op[1].type == ARM_OP_REG) {
+        int rm = (bits >> (thumb ? 16 : 0)) & 15;
+        return rm != 15 && rm != 13 && index_of(op[1].reg) == rm &&
+            (bits & 0xfff0fff0u) == (thumb ? 0x0f00eb10u : 0xe1700000u);
+    }
+    if (op[1].type != ARM_OP_IMM) return false;
+    uint32_t imm;
+    if (thumb) {
+        if ((bits & 0x8f00fbf0u) != 0x0f00f110u) return false;
+        unsigned high = ((bits >> 7) & 8) | ((bits >> 28) & 7);
+        uint32_t low = (bits >> 16) & 255;
+        if (high < 4) {
+            static const uint32_t expand[] = {1, 0x00010001u, 0x01000100u, 0x01010101u};
+            if (high && !low) return false;
+            imm = low * expand[high];
+        } else {
+            imm = rotate_right32(128 | (low & 127), (high << 1) | (low >> 7));
+        }
+    } else {
+        if ((bits & 0xfff0f000u) != 0xe3700000u) return false;
+        imm = rotate_right32(bits & 255, ((bits >> 8) & 15) * 2);
+    }
+    return (uint32_t)op[1].imm == imm;
+}
+
+/* Check each flag write on the original input, even if a later instruction
+ * overwrites NZCV. Do not constrain a different input to the same flags. */
+static void save_branch_flags(Model *m, const ArmBranchStep *s, uint8_t next_nzcv,
+                              FlagValues f, const char *error) {
+    unsigned i = s - m->trace->steps;
+    m->flags = f;
+    /* Fill unknown, preserved bits for concrete checking only. */
+    if (!f.c.id) f.c = emit(m, IR_OP_CONST, 1, (s->nzcv >> 1) & 1, (Value){0}, (Value){0});
+    if (!f.v.id) f.v = emit(m, IR_OP_CONST, 1, s->nzcv & 1, (Value){0}, (Value){0});
+    m->flag_nzcv[i] = pack_nzcv(m, f.n, f.z, f.c, f.v).id;
+    m->active_flag_error = m->flag_error[i] = error;
+    m->check_flags = true;
+    m->left = m->right = m->result_zero = m->result_carry = (Value){0};
+    m->result_overflow = m->shift_negative = (Value){0};
+    m->result_nzcv = next_nzcv;
+    m->compare_pc = s->pc;
+}
+
+static FlagValues prior_flags(Model *m) {
+    if (m->flags.z.id) return m->flags;
+    if (m->left.id && m->right.id) return cmp_flags(m, m->left, m->right);
+    if (m->result_zero.id)
+        return (FlagValues){.c = m->result_carry, .v = m->result_overflow};
+    return (FlagValues){0};
+}
+
+static const char *branch_cmn(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                              uint32_t next, uint8_t next_nzcv) {
+    if (!cmn_operands(a, s, m->trace->thumb)) return "unsupported_cmn_form";
+    if ((s->pc & (m->trace->thumb ? 1u : 3u)) || next != s->pc + 4u)
+        return "nonsequential_instruction";
+    if (s->nzcv > 15 || next_nzcv > 15) return "invalid_nzcv";
+    Value lhs = operand(m, a->operands);
+    Value rhs = operand(m, a->operands + 1);
+    if (!lhs.id || !rhs.id) return "cmn_operands";
+    save_branch_flags(m, s, next_nzcv, add_flags(m, lhs, rhs), "cmn_flags_mismatch");
     return NULL;
 }
 
@@ -995,13 +1341,8 @@ static const char *observe_add_flags(Model *m, const cs_arm *a, const ArmBranchS
         rhs = immediate ? constant(m, operand_field) : m->regs[operand_field];
     }
     if (next_nzcv > 15) return "invalid_nzcv";
-    Value sum = emit(m, IR_OP_ADD, 32, 0, lhs, rhs);
-    Value n = emit(m, IR_OP_EXTRACT, 1, 31, sum, (Value){0});
-    Value z = emit(m, IR_OP_EQ, 1, 0, sum, constant(m, 0));
-    Value c = emit(m, IR_OP_ULT, 1, 0, sum, lhs);
-    Value lhs_change = emit(m, IR_OP_XOR, 32, 0, lhs, sum);
-    Value rhs_change = emit(m, IR_OP_XOR, 32, 0, rhs, sum);
-    Value v = emit(m, IR_OP_EXTRACT, 1, 31, emit(m, IR_OP_AND, 32, 0, lhs_change, rhs_change), (Value){0});
+    FlagValues f = add_flags(m, lhs, rhs);
+    Value sum = f.result, n = f.n, z = f.z, c = f.c, v = f.v;
     if (!guard_nzcv(m, n, z, c, v, next_nzcv)) return cmn ? "cmn_flag_guard" : "adds_flag_guard";
     m->left = m->right = (Value){0};
     m->compare_pc = s->pc;
@@ -1145,19 +1486,560 @@ static const char *observe_integer(Model *m, const cs_insn *insn, const ArmBranc
     return a->update_flags ? observe_logical_flags(m, s, nzcv, v) : NULL;
 }
 
+/* MOVS (immediate) T1 outside IT writes a zero-extended imm8. Both N and
+ * Z are fixed, even if the old destination or CMP depended on input. */
+static const char *thumb_movs_imm(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                                  uint32_t next, uint8_t next_nzcv) {
+    const cs_arm_op *op = a->operands;
+    unsigned rd = (s->insn >> 8) & 7;
+    unsigned imm = s->insn & 0xff;
+    if (!a->update_flags || a->op_count != 2 || op[0].type != ARM_OP_REG ||
+        index_of(op[0].reg) != (int)rd || op[1].type != ARM_OP_IMM || (uint32_t)op[1].imm != imm)
+        return "unsupported_movs_immediate";
+    if ((s->pc & 1) || next != s->pc + 2u) return "nonsequential_instruction";
+    /* C and V are preserved. Never infer a symbolic carry from a snapshot. */
+    if (s->nzcv > 15 || next_nzcv != ((s->nzcv & 3u) | (imm ? 0u : 4u)))
+        return "movs_flags_mismatch";
+    m->regs[rd] = constant(m, imm);
+    FlagValues prior = prior_flags(m);
+    m->flags = (FlagValues){0};
+    m->result_carry = prior.c;
+    m->result_overflow = prior.v;
+    m->left = m->right = m->cmn_hi = (Value){0};
+    m->result_zero = emit(m, IR_OP_CONST, 1, imm == 0, (Value){0}, (Value){0});
+    m->shift_negative = emit(m, IR_OP_CONST, 1, 0, (Value){0}, (Value){0});
+    m->result_nzcv = next_nzcv;
+    m->compare_pc = s->pc;
+    return NULL;
+}
+
+/* UXTB A1 and Thumb T1/T2 outside IT. The rotation is a whole number of
+ * bytes, so the low byte of ROR(Rm, rotation) is a slice of the old Rm. */
+static const char *branch_uxtb(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                              uint32_t next, uint8_t next_nzcv) {
+    uint32_t bits = s->insn;
+    int rd, rm;
+    unsigned rotation = 0;
+    if (!m->trace->thumb) {
+        /* AL, Rn = 1111. Other Rn values select UXTAB. */
+        if (s->size != 4 || (bits & 0xffff03f0u) != 0xe6ef0070u)
+            return "unsupported_uxtb_form";
+        rd = (bits >> 12) & 15;
+        rm = bits & 15;
+        rotation = ((bits >> 10) & 3) * 8;
+    } else if (s->size == 2 && (bits & ~0x3fu) == 0xb2c0u) {
+        rd = bits & 7;
+        rm = (bits >> 3) & 7;
+    } else if (s->size == 4 && (bits & 0xf0c0ffffu) == 0xf080fa5fu) {
+        rd = (bits >> 24) & 15;
+        rm = (bits >> 16) & 15;
+        rotation = ((bits >> 20) & 3) * 8;
+    } else return "unsupported_uxtb_form";
+    const cs_arm_op *op = a->operands;
+    if (rd == 13 || rd == 15 || rm == 13 || rm == 15 || a->op_count != 2 ||
+        a->cc != ARM_CC_AL || a->writeback || a->update_flags ||
+        op[0].type != ARM_OP_REG || index_of(op[0].reg) != rd ||
+        op[1].type != ARM_OP_REG || index_of(op[1].reg) != rm ||
+        op[1].shift.type != (rotation ? ARM_SFT_ROR : ARM_SFT_INVALID) ||
+        op[1].shift.value != rotation) return "unsupported_uxtb_form";
+    if ((s->pc & (m->trace->thumb ? 1u : 3u)) || next != s->pc + s->size)
+        return "nonsequential_instruction";
+    if (s->nzcv > 15 || next_nzcv != s->nzcv) return "uxtb_flags_mismatch";
+    Value byte = emit(m, IR_OP_EXTRACT, 8, rotation, m->regs[rm], (Value){0});
+    Value result = emit(m, IR_OP_ZEXT, 32, 0, byte, (Value){0});
+    /* A direct word load can expose four distinct stdin bytes. Only the
+     * selected byte contributes. Keep the wider set for mixed sources
+     * or expressions the bit projection cannot resolve. */
+    m->regs[rd] = project_direct(m, result);
+    return NULL;
+}
+
+/* A consumer may be separated from its CMP by ordinary register writes.
+ * Check every intervening snapshot and the original comparison operands.
+ * A flag check is specific to the recorded input, never a path guard. */
+static const char *a32_read_flags(Model *m, const ArmBranchStep *s, FlagValues *f,
+                                   const char *mismatch) {
+    *f = prior_flags(m);
+    if (m->flags.z.id) return NULL; /* save_branch_flags already recorded the write */
+    if (!m->cmp_step || m->cmp_step >= s || !f->z.id) return "unknown_a32_flags";
+    for (const ArmBranchStep *p = m->cmp_step + 1; p < s; ++p)
+        if (p->nzcv != s->nzcv) return mismatch;
+    unsigned i = m->cmp_step - m->trace->steps;
+    if (!m->flag_nzcv[i]) {
+        m->flag_nzcv[i] = pack_nzcv(m, f->n, f->z, f->c, f->v).id;
+        m->flag_error[i] = mismatch;
+        m->check_flags = true;
+    }
+    return NULL;
+}
+
+/* Conditional BX LR is a two-way edge only for a known, same-ISA link.
+ * In particular, do not use the observed successor as a guessed return PC. */
+static const char *a32_return(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                              uint32_t next, uint8_t next_nzcv, bool last) {
+    if (s->size != 4 || (s->pc & 3) || a->op_count != 1 || a->update_flags || a->writeback ||
+        a->operands[0].type != ARM_OP_REG || a->operands[0].reg != ARM_REG_LR ||
+        s->insn != (a->cc == ARM_CC_EQ ? 0x012fff1eu : 0x112fff1eu))
+        return "unsupported_conditional_return";
+    unsigned width;
+    Value lr = m->regs[14];
+    const IrInstSpec *link = value_definition(m, lr.id, &width);
+    if (!link || link->op != IR_OP_CONST || width != 32 || (link->immediate & 3) || lr.offsets)
+        return "conditional_return_target";
+    uint32_t target = link->immediate, fallthrough = s->pc + 4u;
+    bool taken = ((s->nzcv & 4) != 0) == (a->cc == ARM_CC_EQ);
+    if (s->nzcv > 15 || next_nzcv != s->nzcv) return "conditional_return_flags_mismatch";
+    if (target == fallthrough || next != (taken ? target : fallthrough)) return "branch_successor";
+    FlagValues f;
+    const char *err = a32_read_flags(m, s, &f, "conditional_return_flags_mismatch");
+    if (err) return err;
+    Value pred = a->cc == ARM_CC_EQ ? f.z : emit(m, IR_OP_NOT, 1, 0, f.z, (Value){0});
+    return conditional_edge(m, pred, s->pc, m->compare_pc, target, fallthrough, next, last);
+}
+
+/* CMPNE (immediate) can follow TST. When Z is set the old N,Z,C,V survive
+ * individually. The previous producer need not itself be a subtraction. */
+static const char *a32_cmpne(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                              uint32_t next, uint8_t next_nzcv) {
+    const cs_arm_op *op = a->operands;
+    int rn = (s->insn >> 16) & 15;
+    uint32_t imm = rotate_right32(s->insn & 255, ((s->insn >> 8) & 15) * 2);
+    if (s->size != 4 || (s->insn & 0xfff0f000u) != 0x13500000u || a->op_count != 2 ||
+        !a->update_flags || a->writeback || rn == 13 || rn == 15 || op[0].type != ARM_OP_REG ||
+        index_of(op[0].reg) != rn || op[1].type != ARM_OP_IMM || (uint32_t)op[1].imm != imm)
+        return "unsupported_cmpne_form";
+    if ((s->pc & 3) || next != s->pc + 4u) return "nonsequential_instruction";
+    if (s->nzcv > 15 || next_nzcv > 15) return "invalid_nzcv";
+    bool executed = !(s->nzcv & 4);
+    if (!executed && next_nzcv != s->nzcv) return "cmpne_flags_mismatch";
+    FlagValues old;
+    const char *err = a32_read_flags(m, s, &old, "cmpne_input_flags_mismatch");
+    if (err) return err;
+    if (!old.n.id || !old.z.id) return "unknown_a32_flags";
+    /* TST can preserve C or V from outside the trace. Use these bits only
+     * for the recorded NZCV check. A later branch cannot depend on them. */
+    bool known_c = old.c.id != 0, known_v = old.v.id != 0;
+    if (!known_c) old.c = emit(m, IR_OP_CONST, 1, (s->nzcv >> 1) & 1, (Value){0}, (Value){0});
+    if (!known_v) old.v = emit(m, IR_OP_CONST, 1, s->nzcv & 1, (Value){0}, (Value){0});
+    Value pred = emit(m, IR_OP_NOT, 1, 0, old.z, (Value){0});
+    FlagValues f = cmp_flags(m, m->regs[rn], constant(m, imm));
+    f.n = select_value(m, pred, executed, f.n, old.n, 1);
+    f.z = select_value(m, pred, executed, f.z, old.z, 1);
+    f.c = select_value(m, pred, executed, f.c, old.c, 1);
+    f.v = select_value(m, pred, executed, f.v, old.v, 1);
+    f.result = (Value){0};
+    uint32_t previous_pc = m->compare_pc;
+    save_branch_flags(m, s, next_nzcv, f, "cmpne_flags_mismatch");
+    if (!known_c) m->flags.c = (Value){0};
+    if (!known_v) m->flags.v = (Value){0};
+    if (!executed) m->compare_pc = previous_pc;
+    return NULL;
+}
+
+/* These A1 forms have an unshifted register or a modified immediate.
+ * Verify S, condition and all three operand positions from the raw word.
+ * In MUL the result and both source registers occupy different fields. */
+static const char *a32_integer(Model *m, const cs_insn *insn, const ArmBranchStep *s,
+                               uint32_t next, uint8_t next_nzcv) {
+    const cs_arm *a = &insn->detail->arm;
+    const cs_arm_op *op = a->operands;
+    uint32_t word = s->insn;
+    bool mul = insn->id == ARM_INS_MUL;
+    bool imm = (word & (1u << 25)) != 0;
+    int rd = (word >> (mul ? 16 : 12)) & 15;
+    int rn = (word >> (mul ? 0 : 16)) & 15;
+    int rm = (word >> (mul ? 8 : 0)) & 15;
+    bool subs = insn->id == ARM_INS_SUB && a->cc == ARM_CC_AL;
+    if (s->size != 4 || a->op_count != 3 || a->writeback ||
+        (insn->id != ARM_INS_ADC && a->update_flags != subs) ||
+        rd == 13 || rd == 15 || rn == 13 || rn == 15 ||
+        op[0].type != ARM_OP_REG || index_of(op[0].reg) != rd ||
+        op[1].type != ARM_OP_REG || index_of(op[1].reg) != rn)
+        return "unsupported_a32_integer";
+    if (imm) {
+        uint32_t value = rotate_right32(word & 255, ((word >> 8) & 15) * 2);
+        if (op[2].type != ARM_OP_IMM || (uint32_t)op[2].imm != value)
+            return "unsupported_a32_integer";
+    } else if (op[2].type != ARM_OP_REG || index_of(op[2].reg) != rm ||
+               rm == 13 || rm == 15 || (!mul && (word & 0xff0u)))
+        return "unsupported_a32_integer";
+    if ((s->pc & 3) || next != s->pc + 4u) return "nonsequential_instruction";
+    if (s->nzcv > 15 || next_nzcv > 15) return "invalid_nzcv";
+    if (!subs && next_nzcv != s->nzcv) return "a32_integer_changed_flags";
+    Value lhs = operand(m, op + 1), rhs = operand(m, op + 2);
+    if (!lhs.id || !rhs.id) return "unsupported_a32_integer";
+    Value result;
+    switch (word >> 20) {
+    case 0xe26: /* RSB Rd,Rn,#imm */
+        if (insn->id != ARM_INS_RSB) return "unsupported_a32_integer";
+        result = emit(m, IR_OP_SUB, 32, 0, rhs, lhs);
+        break;
+    case 0xe25: { /* SUBS Rd,Rn,#imm */
+        if (!subs) return "unsupported_a32_integer";
+        FlagValues f = cmp_flags(m, lhs, rhs);
+        save_branch_flags(m, s, next_nzcv, f, "subs_flags_mismatch");
+        result = f.result;
+        break;
+    }
+    case 0xe2a: { /* ADC Rd,Rn,#imm with S=0. Capstone may still report S=1. */
+        if (insn->id != ARM_INS_ADC) return "unsupported_a32_integer";
+        FlagValues f;
+        const char *err = a32_read_flags(m, s, &f, "adc_input_flags_mismatch");
+        if (err) return err;
+        if (!f.c.id) return "unknown_adc_carry";
+        Value carry = emit(m, IR_OP_ZEXT, 32, 0, f.c, (Value){0});
+        result = emit(m, IR_OP_ADD, 32, 0, emit(m, IR_OP_ADD, 32, 0, lhs, rhs), carry);
+        break;
+    }
+    case 0x104: { /* SUBNE Rd,Rn,Rm */
+        if (insn->id != ARM_INS_SUB || a->cc != ARM_CC_NE) return "unsupported_a32_integer";
+        FlagValues f;
+        const char *err = a32_read_flags(m, s, &f, "subne_input_flags_mismatch");
+        if (err) return err;
+        Value pred = emit(m, IR_OP_NOT, 1, 0, f.z, (Value){0});
+        Value diff = emit(m, IR_OP_SUB, 32, 0, lhs, rhs);
+        result = select_register(m, pred, !(s->nzcv & 4), diff, m->regs[rd]);
+        break;
+    }
+    case 0xe38: case 0xe18:
+        if (insn->id != ARM_INS_ORR) return "unsupported_a32_integer";
+        result = emit(m, IR_OP_OR, 32, 0, lhs, rhs);
+        break;
+    case 0xe02:
+        if (insn->id != ARM_INS_EOR) return "unsupported_a32_integer";
+        result = emit(m, IR_OP_XOR, 32, 0, lhs, rhs);
+        break;
+    case 0xe00:
+        if (mul && (word & 0xf0f0u) == 0x0090u)
+            result = emit(m, IR_OP_MUL, 32, 0, lhs, rhs);
+        else if (insn->id == ARM_INS_AND)
+            result = emit(m, IR_OP_AND, 32, 0, lhs, rhs);
+        else return "unsupported_a32_integer";
+        break;
+    default: return "unsupported_a32_integer";
+    }
+    m->regs[rd] = result;
+    return NULL;
+}
+
+/* MOVEQ, MOVNE and MOVHS (unshifted register), MOVEQ immediate and MOVWNE.
+ * A false condition preserves all 32 bits. MOVW clears the upper half. */
+static const char *a32_conditional_move(Model *m, const cs_insn *insn, const ArmBranchStep *s,
+                                        uint32_t next, uint8_t next_nzcv) {
+    const cs_arm *a = &insn->detail->arm;
+    const cs_arm_op *op = a->operands;
+    uint32_t bits = s->insn;
+    int rd = (bits >> 12) & 15;
+    if (s->size != 4 || rd == 13 || rd == 15 || a->op_count != 2 ||
+        a->writeback || a->update_flags || op[0].type != ARM_OP_REG ||
+        index_of(op[0].reg) != rd) return "unsupported_conditional_move";
+    if (a->cc == ARM_CC_NE && op[1].type == ARM_OP_IMM) {
+        uint32_t imm16 = ((bits >> 4) & 0xf000u) | (bits & 0xfffu);
+        if ((bits & 0xfff00000u) != 0x13000000u || op[1].type != ARM_OP_IMM ||
+            (uint32_t)op[1].imm != imm16) return "unsupported_conditional_move";
+    } else if (op[1].type == ARM_OP_IMM) {
+        uint32_t imm = rotate_right32(bits & 255, ((bits >> 8) & 15) * 2);
+        if ((bits & 0xffff0000u) != 0x03a00000u || (uint32_t)op[1].imm != imm)
+            return "unsupported_conditional_move";
+    } else {
+        int rm = bits & 15;
+        uint32_t encoding = a->cc == ARM_CC_HS ? 0x21a00000u :
+                            a->cc == ARM_CC_NE ? 0x11a00000u : 0x01a00000u;
+        if ((bits & 0xffff0ff0u) != encoding || rm == 13 || rm == 15 ||
+            op[1].type != ARM_OP_REG || index_of(op[1].reg) != rm)
+            return "unsupported_conditional_move";
+    }
+    if ((s->pc & 3) || next != s->pc + 4u) return "nonsequential_instruction";
+    if (s->nzcv > 15 || s->nzcv != next_nzcv) return "conditional_move_flags_mismatch";
+    Value written = operand(m, op + 1);
+    if (!written.id) return "unsupported_conditional_move";
+    if (!m->flags.z.id && (!m->left.id || !m->right.id)) return "unknown_conditional_move_flags";
+    FlagValues f;
+    const char *err = a32_read_flags(m, s, &f, "conditional_move_flags_mismatch");
+    if (err) return err;
+    Value pred = a->cc == ARM_CC_HS ? f.c : f.z;
+    if (!pred.id) return "unknown_conditional_move_flags";
+    if (a->cc == ARM_CC_NE) pred = emit(m, IR_OP_NOT, 1, 0, pred, (Value){0});
+    bool executed = a->cc == ARM_CC_HS ? (s->nzcv & 2) != 0 :
+                    ((s->nzcv & 4) != 0) == (a->cc == ARM_CC_EQ);
+    m->regs[rd] = select_register(m, pred, executed, written, m->regs[rd]);
+    return NULL;
+}
+
+/* TST A1 (immediate or unshifted register) only writes flags. A rotated
+ * immediate supplies shifter carry even when the AND result is zero. */
+static const char *a32_tst(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                            uint32_t next, uint8_t next_nzcv) {
+    const cs_arm_op *op = a->operands;
+    uint32_t bits = s->insn;
+    int rn = (bits >> 16) & 15;
+    if (s->size != 4 || a->cc != ARM_CC_AL || !a->update_flags || a->writeback ||
+        a->op_count < 2 || rn == 13 || rn == 15 || op[0].type != ARM_OP_REG ||
+        index_of(op[0].reg) != rn) return "unsupported_tst_form";
+    bool rotated = false;
+    Value rhs;
+    if (op[1].type == ARM_OP_IMM) {
+        unsigned rotation = ((bits >> 8) & 15) * 2;
+        uint32_t mask = rotate_right32(bits & 255, rotation);
+        /* Capstone can spell the same mask as an expanded constant or as
+         * imm8, rotate. Only the encoding determines carry preservation. */
+        bool expanded = a->op_count == 2 && (uint32_t)op[1].imm == mask;
+        bool split = a->op_count == 3 && op[2].type == ARM_OP_IMM &&
+                     (uint32_t)op[1].imm == (bits & 255) && (unsigned)op[2].imm == rotation;
+        if ((bits & 0xfff0f000u) != 0xe3100000u || (!expanded && !split))
+            return "unsupported_tst_form";
+        rotated = rotation != 0;
+        rhs = constant(m, mask);
+    } else {
+        int rm = bits & 15;
+        if (a->op_count != 2 || (bits & 0xfff0fff0u) != 0xe1100000u || rm == 13 || rm == 15 ||
+            op[1].type != ARM_OP_REG || index_of(op[1].reg) != rm) return "unsupported_tst_form";
+        rhs = operand(m, op + 1);
+    }
+    if ((s->pc & 3) || next != s->pc + 4u) return "nonsequential_instruction";
+    if (s->nzcv > 15 || next_nzcv > 15) return "invalid_nzcv";
+    if ((s->nzcv ^ next_nzcv) & (rotated ? 1u : 3u)) return "tst_flags_mismatch";
+    Value lhs = operand(m, op);
+    if (!lhs.id || !rhs.id) return "unsupported_tst_form";
+    FlagValues f = prior_flags(m);
+    f.result = project_direct(m, emit(m, IR_OP_AND, 32, 0, lhs, rhs));
+    f.n = project_direct(m, emit(m, IR_OP_EXTRACT, 1, 31, f.result, (Value){0}));
+    f.z = emit(m, IR_OP_EQ, 1, 0, f.result, constant(m, 0));
+    if (rotated) f.c = emit(m, IR_OP_EXTRACT, 1, 31, rhs, (Value){0});
+    save_branch_flags(m, s, next_nzcv, f, "tst_flags_mismatch");
+    return NULL;
+}
+
+/* LSLS T1 outside IT. Read the last bit shifted out before writing Rd.
+ * A zero shift encodes MOVS (register), a separate instruction. */
+static const char *thumb_lsls(Model *m, const cs_arm *a, const ArmBranchStep *s,
+                               uint32_t next, uint8_t next_nzcv) {
+    const cs_arm_op *op = a->operands;
+    int rd = s->insn & 7, rm = (s->insn >> 3) & 7;
+    unsigned shift = (s->insn >> 6) & 31;
+    if (s->size != 2 || s->insn >= 0x800u || !shift || a->cc != ARM_CC_AL ||
+        !a->update_flags || a->writeback || a->op_count != 3 ||
+        op[0].type != ARM_OP_REG || index_of(op[0].reg) != rd ||
+        op[1].type != ARM_OP_REG || index_of(op[1].reg) != rm ||
+        op[2].type != ARM_OP_IMM || (unsigned)op[2].imm != shift) return "unsupported_lsls_form";
+    if ((s->pc & 1) || next != s->pc + 2u) return "nonsequential_instruction";
+    if (s->nzcv > 15 || next_nzcv > 15) return "invalid_nzcv";
+    if ((s->nzcv ^ next_nzcv) & 1) return "lsls_flags_mismatch";
+    Value source = m->regs[rm];
+    FlagValues f = prior_flags(m);
+    f.result = project_direct(m, emit(m, IR_OP_SHL, 32, 0, source, constant(m, shift)));
+    f.n = project_direct(m, emit(m, IR_OP_EXTRACT, 1, 31, f.result, (Value){0}));
+    f.z = emit(m, IR_OP_EQ, 1, 0, f.result, constant(m, 0));
+    f.c = project_direct(m, emit(m, IR_OP_EXTRACT, 1, 32 - shift, source, (Value){0}));
+    save_branch_flags(m, s, next_nzcv, f, "lsls_flags_mismatch");
+    m->regs[rd] = f.result;
+    return NULL;
+}
+
+static bool plain_thumb_reg(const cs_arm_op *op, int reg) {
+    return reg != 13 && reg != 15 && op->type == ARM_OP_REG && index_of(op->reg) == reg &&
+           !op->subtracted && op->shift.type == ARM_SFT_INVALID;
+}
+
+/* Thumb T1/T2 add/subtract and the register operations used alongside
+ * them. Audit every flag write, even if a later CMP replaces the flags. */
+static const char *thumb_integer(Model *m, const cs_insn *insn, const ArmBranchStep *s,
+                                 uint32_t next, uint8_t next_nzcv) {
+    const cs_arm *a = &insn->detail->arm;
+    const cs_arm_op *op = a->operands;
+    uint32_t bits = s->insn;
+    if ((s->pc & 1) || next != s->pc + s->size) return "nonsequential_instruction";
+    if (s->nzcv > 15 || next_nzcv > 15) return "invalid_nzcv";
+    if (a->cc != ARM_CC_AL || a->writeback) return "unsupported_thumb_integer";
+    if (s->size == 4) {
+        int rd = (bits >> 24) & 15, rn = bits & 15, rm = (bits >> 16) & 15;
+        if (a->op_count != 3 || !plain_thumb_reg(op, rd) || !plain_thumb_reg(op + 1, rn))
+            return "unsupported_thumb_integer";
+        if (next_nzcv != s->nzcv) return "register_changed_flags";
+        Value lhs = m->regs[rn];
+        /* Capstone reports update_flags on ADC.W even with S=0. Only
+         * accept the S=0, immediate-zero encoding and a modelled carry. */
+        if (insn->id == ARM_INS_ADC && (bits & 0xf0fffff0u) == 0x0000f140u &&
+            op[2].type == ARM_OP_IMM && op[2].imm == 0) {
+            if (m->left.id && !check_thumb_cmp(m, s, "adc_compare_flags")) return "adc_compare_flags";
+            Value carry = prior_flags(m).c;
+            if (!carry.id) return "unknown_adc_carry";
+            m->regs[rd] = emit(m, IR_OP_ADD, 32, 0, lhs,
+                               emit(m, IR_OP_ZEXT, 32, 0, carry, (Value){0}));
+            return NULL;
+        }
+        if (a->update_flags) return "unsupported_thumb_integer";
+        /* BIC.W with an imm8 replicated into all four lanes. */
+        if (insn->id == ARM_INS_BIC && (bits & 0xf000fff0u) == 0x3000f020u) {
+            unsigned byte = (bits >> 16) & 255;
+            uint32_t mask = byte * 0x01010101u;
+            if (!byte || op[2].type != ARM_OP_IMM || (uint32_t)op[2].imm != mask)
+                return "unsupported_thumb_integer";
+            m->regs[rd] = emit(m, IR_OP_AND, 32, 0, lhs, constant(m, ~mask));
+            return NULL;
+        }
+        if (!plain_thumb_reg(op + 2, rm)) return "unsupported_thumb_integer";
+        uint32_t form = bits & 0xf0f0fff0u;
+        IrOpcode opcode;
+        if (insn->id == ARM_INS_MUL && form == 0xf000fb00u) opcode = IR_OP_MUL;
+        else if (insn->id == ARM_INS_EOR && form == 0x0000ea80u) opcode = IR_OP_XOR;
+        else return "unsupported_thumb_integer";
+        m->regs[rd] = emit(m, opcode, 32, 0, lhs, m->regs[rm]);
+        return NULL;
+    }
+    if (!a->update_flags || bits > 0xffffu) return "unsupported_thumb_integer";
+    int rd = bits & 7, rn = (bits >> 3) & 7;
+    bool imm8 = (bits & 0xf000u) == 0x3000;
+    if (imm8 || (bits & 0xf800u) == 0x1800) {
+        bool sub = bits & (imm8 ? 0x800u : 0x200u);
+        if (imm8) rd = rn = (bits >> 8) & 7;
+        if (insn->id != (sub ? ARM_INS_SUB : ARM_INS_ADD) || a->op_count != (imm8 ? 2 : 3) ||
+            !plain_thumb_reg(op, rd) || (!imm8 && !plain_thumb_reg(op + 1, rn)))
+            return "unsupported_thumb_integer";
+        const cs_arm_op *last = &op[a->op_count - 1];
+        int arg = imm8 ? (int)(bits & 255) : (int)((bits >> 6) & 7);
+        bool imm = imm8 || (bits & 0x400);
+        if (imm ? last->type != ARM_OP_IMM || last->imm != arg : !plain_thumb_reg(last, arg))
+            return "unsupported_thumb_integer";
+        Value lhs = m->regs[rn], rhs = imm ? constant(m, arg) : m->regs[arg];
+        FlagValues f = sub ? cmp_flags(m, lhs, rhs) : add_flags(m, lhs, rhs);
+        save_branch_flags(m, s, next_nzcv, f, sub ? "subs_flags_mismatch" : "adds_flags_mismatch");
+        m->regs[rd] = f.result;
+        return NULL;
+    }
+
+    /* MULS, EORS and ORRS T1 overwrite N,Z but preserve C,V. */
+    IrOpcode opcode;
+    uint32_t form = bits & 0xffc0u;
+    if (insn->id == ARM_INS_MUL && form == 0x4340) opcode = IR_OP_MUL;
+    else if (insn->id == ARM_INS_EOR && form == 0x4040) opcode = IR_OP_XOR;
+    else if (insn->id == ARM_INS_ORR && form == 0x4300) opcode = IR_OP_OR;
+    else return "unsupported_thumb_integer";
+    if (!plain_thumb_reg(op, rd) || !plain_thumb_reg(op + 1, rn) ||
+        (a->op_count != 2 && !(opcode == IR_OP_MUL && a->op_count == 3 && plain_thumb_reg(op + 2, rd))))
+        return "unsupported_thumb_integer";
+    if ((s->nzcv ^ next_nzcv) & 3) return "logical_flags_mismatch";
+    if (m->left.id && !check_thumb_cmp(m, s, "logical_compare_flags")) return "logical_compare_flags";
+    FlagValues f = prior_flags(m);
+    f.result = emit(m, opcode, 32, 0, m->regs[rd], m->regs[rn]);
+    f.n = emit(m, IR_OP_EXTRACT, 1, 31, f.result, (Value){0});
+    f.z = emit(m, IR_OP_EQ, 1, 0, f.result, constant(m, 0));
+    save_branch_flags(m, s, next_nzcv, f, "logical_flags_mismatch");
+    m->regs[rd] = f.result;
+    return NULL;
+}
+
+/* One or two words at a fixed address. Resolve the old base before
+ * assigning destinations: LDRD is allowed to overwrite its own base. */
+static const char *branch_transfer(Model *m, const cs_insn *insn, const ArmBranchStep *s,
+                                   ArmTransfer x, uint32_t next, uint8_t next_nzcv) {
+    const cs_arm *a = &insn->detail->arm;
+    unsigned id = x.form == TF_WORD_PAIR ? ARM_INS_LDRD : x.form == TF_WORD_LDM ? ARM_INS_LDM : ARM_INS_LDR;
+    if (insn->id != id || a->update_flags || a->writeback != (x.advance != 0) ||
+        a->cc != (x.form == TF_WORD_NE ? ARM_CC_NE : ARM_CC_AL) || s->has_store || s->store_count)
+        return "unsupported_transfer_form";
+    if (next != s->pc + s->size || s->nzcv != next_nzcv) return "transfer_successor_mismatch";
+    if (x.form == TF_WORD_NE) {
+        FlagValues flags;
+        const char *err = a32_read_flags(m, s, &flags, "load_condition_mismatch");
+        if (err) return err;
+        /* A skipped read has no address or value. Preserve the observed
+         * predicate, so no alternative can assume a missing read. */
+        bool executes = tf_arm_transfer_executes(s, x);
+        Value same = executes ? emit(m, IR_OP_NOT, 1, 0, flags.z, (Value){0}) : flags.z;
+        if (!same.id || !guard(m, same)) return "load_condition_guard";
+        if (!executes) return s->load_count || s->load_size ? "unexpected_predicated_load" : NULL;
+    }
+    bool wide = x.form == TF_WORD_PAIR && s->load_size == 8 && s->load_count == 1;
+    if (!wide && (s->load_size != 4 || s->load_count != x.words)) return "incomplete_word_load";
+    if ((s->address & 3) || s->address > UINT32_MAX - (4*x.words - 1)) return "word_load_range";
+    Value base = m->regs[x.rn], address;
+    if (base.offsets || (x.form == TF_WORD_MINUS_REG && m->regs[x.rm].offsets))
+        return "input_dependent_address";
+    if (x.form == TF_WORD_MINUS_REG) address = emit(m, IR_OP_SUB, 32, 0, base, m->regs[x.rm]);
+    else address = emit(m, IR_OP_ADD, 32, 0, base, constant(m, x.displacement));
+    if (!guard(m, emit(m, IR_OP_EQ, 1, 0, address, constant(m, s->address)))) return "load_address_guard";
+    for (unsigned i = 0; i < x.words; ++i) {
+        uint32_t at = s->address + 4*i;
+        Value value = observed_word(m, at, s->load_values[i]);
+        if (!value.id) return "word_stdin_snapshot_mismatch";
+        m->regs[i ? x.rt2 : x.rt] = restored_word(m, at, value);
+    }
+    if (x.advance) m->regs[x.rn] = emit(m, IR_OP_ADD, 32, 0, base, constant(m, x.advance));
+    return NULL;
+}
+
+static const char *branch_store_extra(Model *m, const cs_insn *insn, const ArmBranchStep *s,
+                                      ArmExtraStore x, uint32_t next, uint8_t next_nzcv) {
+    const cs_arm *a = &insn->detail->arm;
+    ArmStore store = x.store;
+    /* Capstone 5.0.7 omits writeback on A32 STRB [Rn],Rm. Require
+     * post-index A1 bytes and all three operands before accepting it. */
+    const cs_arm_op *op = a->operands;
+    bool register_post = !m->trace->thumb && x.post && x.index >= 0;
+    if (register_post && (a->op_count != 3 || op[0].type != ARM_OP_REG ||
+        index_of(op[0].reg) != (int)store.rt || op[1].type != ARM_OP_MEM ||
+        index_of(op[1].mem.base) != (int)store.rn || op[1].mem.index != ARM_REG_INVALID ||
+        op[1].mem.disp || op[2].type != ARM_OP_REG || index_of(op[2].reg) != x.index ||
+        op[2].subtracted || op[2].shift.type != ARM_SFT_INVALID)) return "unsupported_store_form";
+    if (insn->id != (store.width == 1 ? ARM_INS_STRB : ARM_INS_STR) || a->update_flags ||
+        (!register_post && a->writeback != x.post) || a->cc != (x.ne ? ARM_CC_NE : ARM_CC_AL) ||
+        next != s->pc + s->size || s->nzcv != next_nzcv || s->store_count || s->load_count || s->load_size)
+        return "unsupported_store_form";
+    if (x.ne) {
+        FlagValues flags;
+        const char *err = a32_read_flags(m, s, &flags, "store_condition_mismatch");
+        if (err) return err;
+        bool executes = !(s->nzcv & 4);
+        Value same = executes ? emit(m, IR_OP_NOT, 1, 0, flags.z, (Value){0}) : flags.z;
+        if (!same.id || !guard(m, same)) return "store_condition_guard";
+        if (!executes) return s->has_store ? "unexpected_predicated_store" : NULL;
+    }
+    if (!s->has_store_base || (s->address & (store.width - 1))) return "store_address_mismatch";
+    if (x.index >= 0) {
+        Value index = m->regs[x.index];
+        if (index.offsets) return "input_dependent_store";
+        if (!guard(m, emit(m, IR_OP_EQ, 1, 0, index, constant(m, s->store_index)))) return "store_guard";
+        if (!x.post) store.displacement = s->store_index;
+    } else if (x.post && s->store_index != 1) return "store_writeback_mismatch";
+    const char *err = scalar_store(m, s, next_nzcv, store, (Value){0}, true);
+    if (!err && x.post)
+        m->regs[store.rn] = emit(m, IR_OP_ADD, 32, 0, m->regs[store.rn], constant(m, s->store_index));
+    return err;
+}
+
 static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
                         uint32_t next, uint8_t next_nzcv, bool last) {
     const cs_arm *a = &insn->detail->arm;
     const cs_arm_op *op = a->operands;
-    bool scalar = m->observation && insn->id == ARM_INS_LDR;
-    bool pair = m->observation && insn->id == ARM_INS_LDRD;
-    unsigned list = m->observation && m->trace->thumb ? tf_thumb_pop_list(s) : 0;
-    unsigned push = m->observation && m->trace->thumb ? tf_thumb_push_list(s) : 0;
-    if (push) return observe_push(m, s, push, next, next_nzcv);
-    if (list) return observe_stack_pop(m, s, list, next, next_nzcv);
+    bool scalar = insn->id == ARM_INS_LDR;
+    bool pair = m->trace->thumb && insn->id == ARM_INS_LDRD;
+    unsigned list = tf_arm_pop_list(s, m->trace->thumb, m->observation != NULL);
+    unsigned push = tf_arm_push_list(s, m->trace->thumb, m->observation != NULL);
+    if (push) {
+        if (last) return "selected_pc_is_not_conditional_branch";
+        return stack_push(m, s, push, next, next_nzcv);
+    }
+    if (list) {
+        if (last) return "selected_pc_is_not_conditional_branch";
+        return stack_pop(m, s, list, next, next_nzcv);
+    }
+    ArmExtraStore write;
+    if (!m->observation && tf_extra_store(s, m->trace->thumb, &write)) {
+        if (last) return "selected_pc_is_not_conditional_branch";
+        return branch_store_extra(m, insn, s, write, next, next_nzcv);
+    }
+    ArmTransfer x;
+    if (!m->observation && tf_arm_transfer(s, m->trace->thumb, &x)) {
+        if (last) return "selected_pc_is_not_conditional_branch";
+        return branch_transfer(m, insn, s, x, next, next_nzcv);
+    }
     if (!pair && (s->load_count != (s->load_size != 0) ||
         (s->load_size && insn->id != ARM_INS_LDRB && !scalar)))
         return "unexpected_load";
+    if (!m->observation && !m->trace->thumb && insn->id == ARM_INS_BX &&
+        (a->cc == ARM_CC_EQ || a->cc == ARM_CC_NE))
+        return a32_return(m, a, s, next, next_nzcv, last);
     if (insn->id == ARM_INS_B || insn->id == ARM_INS_CBZ || insn->id == ARM_INS_CBNZ) {
         if (m->observation && insn->id == ARM_INS_B &&
             (a->cc == ARM_CC_LS || a->cc == ARM_CC_LT || a->cc == ARM_CC_GE || a->cc == ARM_CC_GT) &&
@@ -1168,11 +2050,45 @@ static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
             if (s->nzcv != out->cmn[out->cmn_count - 1].nzcv || next_nzcv != s->nzcv)
                 return "cmn_branch_flags_mismatch";
         }
-        return branch(m, insn, next, last);
+        return branch(m, insn, s, next, next_nzcv, last);
     }
     if (last) return "selected_pc_is_not_conditional_branch";
+    if (!m->observation && m->trace->thumb &&
+        ((s->size == 2 && (((s->insn & ~0x7ffu) == 0x1800) || ((s->insn & ~0xfffu) == 0x3000))) ||
+         insn->id == ARM_INS_ADC || insn->id == ARM_INS_MUL || insn->id == ARM_INS_EOR ||
+         insn->id == ARM_INS_ORR || insn->id == ARM_INS_BIC))
+        return thumb_integer(m, insn, s, next, next_nzcv);
+    if (!m->observation && !m->trace->thumb && insn->id == ARM_INS_TST)
+        return a32_tst(m, a, s, next, next_nzcv);
+    if (!m->observation && m->trace->thumb && insn->id == ARM_INS_LSL && a->update_flags)
+        return thumb_lsls(m, a, s, next, next_nzcv);
+    if (!m->observation && insn->id == ARM_INS_UXTB)
+        return branch_uxtb(m, a, s, next, next_nzcv);
+    if (!m->observation && !m->trace->thumb) {
+        if (insn->id == ARM_INS_CMP && a->cc == ARM_CC_NE)
+            return a32_cmpne(m, a, s, next, next_nzcv);
+        if (insn->id == ARM_INS_RSB || insn->id == ARM_INS_ADC || insn->id == ARM_INS_ORR ||
+            insn->id == ARM_INS_EOR || insn->id == ARM_INS_AND || insn->id == ARM_INS_MUL ||
+            (insn->id == ARM_INS_SUB && (a->update_flags || a->cc == ARM_CC_NE)))
+            return a32_integer(m, insn, s, next, next_nzcv);
+    }
+    /* Keep MOVNE (immediate) distinct from MOVWNE even when Capstone
+     * spells both as ARM_INS_MOV. */
+    if (!m->observation && !m->trace->thumb &&
+        ((insn->id == ARM_INS_MOV && (a->cc == ARM_CC_EQ || a->cc == ARM_CC_HS ||
+          (a->cc == ARM_CC_NE && a->op_count == 2 && op[1].type == ARM_OP_REG))) ||
+         ((insn->id == ARM_INS_MOVW || insn->id == ARM_INS_MOV) && a->cc == ARM_CC_NE &&
+          (s->insn & 0xfff00000u) == 0x13000000u)))
+        return a32_conditional_move(m, insn, s, next, next_nzcv);
+    if (!m->observation && insn->id == ARM_INS_CMN)
+        return branch_cmn(m, a, s, next, next_nzcv);
+    if (!m->observation && insn->id == ARM_INS_LDRB)
+        return branch_byte_load(m, a, s, next, next_nzcv);
     if ((a->writeback && !(m->observation && insn->id == ARM_INS_LDRB)) || a->cc != ARM_CC_AL)
         return "unsupported_side_effect";
+    if (!m->observation && m->trace->thumb && s->size == 2 &&
+        (s->insn & 0xf800u) == 0x2000u && insn->id == ARM_INS_MOV)
+        return thumb_movs_imm(m, a, s, next, next_nzcv);
     if (m->observation && s->size == 2 && insn->id == ARM_INS_TST && (s->insn & 0xffc0u) == 0x4200) {
         if (next != s->pc + s->size) return "nonsequential_instruction";
         Value result = emit(m, IR_OP_AND, 32, 0, m->regs[s->insn & 7], m->regs[(s->insn >> 3) & 7]);
@@ -1255,14 +2171,19 @@ static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
         }
         return NULL;
     }
-    if (m->observation && insn->id == ARM_INS_BL) {
-        if (s->size != 4 || (s->pc & 1) || a->op_count != 1 || op->type != ARM_OP_IMM)
+    if (insn->id == ARM_INS_BL) {
+        bool thumb = m->trace->thumb;
+        /* A1 (AL) or T1, with the first Thumb halfword in the low bits.
+         * Capstone resolves the signed displacement at the instruction PC. */
+        bool direct = thumb ? (s->insn & 0xd000f800u) == 0xd000f000u
+                            : (s->insn >> 24) == 0xebu;
+        if (!direct || s->size != 4 || ((s->pc | next) & (thumb ? 1u : 3u)) ||
+            a->op_count != 1 || op->type != ARM_OP_IMM || a->update_flags)
             return "unsupported_direct_call";
         if ((uint32_t)op->imm != next) return "direct_call_target_mismatch";
         if (s->nzcv != next_nzcv) return "direct_call_changed_flags";
-        /* Capstone resolves the displacement at this PC. LR names the next
-         * halfword with bit zero set for a return to Thumb. */
-        m->regs[14] = constant(m, (s->pc + 4u) | 1u);
+        /* The return address names the next instruction, tagged only in Thumb. */
+        m->regs[14] = constant(m, (s->pc + 4u) | (uint32_t)thumb);
         return NULL;
     }
     if (next != s->pc + s->size) return "nonsequential_instruction";
@@ -1314,15 +2235,28 @@ static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
         return NULL;
     }
     if (lsls || lsrs) return observe_shift_flags(m, s, next_nzcv, lsrs);
-    ThumbStore store;
+    ArmStore store;
+    if (!m->observation && (insn->id == ARM_INS_STR || insn->id == ARM_INS_STRB)) {
+        if (!tf_branch_store(s, m->trace->thumb, &store) || store.width != (insn->id == ARM_INS_STRB ? 1u : 4u) ||
+            a->op_count != 2 || op[0].type != ARM_OP_REG ||
+            index_of(op[0].reg) != (int)store.rt || op[1].type != ARM_OP_MEM ||
+            index_of(op[1].mem.base) != (int)store.rn || op[1].mem.index != ARM_REG_INVALID ||
+            (uint32_t)op[1].mem.disp != store.displacement || !s->has_store_base ||
+            (s->address & (store.width - 1)) || s->store_count)
+            return "unsupported_word_store";
+        return scalar_store(m, s, next_nzcv, store, (Value){0}, true);
+    }
     if (m->observation && (insn->id == ARM_INS_STR || insn->id == ARM_INS_STRB) && tf_thumb_store(s, &store))
-        return observe_store(m, s, next_nzcv, store, (Value){0}, true);
-    ThumbStorePair store_pair;
-    if (m->observation && insn->id == ARM_INS_STRD && tf_thumb_strd_offset(s, &store_pair))
-        return observe_strd(m, s, next_nzcv, store_pair);
+        return scalar_store(m, s, next_nzcv, store, (Value){0}, true);
+    ThumbPair store_pair;
+    if (insn->id == ARM_INS_STRD && (m->observation ? tf_thumb_strd_offset(s, &store_pair) :
+                                    tf_branch_strd(s, m->trace->thumb, &store_pair)))
+        return store_doubleword(m, s, next_nzcv, store_pair);
     if (cmn || adds) return observe_add_flags(m, a, s, next_nzcv, cmn);
     if (insn->id == ARM_INS_CMP && a->op_count == 2) {
+        m->flags = (FlagValues){0};
         m->cmn_hi = m->result_zero = m->shift_negative = (Value){0};
+        m->cmp_step = s;
         m->left = operand(m, op);
         m->right = operand(m, op + 1);
         m->compare_pc = s->pc;
@@ -1368,9 +2302,9 @@ static const char *lift(Model *m, const cs_insn *insn, const ArmBranchStep *s,
         return observe_bitwise(m, insn);
     }
     if (insn->id == ARM_INS_LDRB && a->op_count == 2) return load_byte(m, op + 1, s, rd, a->writeback);
-    if (scalar && a->op_count == 2 && op[1].type == ARM_OP_MEM && op[1].mem.base == ARM_REG_PC)
+    if (m->observation && scalar && a->op_count == 2 && op[1].type == ARM_OP_MEM && op[1].mem.base == ARM_REG_PC)
         return load_literal(m, op + 1, s, rd);
-    if (scalar || pair) return observe_word_load(m, a, s, pair, next_nzcv);
+    if (scalar || pair) return word_load(m, a, s, pair, next_nzcv);
     return register_write(m, insn, rd, &m->regs[rd]);
 }
 
@@ -1417,6 +2351,50 @@ static IrBits stdin_value(void *user, IrBindingKind kind, uint64_t key, uint8_t 
     if (kind == IR_BIND_INPUT && width == 8 && key > 0 && key <= t->length)
         return ir_bits_known(tf_arm_read_bytes(t)[key - 1], 8);
     return ir_bits_unknown(IR_REASON_UNBOUND_INPUT);
+}
+
+static const char *verify_baseline(Model *m) {
+    IrBindings bindings = {.user = (void *)m->trace, .read_bv = stdin_value};
+    IrEval *eval = ir_eval_create(m->ir, &bindings, NULL);
+    const char *reason = m->check_flags ? "flag_trace_mismatch" :
+                         m->check_cmp ? "blo_trace_mismatch" :
+                         "word_store_value_mismatch";
+    if (!eval) return reason;
+    IrEvalBranch event;
+    uint32_t count;
+    bool ok = ir_eval_run_to_branch(eval, m->block, &event, 1, &count).status == IR_EVAL_BRANCH;
+    for (unsigned i = 0; ok && i < m->trace->count; i++) {
+        const ArmBranchStep *s = &m->trace->steps[i];
+        if (m->cmp_snapshot[i]) {
+            IrBits flags = ir_eval_value(eval, m->cmp_snapshot[i]).bits;
+            if (!ir_bits_complete(flags, 4) || flags.value != s->nzcv) {
+                reason = "blo_flags_mismatch";
+                ok = false;
+                break;
+            }
+        }
+        if (m->flag_nzcv[i]) {
+            IrBits flags = ir_eval_value(eval, m->flag_nzcv[i]).bits;
+            if (!ir_bits_complete(flags, 4) || i + 1 >= m->trace->count ||
+                flags.value != m->trace->steps[i + 1].nzcv) {
+                reason = m->flag_error[i];
+                ok = false;
+                break;
+            }
+        }
+        if (!s->has_store) continue;
+        reason = "word_store_value_mismatch";
+        ArmStore st;
+        unsigned bits = tf_branch_store(s, m->trace->thumb, &st) ? st.width * 8 : 32;
+        unsigned words = s->store_count ? s->store_count : 1;
+        if (words > ARM_PUSH_MAX_WORDS) { ok = false; break; }
+        for (unsigned j = 0; ok && j < words; ++j) {
+            IrBits value = ir_eval_value(eval, m->store_values[i][j]).bits;
+            ok = ir_bits_complete(value, bits) && value.value == s->store_words[j];
+        }
+    }
+    ir_eval_destroy(eval);
+    return ok ? NULL : reason;
 }
 
 static void observe_registers(Model *m) {
@@ -1519,12 +2497,17 @@ static ArmBranchResult run_model(const ArmBranchTrace *t, ArmRegisterObservation
             err = m.itstate ? "byte_map_inside_it" : apply_byte_map(&m, s);
             if (err) { m.result.reason = err; goto done; }
         }
-        if (m.result_zero.id && m.result_nzcv != s->nzcv) {
-            err = m.shift_negative.id ? "shift_flags_mismatch" : "adds_flags_mismatch";
-        } else if (s->store_count && !tf_thumb_push_list(s) && !tf_thumb_strd_offset(s, NULL)) {
+        bool push = tf_arm_push_list(s, t->thumb, observation != NULL) != 0;
+        bool strd = observation ? tf_thumb_strd_offset(s, NULL) : tf_branch_strd(s, t->thumb, NULL);
+        if (m.flags.z.id && m.result_nzcv != s->nzcv) {
+            err = m.active_flag_error;
+        } else if (m.result_zero.id && m.result_nzcv != s->nzcv) {
+            err = !observation ? "movs_flags_mismatch" :
+                  m.shift_negative.id ? "shift_flags_mismatch" : "adds_flags_mismatch";
+        } else if (s->store_count && !push && !strd) {
             err = "unexpected_stack_push";
-        } else if (s->has_store && (!observation || !t->thumb ||
-                   (!tf_thumb_store(s, NULL) && !tf_thumb_push_list(s) && !tf_thumb_strd_offset(s, NULL)))) {
+        } else if (s->has_store && !push && !strd && (observation ?
+                   !tf_thumb_store(s, NULL) : !tf_branch_store(s, t->thumb, NULL))) {
             err = "unexpected_store";
         } else if (with_stored_sources(&m, (Value){0}, s->pc, s->size).offsets) {
             err = "input_dependent_instruction_bytes";
@@ -1541,10 +2524,17 @@ static ArmBranchResult run_model(const ArmBranchTrace *t, ArmRegisterObservation
             m.result.reason = err ? err : "ir_build_failed"; goto done;
         }
     }
-    if (m.result_zero.id && m.result_nzcv != t->final_nzcv)
-        m.result.reason = m.shift_negative.id ? "shift_flags_mismatch" : "adds_flags_mismatch";
+    if (m.flags.z.id && m.result_nzcv != t->final_nzcv)
+        m.result.reason = m.active_flag_error;
+    else if (m.result_zero.id && m.result_nzcv != t->final_nzcv)
+        m.result.reason = !observation ? "movs_flags_mismatch" :
+                  m.shift_negative.id ? "shift_flags_mismatch" : "adds_flags_mismatch";
     else if (observation) observe_registers(&m);
-    else invert(&m);
+    else {
+        const char *mismatch = m.written_bytes || m.check_flags || m.check_cmp ? verify_baseline(&m) : NULL;
+        if (mismatch) m.result.reason = mismatch;
+        else invert(&m);
+    }
 done:
     if (m.written_bytes) g_hash_table_destroy(m.written_bytes);
     if (m.bit_origins) g_hash_table_destroy(m.bit_origins);

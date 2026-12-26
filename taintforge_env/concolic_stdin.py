@@ -26,6 +26,28 @@ MAX_FILE_BYTES = 1024 * 1024
 MAX_READ_BYTES = 4096
 MAX_MUTABLE_BYTES = 16
 MAX_SEQUENCE_READS = 4
+# Match the test profile used by scripts/run_decoder_analysis.py.
+DEFAULT_QEMU_SEED = 17
+
+
+def stdin_qemu_args(qemu_seed: int | None = DEFAULT_QEMU_SEED) -> list[str]:
+    """Pin QEMU guest randomness for a stdin experiment, leaving the host alone."""
+    if qemu_seed is None:
+        return []
+    if not _integer(qemu_seed, 0xffffffff):
+        raise ConcolicError("qemu_seed must be an unsigned 32-bit integer or None")
+    return ["-seed", str(qemu_seed)]
+
+
+def stdin_ram_args(report: dict[str, Any]) -> list[str]:
+    """Pass addresses only. The observer reads every value from the new guest."""
+    if "stdin_ram" not in report:
+        return []
+    ram = report["stdin_ram"]
+    if (report.get("schema") != 3 or not isinstance(ram, list) or not 1 <= len(ram) <= 512 or
+            not all(_integer(address, 0xffffffff) for address in ram) or len(set(ram)) != len(ram)):
+        raise ConcolicError("invalid stdin RAM catalogue")
+    return ["concolic-stdin-ram=" + ":".join(map(str, ram))]
 
 
 def _selection(offsets: Sequence[int], size: int) -> tuple[int, ...]:
@@ -53,6 +75,22 @@ def _load_report(path: Path) -> dict[str, Any]:
     return result
 
 
+def _validate_startup(report: dict[str, Any], trace: list[dict[str, Any]]) -> None:
+    if "startup" not in report:  # Older reports include initialization in the trace.
+        if trace[0]["instruction"]["seq"] != 1:
+            raise ConcolicError("missing stdin startup evidence")
+        return
+    startup = report["startup"]
+    if (not isinstance(startup, dict) or set(startup) != {"steps", "calls", "path_sha256"} or
+            not _integer(startup["steps"], (1 << 20) - 1) or
+            not _integer(startup["calls"], min(64, startup["steps"])) or
+            not isinstance(startup["path_sha256"], str) or len(startup["path_sha256"]) != 64 or
+            any(c not in "0123456789abcdef" for c in startup["path_sha256"]) or
+            trace[0]["instruction"]["seq"] != report["read_seq"] or
+            startup["steps"] + 1 != report["read_seq"]):
+        raise ConcolicError("invalid stdin startup evidence")
+
+
 def validate_stdin_observation(report: dict[str, Any], raw: bytes, offsets: Sequence[int],
                                pc: int, occurrence: int, max_steps: int) -> list[dict[str, Any]]:
     """Bind the complete source file and selected offsets to one observed read."""
@@ -68,13 +106,15 @@ def validate_stdin_observation(report: dict[str, Any], raw: bytes, offsets: Sequ
             type(report.get("fd")) is not int or report["fd"] != 0 or
             type(report.get("read_offset")) is not int or report["read_offset"] != 0 or
             not _integer(report.get("read_size"), MAX_READ_BYTES) or not report["read_size"] or
-            not _integer(report.get("requested"), MAX_READ_BYTES) or not report["requested"] or
+            not _integer(report.get("requested"), 0xffffffff) or not report["requested"] or
+            (report["requested"] > MAX_READ_BYTES and len(raw) > MAX_READ_BYTES) or
             report["read_size"] > min(report["requested"], len(raw)) or
             not _integer(report.get("address"), 0xffffffff) or
-            report["address"] + report["read_size"] > 1 << 32 or
+            report["address"] + report["requested"] > 1 << 32 or
             type(report.get("target_known")) is not bool):
         raise ConcolicError("stdin file/read identity missing")
     trace = validate_prefix(report, pc, occurrence, max_steps)
+    _validate_startup(report, trace)
     bindings = report.get("bindings")
     if not isinstance(bindings, list) or len(bindings) != len(selected):
         raise ConcolicError("stdin input bindings missing")
@@ -142,6 +182,7 @@ def validate_stdin_sequence_observation(report: dict[str, Any], raw: bytes,
             type(report.get("target_known")) is not bool):
         raise ConcolicError("stdin sequence file/read identity missing")
     trace = validate_prefix(report, pc, occurrence, max_steps)
+    _validate_startup(report, trace)
     cursor, previous = 0, 0
     for row in reads:
         if (not isinstance(row, dict) or
@@ -218,6 +259,8 @@ def verify_stdin_sequence_rerun(baseline: dict[str, Any], rerun: dict[str, Any],
         raise ConcolicError("invalid or unchanged stdin candidate")
     first = validate_stdin_sequence_observation(baseline, seed, offsets, pc, occurrence, max_steps)
     second = validate_stdin_sequence_observation(rerun, candidate, offsets, pc, occurrence, max_steps)
+    if baseline.get("startup") != rerun.get("startup"):
+        raise ConcolicError("stdin startup path diverged")
     expected = bytearray(seed)
     for row in baseline["bindings"]:
         expected[row["offset"]] = row["candidate"]
@@ -272,6 +315,8 @@ def verify_stdin_rerun(baseline: dict[str, Any], rerun: dict[str, Any], seed: by
         raise ConcolicError("invalid or unchanged stdin candidate")
     first = validate_stdin_observation(baseline, seed, offsets, pc, occurrence, max_steps)
     second = validate_stdin_observation(rerun, candidate, offsets, pc, occurrence, max_steps)
+    if baseline.get("startup") != rerun.get("startup"):
+        raise ConcolicError("stdin startup path diverged")
     expected = bytearray(seed)
     for row in baseline["bindings"]:
         expected[row["offset"]] = row["candidate"]
@@ -279,8 +324,9 @@ def verify_stdin_rerun(baseline: dict[str, Any], rerun: dict[str, Any], seed: by
         raise ConcolicError("materialized stdin does not match the model")
     if any(baseline[key] != rerun[key] for key in ("fd", "read_offset", "read_size", "requested")):
         raise ConcolicError("stdin read geometry changed between runs")
-    if [(row["offset"], row["input_id"]) for row in baseline["bindings"]] != [
-            (row["offset"], row["input_id"]) for row in rerun["bindings"]]:
+    if (stdin_ram_args(baseline) != stdin_ram_args(rerun) or
+            [(row["offset"], row["input_id"]) for row in baseline["bindings"]] !=
+            [(row["offset"], row["input_id"]) for row in rerun["bindings"]]):
         raise ConcolicError("stdin boundary catalogue changed")
 
     def calls(report: dict[str, Any], trace: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
@@ -305,7 +351,14 @@ def run_stdin_inversion(*, qemu: Path, plugin: Path, binary: Path, input_file: P
                         offsets: Sequence[int], flags_receipt: Path, branch_pc: int,
                         output: Path, occurrence: int = 1, max_steps: int = 256,
                         timeout: float = 30, single_step: bool = False,
-                        read_sequence: bool = False) -> dict[str, Any]:
+                        read_sequence: bool = False,
+                        qemu_seed: int | None = DEFAULT_QEMU_SEED) -> dict[str, Any]:
+    """Use one QEMU seed for both launches of this test guest.
+
+    Pass None for QEMU's inherited settings. Neither mode guarantees that
+    external inputs repeat, so all boundary and path checks still apply.
+    """
+    guest_args = stdin_qemu_args(qemu_seed)
     if (not _integer(branch_pc, 0xffffffff) or not _integer(occurrence, 1024) or not occurrence or
             not _integer(max_steps, 1024) or not max_steps or
             type(timeout) not in (int, float) or not math.isfinite(timeout) or
@@ -341,6 +394,7 @@ def run_stdin_inversion(*, qemu: Path, plugin: Path, binary: Path, input_file: P
         "scope": ("sequential_stdin_reads_selected_file_offsets" if read_sequence else
                   "one_stdin_read_selected_file_offsets"), "artifacts": pinned,
         "branch_pc": branch_pc, "occurrence": occurrence, "offsets": list(selected),
+        "qemu_seed": qemu_seed,
         "complete_cfg": False, "universal_soundness_proven": False,
         "successor_execution_proven": False, "control_channel_protection_verified": False,
         "isolation_verified": False,
@@ -352,7 +406,7 @@ def run_stdin_inversion(*, qemu: Path, plugin: Path, binary: Path, input_file: P
                 raise ConcolicError("pinned artifact changed: " + path)
         Phase1Runtime.load(plugin)
 
-    def execute(mode: str, source: Path) -> dict[str, Any]:
+    def execute(mode: str, source: Path, reference: dict[str, Any] | None = None) -> dict[str, Any]:
         intact()
         directory = output / mode
         options = [str(plugin), "ir-check=on", "ir-flat-memory=on", "ir-ssa=on",
@@ -362,7 +416,9 @@ def run_stdin_inversion(*, qemu: Path, plugin: Path, binary: Path, input_file: P
                    f"concolic-max-steps={max_steps}", f"concolic-mode={mode}",
                    f"{'concolic-stdin-reads' if read_sequence else 'concolic-stdin'}={source}",
                    "concolic-offsets=" + ":".join(str(offset) for offset in selected)]
-        command = [str(qemu), *(["-one-insn-per-tb"] if single_step else []),
+        if reference is not None and not read_sequence:
+            options.extend(stdin_ram_args(reference))
+        command = [str(qemu), *guest_args, *(["-one-insn-per-tb"] if single_step else []),
                    "-plugin", ",".join(options), str(target)]
         status = _execute(command, source, directory, timeout)
         intact()
@@ -390,14 +446,14 @@ def run_stdin_inversion(*, qemu: Path, plugin: Path, binary: Path, input_file: P
                               [(row["offset"], row["candidate"]) for row in baseline["bindings"]],
                               candidate)
             pinned[str(candidate)] = _digest(candidate)
-            observation = execute("observe", candidate)
+            observation = execute("observe", candidate, baseline)
             candidate_bytes = candidate.read_bytes()
             edge = verify(baseline, observation, raw, candidate_bytes, selected,
                           branch_pc, occurrence, max_steps)
             intact()
             evidence = {str(output / mode / "concolic.json"):
                         _digest(output / mode / "concolic.json") for mode in ("solve", "observe")}
-            edge.update(binary_sha256=pinned[str(target)], candidate_sha256=pinned[str(candidate)],
+            edge.update(qemu_seed=qemu_seed, binary_sha256=pinned[str(target)], candidate_sha256=pinned[str(candidate)],
                         source_sha256=pinned[str(seed)], reports=evidence)
             _write(output / "dcfg_observed_delta.json", {"schema": 1, "edges": [edge]})
             changes = [{"offset": index, "before": before, "after": after}

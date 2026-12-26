@@ -1,4 +1,5 @@
 #include "arm_branch.h"
+#include "stdin_startup.h"
 #include "qemu_plugin_compat.h"
 #include "dta_scalar.h"
 
@@ -35,11 +36,16 @@ static gint translation_full, extra_vcpu, stopped;
 enum { CPSR_REG = 15, THREAD_POINTER_REG };
 static struct qemu_plugin_register *handles[THREAD_POINTER_REG + 1];
 static uint32_t available, requested_pc, requested_bytes;
+/* Branch occurrences are one-based within the single post-read window.
+ * Register observation has its own independent window protocol. */
+static uint32_t occurrence = 1, occurrences_seen;
 static GByteArray *scratch;
 static FILE *report;
 static pid_t owner;
 static const char *failure;
 static bool pending, active, complete;
+static TfStdinStartup startup;
+static unsigned stack_pops, stack_pushes, word_loads, literal_loads, double_loads, word_stores;
 static uint32_t resume_pc, requested_visits, gap_statx_calls;
 static GArray *visits;
 static bool until_eof, eof_seen;
@@ -194,6 +200,45 @@ static void check_refill_step(const Instruction *op) {
     }
 }
 
+/* Reconcile every transferred word and the implicit writeback before
+ * accepting the successor, including when a later instruction is unsupported. */
+static const char *check_pop(const ArmBranchStep *s, unsigned list, uint32_t next, uint8_t nzcv) {
+    const char *error = tf_arm_pop_effect(s, list, trace.thumb, next, nzcv);
+    if (error) return error;
+    uint32_t actual;
+    if (!read_reg(13, &actual) || actual != s->address + 4u * s->load_count)
+        return "stack_pop_writeback_mismatch";
+    unsigned word = 0;
+    for (unsigned reg = 0; reg < 15; reg++) {
+        if (!(list & (1u << reg))) continue;
+        if (!read_reg(reg, &actual) || actual != s->load_values[word++])
+            return "stack_pop_register_mismatch";
+    }
+    return NULL;
+}
+
+/* Each PUSH leaves its source registers intact. Compare them with both
+ * the memory events and the actual stack after the transfer. */
+static const char *check_push(const ArmBranchStep *s, unsigned list, uint32_t next, uint8_t nzcv) {
+    const char *error = tf_arm_push_effect(s, list, next, nzcv);
+    if (error) return error;
+    uint32_t actual;
+    if (!read_reg(13, &actual) || actual != s->address) return "stack_push_writeback_mismatch";
+    unsigned word = 0;
+    for (unsigned reg = 0; reg < 15; reg++) {
+        if (!(list & (1u << reg))) continue;
+        if (!read_reg(reg, &actual) || actual != s->store_words[word++])
+            return "stack_push_register_mismatch";
+    }
+    if (!qemu_plugin_read_memory_vaddr(s->address, scratch, 4 * word) || scratch->len != 4 * word)
+        return "stack_push_readback_missing";
+    for (unsigned i = 0; i < word; i++) {
+        uint32_t le = GUINT32_TO_LE(s->store_words[i]);
+        if (memcmp(scratch->data + 4 * i, &le, 4)) return "stack_push_readback_mismatch";
+    }
+    return NULL;
+}
+
 static void execute(unsigned cpu, void *data) {
     if (cpu) return;
     const Instruction *op = data;
@@ -202,6 +247,12 @@ static void execute(unsigned cpu, void *data) {
         return;
     }
     if (tf_scalar_enabled) tf_scalar_step(cpu, op->pc);
+    if (!observe && !active) {
+        if (startup.pending || pending) { fail("startup_identity"); return; }
+        if (startup.steps == TF_STARTUP_STEPS) { fail("startup_instruction_budget"); return; }
+        ++startup.steps;
+        return;
+    }
     if (active && eof_seen && after_eof_pc && !trace.after_eof && op->pc == after_eof_pc) {
         trace.after_eof = true;
         if (byte_map.bits) trace.byte_map = &byte_map;
@@ -243,7 +294,102 @@ static void execute(unsigned cpu, void *data) {
         return;
     }
     if (trace.count) {
-        const ArmBranchStep *previous = &trace.steps[trace.count - 1];
+        ArmBranchStep *previous = &trace.steps[trace.count - 1];
+        if (previous->byte.started) {
+            ArmByteLoad b;
+            if (tf_arm_ldrb(previous, thumb, &b) && previous->load_count == 1 &&
+                previous->load_size == 1 && read_reg(b.rt, &previous->byte.result) &&
+                read_reg(b.rn, &previous->byte.base_after)) {
+                /* Bind an external byte only with a matching independent
+                 * memory read. An in-range byte still needs the stdin oracle. */
+                previous->byte.checked = read_overlap(previous->address, 1) ||
+                    (qemu_plugin_read_memory_vaddr(previous->address, scratch, 1) &&
+                     scratch->len == 1 && scratch->data[0] == previous->load_values[0]);
+            }
+        }
+        unsigned list = observe ? 0 : tf_arm_pop_list(previous, thumb, false);
+        if (list) {
+            const char *error = check_pop(previous, list, op->pc, cpsr >> 28);
+            if (error) { fail(error); return; }
+            ++stack_pops;
+        }
+        unsigned push = observe ? 0 : tf_arm_push_list(previous, thumb, false);
+        if (push) {
+            const char *error = check_push(previous, push, op->pc, cpsr >> 28);
+            if (error) { fail(error); return; }
+            ++stack_pushes;
+        }
+        ArmTransfer x;
+        if (!observe && tf_arm_transfer(previous, thumb, &x)) {
+            bool exec = tf_arm_transfer_executes(previous, x);
+            uint32_t first, second, base;
+            if (op->pc != previous->pc + previous->size || previous->nzcv != cpsr >> 28 ||
+                (!exec && (previous->load_count || previous->load_size)) ||
+                (exec && !((previous->load_size == 4 && previous->load_count == x.words) ||
+                           (x.form == TF_WORD_PAIR && previous->load_size == 8 && previous->load_count == 1))) ||
+                (exec && (!read_reg(x.rt, &first) || first != previous->load_values[0])) ||
+                (exec && x.words == 2 && (!read_reg(x.rt2, &second) || second != previous->load_values[1])) ||
+                (x.advance && (!read_reg(x.rn, &base) || base != previous->address + x.advance))) {
+                fail("transfer_readback_mismatch"); return;
+            }
+            if (exec && x.words == 2) ++double_loads;
+            else if (exec) ++word_loads;
+        }
+        ArmWordLoad load;
+        if (!observe && tf_arm_ldr_imm(previous, thumb, &load)) {
+            uint32_t actual;
+            if (previous->load_count != 1 || previous->load_size != 4 ||
+                op->pc != previous->pc + previous->size || previous->nzcv != cpsr >> 28 ||
+                !read_reg(load.rt, &actual) || actual != previous->load_values[0]) {
+                fail("word_load_readback_mismatch"); return;
+            }
+            ++word_loads;
+            if (load.rn == 15) ++literal_loads;
+        }
+        ThumbPair pair;
+        if (!observe && thumb && tf_thumb_ldrd_offset(previous, &pair)) {
+            uint32_t first, second;
+            if (!((previous->load_count == 2 && previous->load_size == 4) ||
+                  (previous->load_count == 1 && previous->load_size == 8)) ||
+                op->pc != previous->pc + 4 || previous->nzcv != cpsr >> 28 ||
+                !read_reg(pair.rt, &first) || first != previous->load_values[0] ||
+                !read_reg(pair.rt2, &second) || second != previous->load_values[1]) {
+                fail("double_load_readback_mismatch"); return;
+            }
+            ++double_loads;
+        }
+        ArmStore store;
+        ArmExtraStore write;
+        bool extra_store = !observe && tf_extra_store(previous, thumb, &write);
+        if (extra_store && write.ne && (previous->nzcv & 4)) {
+            if (previous->has_store || op->pc != previous->pc + 4 || previous->nzcv != cpsr >> 28) {
+                fail("unexpected_predicated_store"); return;
+            }
+        } else if (!observe && tf_branch_store(previous, thumb, &store)) {
+            uint32_t advance = extra_store && write.post ? previous->store_index : 0;
+            uint32_t base, source, le = GUINT32_TO_LE(previous->store_value);
+            uint32_t mask = store.width == 1 ? 255u : UINT32_MAX;
+            if (!previous->has_store || op->pc != previous->pc + previous->size || previous->nzcv != cpsr >> 28 ||
+                !read_reg(store.rn, &base) || base != previous->store_base + advance ||
+                !read_reg(store.rt, &source) || (source & mask) != previous->store_value ||
+                !qemu_plugin_read_memory_vaddr(previous->address, scratch, store.width) ||
+                scratch->len != store.width || memcmp(scratch->data, &le, store.width)) {
+                fail("word_store_readback_mismatch"); return;
+            }
+            if (store.width == 4) ++word_stores;
+        }
+        if (!observe && tf_branch_strd(previous, thumb, &pair)) {
+            uint32_t base, first, second;
+            if (!previous->has_store || previous->store_count != 2 || op->pc != previous->pc + 4 ||
+                previous->nzcv != cpsr >> 28 || !read_reg(pair.rn, &base) || base != previous->store_base ||
+                !read_reg(pair.rt, &first) || first != previous->store_words[0] ||
+                !read_reg(pair.rt2, &second) || second != previous->store_words[1] ||
+                !qemu_plugin_read_memory_vaddr(previous->address, scratch, 8) || scratch->len != 8 ||
+                memcmp(scratch->data, (uint32_t[]){GUINT32_TO_LE(first), GUINT32_TO_LE(second)}, 8)) {
+                fail("doubleword_store_readback_mismatch"); return;
+            }
+            word_stores += 2;
+        }
         if (previous->has_thread_pointer) {
             uint32_t value;
             int rt = tf_thumb_tpidruro_dest(previous);
@@ -255,13 +401,15 @@ static void execute(unsigned cpu, void *data) {
     }
     bool at_refill = !trace.after_eof && refill_pc && op->pc == refill_pc;
     bool at_boundary = observe ? (op->pc == requested_pc || at_refill) :
-                                 (trace.count && trace.steps[trace.count - 1].pc == requested_pc);
+                                 (trace.count && trace.steps[trace.count - 1].pc == requested_pc &&
+                                  occurrences_seen == occurrence);
     if (trace.after_eof) at_boundary = op->pc == stop_pc && ++stops == stop_count;
     if (at_boundary) {
+        /* The branch model also validates live flags at the successor. */
+        trace.final_nzcv = cpsr >> 28;
         if (observe) {
             for (unsigned i = 0; i < G_N_ELEMENTS(trace.final); i++)
                 if (!read_reg(i, &trace.final[i])) { fail("missing_boundary_register"); return; }
-            trace.final_nzcv = cpsr >> 28;
         }
         trace.successor = op->pc;
         if (visits) {
@@ -303,6 +451,94 @@ static void execute(unsigned cpu, void *data) {
     ArmBranchStep *s = &trace.steps[trace.count++];
     *s = (ArmBranchStep){
         .pc = op->pc, .insn = op->word, .size = op->size, .nzcv = cpsr >> 28};
+    if (!observe && s->pc == requested_pc) ++occurrences_seen;
+    ArmByteLoad byte;
+    if (!observe && tf_arm_ldrb(s, thumb, &byte) &&
+        !(thumb && (cpsr & ((3u << 25) | (63u << 10))))) {
+        s->byte.started = read_reg(byte.rn, &s->byte.base) &&
+            (byte.rm < 0 || read_reg(byte.rm, &s->byte.index));
+    }
+    unsigned list = observe ? 0 : tf_arm_pop_list(s, thumb, false);
+    if (list) {
+        unsigned bytes = 4 * __builtin_popcount(list);
+        if (thumb && (cpsr & ((3u << 25) | (63u << 10)))) { fail("predicated_stack_pop"); return; }
+        if (!read_reg(13, &s->address) || (s->address & 3) || s->address > UINT32_MAX - bytes) {
+            fail("stack_pop_address"); return;
+        }
+        if (read_overlap(s->address, bytes)) { fail("stack_pop_overlaps_stdin"); return; }
+    }
+    unsigned push = observe ? 0 : tf_arm_push_list(s, thumb, false);
+    if (push) {
+        unsigned bytes = 4u * __builtin_popcount(push);
+        if (thumb && (cpsr & ((3u << 25) | (63u << 10)))) { fail("predicated_stack_push"); return; }
+        if (!read_reg(13, &s->store_base) || (s->store_base & 3) || s->store_base < bytes) {
+            fail("stack_push_address"); return;
+        }
+        s->has_store_base = true;
+        s->address = s->store_base - bytes;
+        if (read_overlap(s->address, bytes)) { fail("stack_push_overlaps_stdin"); return; }
+    }
+    ArmWordLoad load;
+    if (!observe && tf_arm_ldr_imm(s, thumb, &load)) {
+        uint32_t base;
+        if (thumb && (cpsr & ((3u << 25) | (63u << 10)))) { fail("predicated_word_load"); return; }
+        if (load.rn == 15) base = tf_arm_literal_base(s, thumb);
+        else if (!read_reg(load.rn, &base)) { fail("missing_word_load_base"); return; }
+        /* Read before the transfer since Rt may be Rn. */
+        s->address = base + (uint32_t)load.disp;
+        if (s->address & 3) { fail("word_load_range"); return; }
+    }
+    if (!observe) {
+        ThumbPair pair;
+        ArmStore store;
+        ArmTransfer x;
+        bool in_it = thumb && (cpsr & ((3u << 25) | (63u << 10)));
+        if (tf_arm_transfer(s, thumb, &x)) {
+            if (in_it) { fail("predicated_word_load"); return; }
+            if (tf_arm_transfer_executes(s, x)) {
+                uint32_t base, offset = 0;
+                if (!read_reg(x.rn, &base) || (x.form == TF_WORD_MINUS_REG && !read_reg(x.rm, &offset))) {
+                    fail("missing_word_load_base"); return;
+                }
+                s->address = base + x.displacement - offset;
+                if ((s->address & 3) || s->address > UINT32_MAX - (4*x.words - 1)) {
+                    fail("word_load_range"); return;
+                }
+            }
+        } else if (thumb && tf_thumb_ldrd_offset(s, &pair)) {
+            uint32_t base;
+            if (cpsr & ((3u << 25) | (63u << 10))) { fail("predicated_double_load"); return; }
+            if (!read_reg(pair.rn, &base)) { fail("missing_word_load_base"); return; }
+            s->address = base + pair.displacement;
+            if ((s->address & 3) || s->address > UINT32_MAX - 7) { fail("word_load_range"); return; }
+        } else if (tf_branch_strd(s, thumb, &pair)) {
+            if (in_it || !read_reg(pair.rn, &s->store_base)) { fail("invalid_doubleword_store_base"); return; }
+            s->has_store_base = true;
+            s->address = s->store_base + pair.displacement;
+            if ((s->address & 3) || s->address > UINT32_MAX - 7 || read_overlap(s->address, 8)) {
+                fail("store_range"); return;
+            }
+        } else if (tf_branch_store(s, thumb, &store)) {
+            ArmExtraStore write;
+            bool extra = tf_extra_store(s, thumb, &write);
+            if (extra && write.ne && (s->nzcv & 4)) return;
+            if (in_it) { fail("predicated_store"); return; }
+            if (extra && write.index >= 0 && !read_reg(write.index, &s->store_index)) {
+                fail("missing_store_register"); return;
+            }
+            if (extra && write.post && write.index < 0) s->store_index = 1;
+            if (!read_reg(store.rn, &s->store_base) || !read_reg(store.rt, &s->store_value)) {
+                fail("missing_store_register"); return;
+            }
+            s->has_store_base = true;
+            s->address = s->store_base + store.displacement;
+            if (extra && !write.post) s->address += s->store_index;
+            if (store.width == 1) s->store_value &= 255;
+            if ((s->address & (store.width - 1)) || read_overlap(s->address, store.width)) {
+                fail("store_range"); return;
+            }
+        }
+    }
     if (trace.byte_map && s->pc == trace.byte_map->result_pc &&
         !read_reg(trace.byte_map->reg, &s->byte_map_result)) {
         fail("byte_map_register_unavailable"); return;
@@ -310,8 +546,8 @@ static void execute(unsigned cpu, void *data) {
     /* A predicated-off STR has no memory callback. Its base still identifies
      * the word whose previous value the predicate preserved. */
     if (observe && thumb) {
-        ThumbStore store;
-        ThumbStorePair pair;
+        ArmStore store;
+        ThumbPair pair;
         int base = -1;
         if (tf_thumb_push_list(s)) base = 13;
         else if (tf_thumb_store(s, &store)) base = store.rn;
@@ -347,8 +583,9 @@ static void memory(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t address, v
     }
     ArmBranchStep *s = &trace.steps[trace.count - 1];
     qemu_plugin_mem_value value = qemu_plugin_mem_get_value(info);
-    unsigned push = observe && trace.thumb ? tf_thumb_push_list(s) : 0;
-    bool store_pair = observe && trace.thumb && tf_thumb_strd_offset(s, NULL);
+    unsigned push = tf_arm_push_list(s, trace.thumb, observe);
+    bool store_pair = observe ? trace.thumb && tf_thumb_strd_offset(s, NULL) :
+                                tf_branch_strd(s, trace.thumb, NULL);
     if (address > UINT32_MAX || (s->has_store && !push && !store_pair)) {
         fail("unsupported_memory_access"); return;
     }
@@ -359,6 +596,7 @@ static void memory(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t address, v
         if (!qemu_plugin_mem_is_store(info) || qemu_plugin_mem_is_big_endian(info) || (address & 3) || s->load_count) {
             fail(reason); return;
         }
+        if (!observe && store_pair && address != (uint64_t)s->address + 4*n) { fail(reason); return; }
         if (store_pair && shift == 3) {
             if (n || value.type != QEMU_PLUGIN_MEM_VALUE_U64 || address > UINT32_MAX - 7) {
                 fail(reason); return;
@@ -373,6 +611,7 @@ static void memory(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t address, v
                 n >= G_N_ELEMENTS(s->store_words) || n >= limit || (n && address != (uint64_t)s->address + 4*n)) {
                 fail(reason); return;
             }
+            if (!n && !observe && push && address != s->address) { fail(reason); return; }
             if (!n) s->address = address;
             s->store_words[s->store_count++] = value.data.u32;
         }
@@ -380,25 +619,41 @@ static void memory(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t address, v
         return;
     }
     if (qemu_plugin_mem_is_store(info)) {
-        ThumbStore store;
-        if (!observe || !trace.thumb || !tf_thumb_store(s, &store) || s->load_count ||
+        ArmStore store;
+        bool supported = observe ? trace.thumb && tf_thumb_store(s, &store) :
+                                   tf_branch_store(s, trace.thumb, &store);
+        if (!supported || s->load_count ||
             qemu_plugin_mem_is_big_endian(info) || address + store.width > (UINT64_C(1) << 32) ||
             (store.width == 1 ? (shift != 0 || value.type != QEMU_PLUGIN_MEM_VALUE_U8) :
                                 (shift != 2 || value.type != QEMU_PLUGIN_MEM_VALUE_U32))) {
             fail("unsupported_memory_access"); return;
+        }
+        if (!observe && !s->has_store_base) { fail("unexpected_predicated_store"); return; }
+        if (!observe && (address != s->address || (store.width == 1 ? value.data.u8 : value.data.u32) != s->store_value)) {
+            fail("word_store_event_mismatch"); return;
         }
         s->has_store = true;
         s->address = address;
         s->store_value = store.width == 1 ? value.data.u8 : value.data.u32;
         return;
     }
-    unsigned list = observe && trace.thumb ? tf_thumb_pop_list(s) : 0;
-    bool pair = observe && tf_thumb_ldrd_offset(s);
-    if ((pair || list) && ((address & 3) || qemu_plugin_mem_is_big_endian(info))) {
+    unsigned list = tf_arm_pop_list(s, trace.thumb, observe);
+    if (list && !observe && address != (uint64_t)s->address + 4u * s->load_count) {
+        fail("stack_pop_event_address"); return;
+    }
+    ArmTransfer x;
+    bool extra = !observe && tf_arm_transfer(s, trace.thumb, &x);
+    if (extra && !tf_arm_transfer_executes(s, x)) { fail("unexpected_predicated_load"); return; }
+    bool scalar = !observe && (extra || tf_arm_ldr_imm(s, trace.thumb, NULL));
+    bool pair = (trace.thumb && tf_thumb_ldrd_offset(s, NULL)) || (extra && x.words == 2);
+    if (!observe && (scalar || pair) && address != (uint64_t)s->address + 4u * s->load_count) {
+        fail("word_load_event_address"); return;
+    }
+    if ((pair || list || scalar) && ((address & 3) || qemu_plugin_mem_is_big_endian(info))) {
         fail("unsupported_memory_access"); return;
     }
     if (pair && shift == 3 && value.type == QEMU_PLUGIN_MEM_VALUE_U64) {
-        if (s->load_count || address > UINT32_MAX - 7) { fail("unsupported_memory_access"); return; }
+        if ((extra && x.form != TF_WORD_PAIR) || s->load_count || address > UINT32_MAX - 7) { fail("unsupported_memory_access"); return; }
         s->address = address;
         s->load_size = 8;
         s->load_count = 1;
@@ -411,10 +666,10 @@ static void memory(unsigned cpu, qemu_plugin_meminfo_t info, uint64_t address, v
         (s->load_count && (s->load_size != 4 || address != (uint64_t)s->address + 4u * s->load_count))) {
         fail("unsupported_memory_access"); return;
     }
-    if (!list && !pair && shift == 0 && value.type == QEMU_PLUGIN_MEM_VALUE_U8) {
+    if (!list && !pair && !scalar && shift == 0 && value.type == QEMU_PLUGIN_MEM_VALUE_U8) {
         s->load_size = 1;
         s->load_values[s->load_count] = value.data.u8;
-    } else if (observe && shift == 2 &&
+    } else if ((observe || list || scalar || pair) && shift == 2 &&
                value.type == QEMU_PLUGIN_MEM_VALUE_U32 && address <= UINT32_MAX - 3) {
         s->load_size = 4;
         s->load_values[s->load_count] = value.data.u32;
@@ -488,10 +743,16 @@ static void syscall_in(qemu_plugin_id_t id, unsigned cpu, int64_t nr, uint64_t f
         return;
     }
     if (observe && !active && !pending && (nr != ARM_READ || fd)) return;
+    if (!observe && !active && !pending) {
+        if (startup.pending) { fail("syscall_return_identity"); return; }
+        if (nr != ARM_READ && tf_startup_call(&startup, true, nr, fd)) return;
+    }
     if (in_refill && (!at_read_svc || nr != ARM_READ || fd)) { fail("unexpected_refill_syscall"); return; }
     if (nr != ARM_READ || fd || (active && !in_refill) || pending || buf > UINT32_MAX || size > UINT32_MAX) {
         fail("requires_one_stdin_read"); return;
     }
+    /* Exclude SVC itself even if the kernel reports EOF or an error. */
+    if (!observe && !active && startup.steps) --startup.steps;
     pending = true;
     pending_address = buf;
     if (!active) trace.address = buf;
@@ -501,6 +762,11 @@ static void syscall_in(qemu_plugin_id_t id, unsigned cpu, int64_t nr, uint64_t f
 static void syscall_out(qemu_plugin_id_t id, unsigned cpu, int64_t nr, int64_t result) {
     (void)id;
     if (cpu || g_atomic_int_get(&stopped)) return;
+    if (!observe && startup.pending) {
+        if (pending || active || nr != startup.pending) fail("syscall_return_identity");
+        startup.pending = 0;
+        return;
+    }
     if (eof_seen) {
         if (nr == ARM_EXIT || nr == ARM_EXIT_GROUP) fail("guest_exit_returned");
         if (pending && nr == ARM_READ && result > 0) fail("stdin_resumed_after_eof");
@@ -735,7 +1001,19 @@ static void finish(qemu_plugin_id_t id, void *data) {
         write_visits(r);
         goto close_report;
     }
-    fputs("\",\"loads\":[", report);
+    fputc('"', report);
+    if (!observe)
+        fprintf(report, ",\"startup\":{\"steps\":%u,\"calls\":%u}",
+                startup.steps, startup.calls);
+    if (!observe && occurrence > 1)
+        fprintf(report, ",\"occurrence\":%u,\"occurrences_seen\":%u", occurrence, occurrences_seen);
+    if (stack_pops) fprintf(report, ",\"stack_pops\":%u", stack_pops);
+    if (stack_pushes) fprintf(report, ",\"stack_pushes\":%u", stack_pushes);
+    if (literal_loads) fprintf(report, ",\"literal_loads\":%u", literal_loads);
+    if (word_loads) fprintf(report, ",\"word_loads\":%u", word_loads);
+    if (double_loads) fprintf(report, ",\"double_loads\":%u", double_loads);
+    if (word_stores) fprintf(report, ",\"word_stores\":%u", word_stores);
+    fputs(",\"loads\":[", report);
     bool any = false;
     for (unsigned i = 0; i < trace.count; i++) {
         const ArmBranchStep *s = &trace.steps[i];
@@ -744,21 +1022,21 @@ static void finish(qemu_plugin_id_t id, void *data) {
             if (s->load_size == 8) value |= (uint64_t)s->load_values[1] << 32;
             fprintf(report, "%s{\"pc\":%u,\"address\":%u,\"value\":%" PRIu64,
                     any ? "," : "", s->pc, s->address + j * s->load_size, value);
-            if (observe) fprintf(report, ",\"width\":%u", (unsigned)s->load_size);
+            if (observe || s->load_size > 1) fprintf(report, ",\"width\":%u", (unsigned)s->load_size);
             fputc('}', report);
             any = true;
         }
     }
     fputc(']', report);
-    if (observe) {
+    if (observe || word_stores || stack_pushes) {
         fputs(",\"stores\":[", report);
         any = false;
         for (unsigned i = 0; i < trace.count; i++) {
             const ArmBranchStep *s = &trace.steps[i];
             if (!s->has_store) continue;
             unsigned count = s->store_count ? s->store_count : 1;
-            ThumbStore store;
-            unsigned width = !s->store_count && tf_thumb_store(s, &store) ? store.width : 4;
+            ArmStore store;
+            unsigned width = trace.thumb && !s->store_count && tf_thumb_store(s, &store) ? store.width : 4;
             for (unsigned j = 0; j < count; j++) {
                 fprintf(report, "%s{\"pc\":%u,\"address\":%u,\"width\":%u,\"value\":%u}",
                         any ? "," : "", s->pc, s->address + width*j, width, s->store_words[j]);
@@ -766,6 +1044,8 @@ static void finish(qemu_plugin_id_t id, void *data) {
             }
         }
         fputc(']', report);
+    }
+    if (observe) {
         bool tls_reads = false;
         for (unsigned i = 0; i < trace.count; i++) {
             const ArmBranchStep *s = &trace.steps[i];
@@ -858,18 +1138,19 @@ int tf_arm_branch_install(qemu_plugin_id_t id, const qemu_info_t *info, int argc
     const char *prefix = observe ? "tf-thumb-observe=" : "tf-arm-branch=";
     trace.thumb = observe;
     if (!info || info->system_emulation || g_strcmp0(info->target_name, "arm") ||
-        (argc != 2 && !(observe ? ((argc >= 3 && argc <= 6) || argc == 9 || argc == 10) : argc == 3)) ||
+        (argc != 2 && !(observe ? ((argc >= 3 && argc <= 6) || argc == 9 || argc == 10) : (argc == 3 || argc == 4))) ||
         !g_str_has_prefix(argv[0], prefix) || !argv[0][strlen(prefix)] ||
         !g_str_has_prefix(argv[1], "pc=")) return -1;
     if (observe && argc == 3) {
         if (!option_number(argv[2], "steps=", ARM_OBSERVE_MAX_STEPS, &trace.observation_steps)) return -1;
-    } else if (argc == 3) {
+    } else if (!observe && argc >= 3) {
+        if (argc == 4 && !option_number(argv[3], "occurrence=", ARM_BRANCH_STEPS, &occurrence)) return -1;
         if (!strcmp(argv[2], "isa=thumb")) trace.thumb = true;
         else if (strcmp(argv[2], "isa=a32")) return -1;
     }
     if (!option_number(argv[1], "pc=", UINT32_MAX, &requested_pc) ||
         (requested_pc & (trace.thumb ? 1u : 3u))) return -1;
-    if (argc >= 4) {
+    if (observe && argc >= 4) {
         absolute_offsets = argc >= 6;
         if (absolute_offsets && strcmp(argv[5], "offsets=absolute")) return -1;
         until_eof = absolute_offsets && !strcmp(argv[3], "visits=eof");
