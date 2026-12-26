@@ -363,7 +363,8 @@ class RecoveryBootTests(unittest.TestCase):
         program = """
 import json, os, sys, time, uuid
 from pathlib import Path
-disk, nonce = sys.argv[1:]
+disk, nonce = sys.argv[1:3]
+serial_fd = int(sys.argv[-1].split("fd=")[-1])
 def send(value):
     print(json.dumps(value), flush=True)
 send({"QMP": {}})
@@ -384,7 +385,7 @@ for line in sys.stdin:
         Path(disk).write_text(json.dumps({"arch":"x86_64", "nonce":nonce, "boot_id":boot,
                "job":"supervisor_loss", "kernel":"test", "fresh_work_directory":True,
                "interfaces_before":["lo"], "shared_mounts_before":[]}))
-        Path("console.log").write_text(f"TF-FAULT-READY supervisor_loss {nonce} {boot}" + chr(10))
+        os.write(serial_fd, (f"TF-FAULT-READY supervisor_loss {nonce} {boot}" + chr(10)).encode())
     send({"return":value})
 time.sleep(10)
 """
@@ -397,7 +398,7 @@ time.sleep(10)
             (image / "base.raw").write_bytes(bytes(4096))
             before = vm.sha(image / "base.raw")
             row = {"case":"supervisor_loss", "nonce":uuid.uuid4().hex, "status":"running", "qemu_reaped":False}
-            with patch.object(vm, "command", command), patch.object(vm, "extract", lambda disk, path: disk.read_bytes()):
+            with patch.object(vm, "command", command), patch.object(vm, "extract", lambda disk, path, row: disk.read_bytes()):
                 vm.supervisor_loss(row, out, image, "qemu", "tcg", before, None)
             rec = record(out / row["case"] / "interrupted.json")
             self.assertTrue(rec["descendants_reaped"] and rec["workspace_removed"])

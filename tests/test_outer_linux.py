@@ -127,6 +127,21 @@ class LinuxCapsuleTests(unittest.TestCase):
         self.assertEqual(disk.read_bytes(), b"clean")
         self.assertEqual(list(self.root.glob("disk-*")), [])
 
+    def test_rebuilt_capture_has_canonical_parent_without_following_output_link(self):
+        (self.root / "sub").mkdir()
+        out = self.root / "sub" / ".." / "result"
+        with patch.object(vm, "check_run") as check:
+            def guard(path, report, execute):
+                execute(report, path / "image", None)
+            with patch.object(vm, "guarded", side_effect=guard):
+                vm.run(out, "tcg", self.root, "rebuilt-fork-file")
+            self.assertEqual(check.call_args.args[1], self.root.resolve() / "result")
+        target = self.root / "absent"
+        out.symlink_to(target)
+        with self.assertRaises(FileExistsError):
+            vm.run(out, "tcg", self.root, "rebuilt-fork-file")
+        self.assertFalse(target.exists())
+
     def test_missing_kvm_preserves_preflight_and_old_results(self):
         out = self.root / "result"
         with patch.object(vm, "open", create=True, side_effect=PermissionError("no KVM")), patch.object(vm, "build") as build:
