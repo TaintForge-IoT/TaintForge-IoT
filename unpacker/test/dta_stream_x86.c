@@ -409,6 +409,145 @@ static bool write_op(State *s, const cs_x86_op *op, Word v) {
     return true;
 }
 
+/* Legacy SSE/SSE2 in i386 mode. MMX aliases the x87 stack, so do not
+ * interpret its MOVD, MOVQ or packed instructions as XMM operations. */
+static Tag *xmm(State *s, const cs_x86_op *op) {
+    if (op->type != X86_OP_REG || op->size != 16 ||
+        op->reg < X86_REG_XMM0 || op->reg > X86_REG_XMM7) return NULL;
+    return s->xmm[op->reg - X86_REG_XMM0];
+}
+
+static Tag *movd_gpr(State *s, const cs_x86_op *op) {
+    if (s->nmem || op->type != X86_OP_REG || op->size != 4 ||
+        op->reg < X86_REG_EAX || op->reg > X86_REG_ESP) return NULL;
+    return part(s,op->reg);
+}
+
+/* Require the entire transfer observed in one QEMU memory callback.
+ * Capstone's access field is unreliable for some vector stores. */
+static bool xmm_memory(const State *s, const cs_x86_op *op, unsigned n, bool writing) {
+    return op->type == X86_OP_MEM && op->size == n && s->nmem == 1 &&
+           s->mem[0].store == writing && s->mem[0].size == n &&
+           s->mem[0].addr <= UINT32_MAX - (n - 1);
+}
+
+static bool xmm_step(State *s, const cs_x86 *x, unsigned id) {
+    const cs_x86_op *dst = x->operands, *src = dst + 1;
+    Tag *d = xmm(s,dst), *b = xmm(s,src);
+    if (x->opcode[0] != 0x0f || x->op_count != (id == X86_INS_PSHUFD ? 3 : 2))
+        return false;
+    unsigned n = 16; /* source width */
+    bool move = false;
+    switch (id) {
+    case X86_INS_MOVD: case X86_INS_MOVSS:
+        n = 4; move = true; break;
+    case X86_INS_MOVQ: case X86_INS_MOVSD:
+        n = 8; move = true; break;
+    case X86_INS_MOVAPS: case X86_INS_MOVUPS: case X86_INS_MOVAPD:
+    case X86_INS_MOVUPD: case X86_INS_MOVDQA: case X86_INS_MOVDQU:
+        move = true; break;
+    case X86_INS_CVTSS2SD: case X86_INS_ADDSS: case X86_INS_SUBSS:
+    case X86_INS_MULSS: case X86_INS_DIVSS: n = 4; break;
+    case X86_INS_CVTSD2SS: case X86_INS_ADDSD: case X86_INS_SUBSD:
+    case X86_INS_MULSD: case X86_INS_DIVSD: n = 8; break;
+    case X86_INS_XORPS: case X86_INS_XORPD: case X86_INS_PXOR:
+    case X86_INS_PAND: case X86_INS_PANDN: case X86_INS_POR:
+    case X86_INS_PSHUFD: case X86_INS_PUNPCKLDQ: case X86_INS_PMULUDQ:
+    case X86_INS_PSUBD: case X86_INS_PCMPGTD: break;
+    default: return false;
+    }
+    if (!d) {
+        if (!move || !b) return false;
+        if (id == X86_INS_MOVD && dst->type == X86_OP_REG) {
+            Tag *gpr = movd_gpr(s,dst);
+            if (!gpr) return false;
+            memcpy(gpr,b,4*sizeof(Tag));
+            return true;
+        }
+        if (!xmm_memory(s,dst,n,true)) return false;
+        for (unsigned j = 0; j < n; ++j) tf_stream_store(s->mem[0].addr+j,b[j]);
+        return true;
+    }
+    Tag buffer[16];
+    if (b) {
+        if (s->nmem || id == X86_INS_MOVD) return false;
+    } else if (id == X86_INS_MOVD && src->type == X86_OP_REG) {
+        b = movd_gpr(s,src);
+        if (!b) return false;
+    } else {
+        if (!xmm_memory(s,src,n,false)) return false;
+        Tag addr = s->address ? all(address(s,&src->mem)) : 0;
+        if (s->select) addr = table_index(s,src,s->mem);
+        for (unsigned j = 0; j < n; ++j) buffer[j] = tf_stream_load(s->mem[0].addr+j) | addr;
+        b = buffer;
+    }
+    if (move) {
+        /* Only register-register MOVSS/MOVSD preserve the upper lanes. */
+        if (b != d) memcpy(d,b,n*sizeof(Tag));
+        if (n < 16 && (id == X86_INS_MOVD || id == X86_INS_MOVQ || src->type == X86_OP_MEM))
+            memset(d+n,0,(16-n)*sizeof(Tag));
+        return true;
+    }
+    if (n < 16) {
+        /* Scalar arithmetic can mix all bytes of its operands. Widening
+         * binary32 to binary64 appends 29 zero fraction bits. */
+        Tag t = combine(b,n);
+        unsigned out = n;
+        if (id == X86_INS_CVTSS2SD) out = 8;
+        else if (id == X86_INS_CVTSD2SS) out = 4;
+        else t |= combine(d,n);
+        for (unsigned j = 0; j < out; ++j)
+            d[j] = id == X86_INS_CVTSS2SD && j < 3 ? 0 : t;
+        return true;
+    }
+
+    /* Snapshot both inputs until all lanes have been computed. */
+    Tag r[16] = {0};
+    switch (id) {
+    case X86_INS_XORPS: case X86_INS_XORPD: case X86_INS_PXOR:
+    case X86_INS_PAND: case X86_INS_PANDN: case X86_INS_POR:
+        if (d != b || id == X86_INS_PAND || id == X86_INS_POR)
+            for (unsigned j = 0; j < 16; ++j) r[j] = d[j] | b[j];
+        break;
+    case X86_INS_PSHUFD:
+        if (dst[2].type != X86_OP_IMM || dst[2].size != 1) return false;
+        for (unsigned j = 0; j < 4; ++j) {
+            unsigned from = ((uint8_t)dst[2].imm >> (2*j)) & 3;
+            memcpy(r+4*j,b+4*from,4*sizeof(Tag));
+        }
+        break;
+    case X86_INS_PUNPCKLDQ:
+        for (unsigned j = 0; j < 2; ++j) {
+            memcpy(r+8*j,d+4*j,4*sizeof(Tag));
+            memcpy(r+8*j+4,b+4*j,4*sizeof(Tag));
+        }
+        break;
+    case X86_INS_PMULUDQ:
+        /* Each even dword pair produces a separate eight-byte product. */
+        for (unsigned i = 0; i < 16; i += 8) {
+            Tag t = 0;
+            for (unsigned j = 0; j < 8; ++j) {
+                if (j < 4) t |= d[i+j] | b[i+j];
+                r[i+j] = t;
+            }
+        }
+        break;
+    case X86_INS_PSUBD: case X86_INS_PCMPGTD:
+        if (d == b) break;
+        for (unsigned i = 0; i < 16; i += 4) {
+            Tag t = id == X86_INS_PCMPGTD ? combine(d+i,4) | combine(b+i,4) : 0;
+            for (unsigned j = i; j < i + 4; ++j) {
+                t |= d[j] | b[j];
+                r[j] = t;
+            }
+        }
+        break;
+    default: return false;
+    }
+    memcpy(d,r,sizeof(r));
+    return true;
+}
+
 static bool string_op(State *s, const cs_x86 *x) {
     unsigned code = x->opcode[0], n = x->operands[0].size;
     bool copy = code == 0xa4 || code == 0xa5;
@@ -503,6 +642,8 @@ static bool propagate(State *s, const cs_insn *ins) {
     }
     if (x->opcode[0] >= 0xd8 && x->opcode[0] <= 0xdf)
         return x87_step(s,x,id);
+    if (x->op_count >= 2 && (xmm(s,dst) || xmm(s,src)))
+        return xmm_step(s,x,id);
     switch (id) {
     case X86_INS_NOP: case X86_INS_CLD: case X86_INS_STD: case X86_INS_JMP:
     case X86_INS_RET: case X86_INS_ENDBR32: case X86_INS_PAUSE: return true;

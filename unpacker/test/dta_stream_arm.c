@@ -119,6 +119,56 @@ static int vector_base(const cs_arm_op *o, bool quad) {
     return -1;
 }
 
+/* Snapshot the result before committing either register. VMOVL and VMOVN
+ * may legally overlap their source. Each widened lane has a known zero
+ * upper half; narrowing discards that half regardless of its labels. */
+static bool repack(State *s, const cs_arm *a, unsigned id) {
+    const cs_arm_op *o = a->operands;
+    if (s->nmem || a->op_count != 2) return false;
+    if (id == ARM_INS_VUZP) {
+        bool quad = vector_base(o,true) >= 0;
+        int regs[] = {vector_base(o,quad),vector_base(o+1,quad)};
+        unsigned bits = a->vector_size;
+        if (regs[0] < 0 || regs[1] < 0 || regs[0] == regs[1] ||
+            (bits != 8 && bits != 16 && !(quad && bits == 32))) return false;
+        /* Deinterleave the concatenated input: even elements go to the
+         * first destination, odd elements to the second. */
+        unsigned width = bits / 8, size = quad ? 16 : 8;
+        Tag out[2][16];
+        for (unsigned i = 0; i < 2*size; ++i) {
+            unsigned lane = i / width, offset = (lane/2)*width + i%width;
+            out[lane%2][offset] = s->vector[regs[i/size] + (i%size)/8][i%8];
+        }
+        for (unsigned r = 0; r < 2; ++r)
+            for (unsigned i = 0; i < size; ++i)
+                s->vector[regs[r] + i/8][i%8] = out[r][i];
+        return true;
+    }
+    bool widen = id == ARM_INS_VMOVL;
+    int dst = vector_base(o,widen), src = vector_base(o+1,!widen);
+    if (dst < 0 || src < 0) return false;
+    unsigned width;
+    switch (a->vector_data) {
+    case ARM_VECTORDATA_U8:  width = widen ? 1 : 0; break;
+    case ARM_VECTORDATA_U16: width = widen ? 2 : 0; break;
+    case ARM_VECTORDATA_U32: width = widen ? 4 : 0; break;
+    case ARM_VECTORDATA_I16: width = widen ? 0 : 1; break;
+    case ARM_VECTORDATA_I32: width = widen ? 0 : 2; break;
+    case ARM_VECTORDATA_I64: width = widen ? 0 : 4; break;
+    default: return false;
+    }
+    if (!width) return false;
+    Tag out[16] = {0};
+    for (unsigned i = 0; i < 8; ++i) {
+        unsigned pos = 2*(i/width)*width + i%width;
+        if (widen) out[pos] = s->vector[src][i];
+        else out[i] = s->vector[src + pos/8][pos%8];
+    }
+    memcpy(s->vector[dst],out,8*sizeof(Tag));
+    if (widen) memcpy(s->vector[dst+1],out+8,8*sizeof(Tag));
+    return true;
+}
+
 static bool neon(State *s, const cs_arm *a, unsigned id) {
     const cs_arm_op *o = a->operands;
     if (s->nmem || !a->op_count) return false;
@@ -128,9 +178,14 @@ static bool neon(State *s, const cs_arm *a, unsigned id) {
     int count = quad ? 2 : 1;
     if (id == ARM_INS_VDUP) {
         int width = a->vector_size;
-        if (a->op_count != 2 || o[1].type != ARM_OP_REG || (unsigned)slot(o[1].reg) >= 15 ||
+        if (a->op_count != 2 || o[1].type != ARM_OP_REG || o[1].neon_lane >= 0 ||
             (width != 8 && width != 16 && width != 32)) return false;
-        Word x = word(s,o[1].reg);
+        Word x = {0};
+        int r = o[1].reg, lane = o[1].vector_index;
+        if (lane < 0 && (unsigned)slot(r) < 15) x = word(s,r);
+        else if (r >= ARM_REG_D0 && r <= ARM_REG_D31 && (unsigned)lane < 64u/width)
+            memcpy(x.b,s->vector[r-ARM_REG_D0] + lane*(width/8),width/8*sizeof(Tag));
+        else return false;
         for (int k = 0; k < count; ++k)
             for (int j = 0; j < 8; ++j) s->vector[dst+k][j] = x.b[j % (width/8)];
         return true;
@@ -171,7 +226,7 @@ static bool neon(State *s, const cs_arm *a, unsigned id) {
     return true;
 }
 
-/* Binary64 arithmetic and conversions mix mantissa, sign and exponent.
+/* Scalar floating arithmetic and conversions mix mantissa, sign and exponent.
  * Conservatively join all bytes of each participating scalar. The VFP
  * comparison reaches integer conditions only through VMRS. */
 static bool vfp(State *s, const cs_arm *a, unsigned id) {
@@ -196,12 +251,19 @@ static bool vfp(State *s, const cs_arm *a, unsigned id) {
     if (id == ARM_INS_VCVT) {
         if (a->op_count != 2) return false;
         switch (a->vector_data) {
-        case ARM_VECTORDATA_F64U32: case ARM_VECTORDATA_F64S32: input = 4; break;
-        case ARM_VECTORDATA_U32F64: case ARM_VECTORDATA_S32F64: output = 4; break;
+        case ARM_VECTORDATA_F64U32: case ARM_VECTORDATA_F64S32:
+        case ARM_VECTORDATA_F64F32: input = 4; break;
+        case ARM_VECTORDATA_U32F64: case ARM_VECTORDATA_S32F64:
+        case ARM_VECTORDATA_F32F64: output = 4; break;
+        case ARM_VECTORDATA_F32U32: case ARM_VECTORDATA_F32S32:
+        case ARM_VECTORDATA_U32F32: case ARM_VECTORDATA_S32F32: input = output = 4; break;
         default: return false;
         }
-    } else if (a->vector_data != ARM_VECTORDATA_F64 ||
-               a->op_count != (compare ? 2 : 3)) return false;
+    } else {
+        if (a->op_count != (compare ? 2 : 3)) return false;
+        if (a->vector_data == ARM_VECTORDATA_F32) input = output = 4;
+        else if (a->vector_data != ARM_VECTORDATA_F64) return false;
+    }
     Tag tags = 0;
     for (unsigned i = compare ? 0 : 1; i < a->op_count; ++i) {
         if (compare && i == 1 && o[i].type == ARM_OP_IMM && !o[i].imm) continue;
@@ -213,7 +275,11 @@ static bool vfp(State *s, const cs_arm *a, unsigned id) {
     else {
         Tag *dst = scalar(s,o,output);
         if (!dst) return false;
-        for (unsigned j = 0; j < output; ++j) dst[j] = tags;
+        /* Widening a binary32 significand to binary64 appends 29 zero
+         * bits. Three full bytes are independent of the input. */
+        bool widen = id == ARM_INS_VCVT && a->vector_data == ARM_VECTORDATA_F64F32;
+        for (unsigned j = 0; j < output; ++j)
+            dst[j] = widen && j < 3 ? 0 : tags;
     }
     return true;
 }
@@ -404,11 +470,18 @@ static bool transfer(State *s, const cs_arm *a, unsigned id, bool store,
     if (received != required || start > UINT32_MAX - (required-1)) return false;
     Tag *regs[32];
     if (count > 32) return false;
+    bool lane = (id == ARM_INS_VLD1 || id == ARM_INS_VST1) && width < 8;
     for (unsigned i = 0; i < count; ++i) {
         const cs_arm_op *o = &a->operands[first+i];
         if (o->type != ARM_OP_REG) return false;
         int r = o->reg;
-        if (width == 8 || id == ARM_INS_VLDR || id == ARM_INS_VSTR) {
+        if (lane) {
+            if (count != 1 || r < ARM_REG_D0 || r > ARM_REG_D31 ||
+                o->vector_index >= 0 || (unsigned)o->neon_lane >= 8 / width) return false;
+            regs[i] = s->vector[r-ARM_REG_D0] + o->neon_lane*width;
+        } else if (width == 8 || id == ARM_INS_VLDR || id == ARM_INS_VSTR ||
+                   id == ARM_INS_VSTMIA || id == ARM_INS_VSTMDB ||
+                   id == ARM_INS_VLDMIA || id == ARM_INS_VLDMDB) {
             regs[i] = scalar(s,o,width);
             if (!regs[i]) return false;
         } else {
@@ -427,7 +500,8 @@ static bool transfer(State *s, const cs_arm *a, unsigned id, bool store,
             if (store) tf_stream_store(p,r[j]);
             else r[j] = tf_stream_load(p) | addr;
         }
-        if (!store) {
+        /* A lane load preserves every byte outside the selected element. */
+        if (!store && !lane) {
             for (unsigned j = width; j < 4; ++j) r[j] = sign ? r[width-1] : 0;
             if (r == s->reg[15]) memset(r,0,sizeof(Word));
         }
@@ -440,7 +514,9 @@ static bool transfer(State *s, const cs_arm *a, unsigned id, bool store,
         match.pointer = start;
     }
     if (exclusive) return put(s, a->operands[0].reg, (Word){0});
-    if (a->writeback)
+    /* For [Rn], Rm on VLD1/VST1, Capstone 5 exposes the final
+     * register separately but can leave the writeback flag clear. */
+    if (a->writeback || (post && (id == ARM_INS_VLD1 || id == ARM_INS_VST1)))
         return put(s,base,carry(b,post ? word(s,post) : idx,0));
     return true;
 }
@@ -453,7 +529,29 @@ static bool memop(State *s, const cs_arm *a, unsigned id, bool store,
     unsigned first = id == ARM_INS_STREX || id == ARM_INS_STREXB || id == ARM_INS_STREXH;
     if (i <= first || i >= a->op_count || o[i].type != ARM_OP_MEM) return false;
     int post = i+1 < a->op_count && o[i+1].type == ARM_OP_REG ? o[i+1].reg : 0;
+    if ((id == ARM_INS_VLD1 || id == ARM_INS_VST1) && o[0].neon_lane >= 0) {
+        unsigned bits = a->vector_size;
+        if (i != 1 || (bits != 8 && bits != 16 && bits != 32) ||
+            (unsigned)slot(o[i].mem.base) >= 15 || o[i].mem.index ||
+            (a->op_count != 2 && !(a->op_count == 3 && (unsigned)slot(post) < 15)))
+            return false;
+        width = bits / 8;
+    }
     return transfer(s,a,id,store,width,sign,first,i-first,o[i].mem.base,o[i].mem.index,post);
+}
+
+/* VLDM/VSTM transfer a consecutive, homogeneous list in increasing register
+ * order for both addressing modes. QEMU supplies the effective byte range. */
+static bool vfp_list(State *s, const cs_arm *a, unsigned id) {
+    const cs_arm_op *o = a->operands;
+    if (a->op_count < 2 || o[0].type != ARM_OP_REG || (unsigned)slot(o[0].reg) >= 15)
+        return false;
+    unsigned width = scalar(s,o+1,4) ? 4 : 8, count = a->op_count-1;
+    if (count > 128 / width) return false;
+    for (unsigned i = 1; i <= count; ++i)
+        if (!scalar(s,o+i,width) || o[i].reg != o[1].reg + (int)i-1) return false;
+    return transfer(s,a,id,id==ARM_INS_VSTMIA || id==ARM_INS_VSTMDB,
+                    width,false,1,count,o[0].reg,0,0);
 }
 
 static bool bits(State *s, unsigned id, const cs_arm *a) {
@@ -517,6 +615,9 @@ bool tf_stream_arm(State *s, const cs_insn *ins) {
         return n == 2 && memop(s,a,id,id == ARM_INS_VSTR,scalar(s,o,4) ? 4 : 8,false);
     case ARM_INS_VLD1: return memop(s,a,id,false,8,false);
     case ARM_INS_VST1: return memop(s,a,id,true,8,false);
+    case ARM_INS_VSTMIA: case ARM_INS_VSTMDB: case ARM_INS_VLDMIA: case ARM_INS_VLDMDB:
+        return vfp_list(s,a,id);
+    case ARM_INS_VMOVL: case ARM_INS_VMOVN: case ARM_INS_VUZP: return repack(s,a,id);
     case ARM_INS_VMOV:
 #if CS_API_MAJOR >= 5
     case ARM_INS_FCONSTD: case ARM_INS_FMDHR: case ARM_INS_FMDLR:
@@ -643,6 +744,18 @@ bool tf_stream_arm(State *s, const cs_insn *ins) {
         if (n != 4 || !put(s,o[1].reg,repeat(all(x)|all(y)))) return false;
         r = carry(x,y,0);
         break;
+    case ARM_INS_UMLAL: case ARM_INS_SMLAL: {
+        /* The accumulator is read before either destination is written.
+         * Carry may cross into the high word, never the other way round. */
+        if (n != 4 || o[0].reg == o[1].reg) return false;
+        for (unsigned i = 0; i < 4; ++i)
+            if (o[i].type != ARM_OP_REG || (unsigned)slot(o[i].reg) >= 15 ||
+                o[i].shift.type) return false;
+        Word lo = carry(carry(x,y,0),word(s,dst),0);
+        Word hi = carry(word(s,o[1].reg),(Word){0},all(lo));
+        if (a->update_flags) s->flags = all(hi);
+        return put(s,dst,lo) && put(s,o[1].reg,hi);
+    }
     case ARM_INS_SMMUL: case ARM_INS_UDIV: case ARM_INS_SDIV:
         r = repeat(all(x)|all(y));
         break;

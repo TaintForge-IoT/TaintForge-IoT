@@ -14,7 +14,10 @@ typedef struct {
     Tag fpscr_nzcv;
     bool shift_known;
     unsigned shift_count;
-    Tag vector[32][8];
+    union {
+        Tag vector[32][8]; /* ARM D registers, also addressed as S lanes */
+        Tag xmm[8][16];    /* i386 XMM registers */
+    };
     X87Value x87[8];
     Tag x87_control[2], x87_status;
     unsigned x87_depth;
