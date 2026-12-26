@@ -5,6 +5,10 @@ The caller identifies the executable, arguments and environment in the scope.
 """
 from dataclasses import dataclass
 
+from .flow_affixes import AFFIXES, fit_affixes, matches_affixes, render_affixes
+from .flow_encoding import ENCODINGS, fit_encoding, matches_encoding, predict_escape, render_encoding
+from .flow_numeric import NUMERIC, fit_numeric, matches_numeric, render_numeric
+from .flow_tiles import TILES, fit_tiles, matches_tiles, render_tiles
 from .flow_csv import matches_csv, render_csv, supports_csv
 from .flow_directives import definitions, matches_directives, render_directives, supports_directives
 from .flow_json import matches_json, render_json, supports_json
@@ -111,6 +115,14 @@ class StructureModel:
     symbols: tuple[tuple[bytes, bool], ...] = ()
 
     def _render(self, data):
+        if self.operation in ENCODINGS:
+            return render_encoding(self.operation, self.table, data)
+        if self.operation in TILES:
+            return render_tiles(self.operation, self.width, self.table, data)
+        if self.operation in NUMERIC:
+            return render_numeric(self.operation, data)
+        if self.operation in AFFIXES:
+            return render_affixes(self.operation, self.table, data)
         if self.operation == 'base32':
             if not data or len(self.table) != 32 or 8 * ((len(data) + 4) // 5) + 1 > _LIMIT:
                 return None
@@ -153,6 +165,14 @@ class StructureModel:
         return str(value).encode('ascii').rjust(self.width) + b'\n'
 
     def matches(self, data, stdout, labels, predicates):
+        if self.operation in ENCODINGS:
+            return matches_encoding(self.operation, self.table, data, stdout, labels, predicates)
+        if self.operation in TILES:
+            return matches_tiles(self.operation, self.width, self.table, data, stdout, labels, predicates)
+        if self.operation in NUMERIC:
+            return matches_numeric(self.operation, data, stdout, labels, predicates)
+        if self.operation in AFFIXES:
+            return matches_affixes(self.operation, self.table, data, stdout, labels, predicates)
         if self.operation == 'base32':
             return _base32_shape(data, stdout, labels) and self._render(data) == stdout
         if self.operation in LAYOUTS:
@@ -265,6 +285,10 @@ def fit_structure(scope, arch, cases, *, argv=None):
         fits.append(StructureModel(scope, arch, 'quoted_csv'))
     if supports_markdown(cases):
         fits.append(StructureModel(scope, arch, 'markdown_blocks'))
+    fits.extend(StructureModel(scope, arch, op, table=t) for op, t in fit_encoding(cases))
+    fits.extend(StructureModel(scope, arch, op, width=w, table=t) for op, w, t in fit_tiles(cases))
+    fits.extend(StructureModel(scope, arch, op) for op in fit_numeric(cases))
+    fits.extend(StructureModel(scope, arch, op, table=t) for op, t in fit_affixes(cases))
     return fits[0] if len(fits) == 1 else None
 
 
@@ -316,7 +340,10 @@ class StructureFlow:
         edited = self.stdin[:index] + replacement + self.stdin[index+delete:]
         if len(edited) > _LIMIT:
             return None
-        result = self.model._render(edited)
+        if self.model.operation == 'escaped_octets':
+            result = predict_escape(self.model.table, self.stdin, self.stdout, edited)
+        else:
+            result = self.model._render(edited)
         if result is None or len(result) > _LIMIT:
             return None
         positions = tuple(i for i, (a, b) in enumerate(zip(self.stdout, result)) if a != b)
