@@ -161,7 +161,7 @@ def observe(lines, log, role, pid, spec, rootfs, stdin_size):
     return dict(result, status="read"), before
 
 
-def verified_missing_child_file(family, case, binding) -> bool:
+def verified_missing_child_file(family, case, binding, *, selected=None) -> bool:
     if not all(isinstance(item, dict) for item in (family, case, binding)):
         return False
     if (family.get("status") != "complete" or family.get("goal_reached") is not False
@@ -175,7 +175,7 @@ def verified_missing_child_file(family, case, binding) -> bool:
         return False
     try:
         stdin = base64.b64decode(encoded, validate=True)
-        required = validate(case.get("required_file"))
+        required = validate(case.get("required_file") if selected is None else selected)
     except ValueError:
         return False
     if (not 0 < len(stdin) <= LIMIT or base64.b64encode(stdin).decode("ascii") != encoded

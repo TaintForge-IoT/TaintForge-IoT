@@ -57,7 +57,7 @@ def _case_bytes(case):
         require(isinstance(encoded, str) and len(encoded) <= 4 * ((LIMIT + 2) // 3), "invalid case size")
         data = base64.b64decode(encoded, validate=True)
         require(0 < len(data) <= LIMIT, f"{key} must contain 1..{LIMIT} bytes")
-        if key == "stdin_base64" and "required_file" in case:
+        if key == "stdin_base64" and ("required_file" in case or "file_candidates" in case):
             require(base64.b64encode(data).decode("ascii") == encoded, "noncanonical file case stdin_base64")
         values.append(data)
     return values
@@ -82,16 +82,24 @@ def prepare_stdio(temporary, case):
     path.chmod(0o400)
 
 
-def tracing_command(run, required_file=None, rootfs=None):
+def tracing_command(run, required_file=None, rootfs=None, *, candidates=None):
     # The tracer stays outside the chroot. Its -f wait includes orphans after
     # the initial QEMU exits; EXITKILL also terminates tracees on tracer loss.
     quote = shlex.quote
     directory = run / "logs/fork"
     options = " -e trace=read,write"
-    if required_file is not None:
-        path = fork_file.validate(required_file)["path"]
-        # Match the raw guest name even on ENOENT, and the resolved file descriptor on reads.
-        options += ",open,openat,close,lseek -P " + quote(path) + " -P " + quote(str(rootfs / path.lstrip("/")))
+    paths = []
+    if candidates is not None:
+        from .fork_selection import checked_paths
+        require(required_file is None, "conflicting fork file modes")
+        paths = checked_paths(candidates)
+    elif required_file is not None:
+        paths = [fork_file.validate(required_file)["path"]]
+    if paths:
+        options += ",open,openat,close,lseek"
+        # Match a failed open by guest name and a successful read by its resolved descriptor.
+        for path in paths:
+            options += " -P " + quote(path) + " -P " + quote(str(rootfs / path.lstrip("/")))
     tracer = ("strace --kill-on-exit -ff -xx -y -s " + str(LIMIT)
               + options + " -e trace-fds=0,1,2 -o " + quote(str(directory / "native")) + " -- ")
     stdio = " < " + quote(str(run / "config/fork.stdin")) + " >> " + quote(str(run / "logs/runtime_stdout.log"))
@@ -229,6 +237,14 @@ def collect(context, case, wrapper_exit, *, recorded_run=None):
     try:
         stdin, expected = _case_bytes(case)
         required_file = None
+        automatic = "file_candidates" in case
+        if automatic:
+            from . import fork_selection
+            require("required_file" not in case, "conflicting fork file modes")
+            candidates = case["file_candidates"]
+            fork_selection.checked_paths(candidates)
+            result.update(profile=fork_selection.PROFILE, file_dependencies=[], file_selection="incomplete",
+                          unlisted_child_missing=False, repair_verified=False)
         if "required_file" in case:
             required_file = fork_file.validate(case["required_file"])
             result["profile"] = "i386-private-fork-file-v1"
@@ -263,7 +279,7 @@ def collect(context, case, wrapper_exit, *, recorded_run=None):
                    "returncode": None, "exit_code": None, "signal": None, "terminal_observed": False}
             result["processes"][role] = row
             try:
-                file_lines = [] if required_file is not None else None
+                file_lines = [] if required_file is not None or automatic else None
                 streams, calls, ordered, code, guest = _trace(logs / f"fork/native.{pid}", recorded_run / "config/fork.stdin",
                                                         recorded_run / "logs/runtime_stdout.log", stdin, file_lines)
                 try:
@@ -276,10 +292,15 @@ def collect(context, case, wrapper_exit, *, recorded_run=None):
                     row[channel + "_bytes"] = len(streams[name])
                     row[channel + "_sha256"] = _sha(streams[name])
                 role_data[role] = (streams, ordered)
-                if file_lines is not None:
+                input_size = len(stdin) if streams["read"] == stdin else None
+                if automatic:
+                    rows, unlisted = fork_selection.observe(file_lines, bytes(guest), role, pid, candidates,
+                                                            context.execution_rootfs, input_size)
+                    result["file_dependencies"].extend(rows)
+                    result["unlisted_child_missing"] |= unlisted
+                elif required_file is not None:
                     observation, before = fork_file.observe(file_lines, bytes(guest), role, pid,
-                                                            required_file, context.execution_rootfs,
-                                                            len(stdin) if streams["read"] == stdin else None)
+                                                            required_file, context.execution_rootfs, input_size)
                     if observation is not None:
                         files[role] = (observation, before)
             except (OSError, ValueError) as error:
@@ -302,16 +323,24 @@ def collect(context, case, wrapper_exit, *, recorded_run=None):
         problems = [row["reason"] for row in result["processes"].values() if "reason" in row]
         require(not problems, " / ".join(problems))
         require(wrapper_exit != 124, "attempt deadline expired")
-        if required_file is not None:
+        if required_file is not None or automatic:
             # GNU timeout may return 137 on an escalated kill. This also looks
             # like a SIGKILL exit from the parent, so a file retry is not justified.
             require(wrapper_exit != 137, "attempt termination is ambiguous after SIGKILL")
         parent_code = result["processes"]["parent"]["returncode"]
         require(wrapper_exit == (parent_code if parent_code >= 0 else 128 - parent_code),
                 "wrapper and parent status disagree")
-        result.update(status="complete", goal_reached=(
+        result["status"] = "complete"
+        if automatic:
+            applied = fork_selection.applied_file(context, case)
+            file_goal = fork_selection.finish(result, case, binding, applied)
+        result["goal_reached"] = (
             result["input_reader"] == result["response_writer"] == "child" and role_data["child"][1] and file_goal
-            and all(row["returncode"] == 0 for row in result["processes"].values())))
+            and all(row["returncode"] == 0 for row in result["processes"].values()))
+        if automatic:
+            result["repair_verified"] = result["goal_reached"]
     except (OSError, ValueError, KeyError, TypeError, Phase1RuntimeError) as error:
-        result["reason"] = str(error)
+        result.update(status="incomplete", goal_reached=False, reason=str(error))
+    if "file_dependencies" in result:
+        fork_selection.describe(result)
     return result

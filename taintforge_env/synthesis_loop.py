@@ -194,6 +194,10 @@ class EnvironmentSynthesisLoop:
             for item in binding["template_config_files"]:
                 if Path(item["path"]).name == CATALOG:
                     supplied_files = load_catalog(Path(item["path"]), expected_sha256=item["sha256"])
+            fork_case = None
+            if supplied_files:
+                runtime = _load_json_object(self.config.template_run_dir / "config/runtime.json", "runtime")
+                fork_case = runtime.get("fork_case")
             invocation_id = int(binding.get("invocations", 0)) + 1
             executions = 0
             self._append_event(
@@ -285,7 +289,11 @@ class EnvironmentSynthesisLoop:
 
                     latest = session.iterations[-1] if session.iterations else None
                     if latest is None or latest.state == IterationState.COMPLETED:
-                        prepared = controller.prepare_next(supplied_files=supplied_files)
+                        files = supplied_files
+                        if latest is not None and isinstance(fork_case, dict) and "required_file" not in fork_case:
+                            from .fork_selection import retry_files
+                            files = retry_files(session, fork_case, supplied_files)
+                        prepared = controller.prepare_next(supplied_files=files)
                         latest = prepared.record
                         self._append_event(
                             "iteration_prepared",

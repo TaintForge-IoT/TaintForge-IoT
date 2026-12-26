@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 from typing import Any, Iterable
 
-from .fork_file import verified_missing_child_file
+from .fork_selection import authorized_file
 from .guest_paths import open_flags, regular_read_flags
 from .observations import ObservationBundle
 from .network_events import network_flow_key, normalize_network_event
@@ -623,17 +623,19 @@ class RequirementExtractor:
 
     def _apply_fork_file_evidence(self, bundle: ObservationBundle) -> None:
         case = bundle.runtime_config.get("fork_case")
-        if not isinstance(case, dict) or "required_file" not in case:
+        if not isinstance(case, dict):
             return
 
         # The combined guest trace can contain interleaved writes by both
         # processes. Only the per-process observer can authorize supplied bytes.
+        file_mode = "required_file" in case or "file_candidates" in case
         for item in self._requirements.values():
-            item.repairable = False
+            if file_mode or item.operation == "path_exists":
+                item.repairable = False
         family = bundle.runtime_status.get("process_family")
-        required = case["required_file"]
         binding = bundle.runtime_config.get("prebuilt_environment")
-        if not verified_missing_child_file(family, case, binding):
+        required = authorized_file(family, case, binding)
+        if required is None:
             return
         child = family["processes"]["child"]
         key = (RequirementKind.FILESYSTEM, "path_exists", required["path"])

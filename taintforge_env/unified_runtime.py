@@ -472,7 +472,9 @@ mount -o remount,bind,ro {quote(str(tool_mount))}
     tracer = stdin = ""
     if "fork_case" in runtime:
         from .fork_observation import tracing_command
-        tracer, stdin = tracing_command(context.run_dir, runtime["fork_case"].get("required_file"), root)
+        case = runtime["fork_case"]
+        tracer, stdin = tracing_command(context.run_dir, case.get("required_file"), root,
+                                        candidates=case.get("file_candidates"))
         # strace resolves traced file descriptors in this private PID namespace.
         setup += 'mount -t proc proc /proc\n'
         setup += 'readlink /proc/self/ns/pid > ' + quote(str(context.run_dir / 'logs/fork/namespace')) + '\n'

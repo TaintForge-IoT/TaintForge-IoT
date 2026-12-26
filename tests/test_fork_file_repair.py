@@ -37,7 +37,9 @@ class ForkFileRepairTests(unittest.TestCase):
         if not cls.qemu or not (plugin or sdk):
             raise RuntimeError("configure TF_QEMU_I386 and TF_QEMU_INCLUDE or TF_PHASE1_PLUGIN")
         cls.plugin = Path(plugin) if plugin else unpack.build_plugin(sdk, cls.work / "plugin")
-        for name, options in (("child-writes", []), ("parent-writes", ["--defsym", "PARENT_OUTPUT=1"])):
+        lookup = ["--defsym", "PARENT_LOOKUP=1"]
+        for name, options in (("child-writes", []), ("parent-writes", ["--defsym", "PARENT_OUTPUT=1"]),
+                              ("decoy", lookup), ("ambiguous", [*lookup, "--defsym", "SECOND_LOOKUP=1"])):
             obj = cls.work / (name + ".o")
             subprocess.run(["as", "--32", *options, "-o", obj, PROJECT / "tests/phase2_fork_file.S"], check=True)
             subprocess.run(["ld", "-m", "elf_i386", "-static", "-o", cls.work / name, obj], check=True)
@@ -66,13 +68,22 @@ class ForkFileRepairTests(unittest.TestCase):
             args.extend(["--repair-file", f"{GUEST_PATH}={source}"])
         return args
 
-    def invoke(self, args):
+    def selection_arguments(self, executable):
+        case = json.loads(self.case.read_bytes())
+        del case["required_file"]
+        self.case.write_text(json.dumps(case))
+        decoy = self.root / "parent.conf"
+        decoy.write_bytes(b"gray")
+        args = self.arguments(executable=executable, steps=1)
+        return [*args, "--repair-file", f"/etc/parent.conf={decoy}"]
+
+    def invoke(self, args, *, check_file=True):
         proc = subprocess.run([sys.executable, "-B", "-m", "scripts.run_unified_pipeline", *args],
                               cwd=PROJECT, capture_output=True, text=True, timeout=360)
         self.assertEqual(proc.returncode, 0, proc.stdout[-2000:] + proc.stderr[-2000:])
-        return self.read_report()
+        return self.read_report(check_file=check_file)
 
-    def read_report(self):
+    def read_report(self, *, check_file=True):
         report = json.loads((self.out / "unified_report.json").read_text())
         attempts = report["fork_file_attempts"]
         self.assertTrue(attempts, report)
@@ -90,9 +101,10 @@ class ForkFileRepairTests(unittest.TestCase):
             self.assertEqual(rows["child"]["parent_pid"], rows["parent"]["pid"])
             self.assertEqual(rows["parent"]["exit_code"], 0)
             self.assertEqual(family["input_reader"], "child")
-            observed = family["file_observation"]
-            self.assertEqual((observed["path"], observed["expected_sha256"]), (GUEST_PATH, digest(CONFIG)))
-            self.assertEqual((observed["role"], observed["pid"]), ("child", rows["child"]["pid"]))
+            if check_file:
+                observed = family["file_observation"]
+                self.assertEqual((observed["path"], observed["expected_sha256"]), (GUEST_PATH, digest(CONFIG)))
+                self.assertEqual((observed["role"], observed["pid"]), ("child", rows["child"]["pid"]))
             namespaces.append(family["pid_namespace"])
         # Enumerate from the host PID namespace after the runtime returns.
         check = """import os, sys
@@ -153,6 +165,28 @@ for entry in Path('/proc').glob('[0-9]*/ns/pid'):
                          ("complete", "child", 0))
         self.assertTrue(fam["goal_reached"], fam)
         self.assertEqual(final["stop_reason"], "goal_reached")
+
+    def test_selects_child_path_without_required_file(self):
+        first = self.invoke(self.selection_arguments("decoy"))
+        before, = first["fork_file_attempts"]
+        self.assert_missing(before)
+        self.assertEqual([(row["role"], row["path"]) for row in before["process_family"]["file_dependencies"]],
+                         [("parent", "/etc/parent.conf"), ("child", GUEST_PATH)])
+        self.assertEqual([d["resource"] for d in before["repair_plan"] if d["automatic_allowed"]], [GUEST_PATH])
+        final = self.invoke(["resume", "--out", str(self.out)])
+        previous, after = final["fork_file_attempts"]
+        self.assertEqual(previous, before)
+        self.assert_read(after["process_family"])
+        self.assertTrue(after["process_family"]["repair_verified"])
+        self.assertEqual(after["process_family"]["processes"]["parent"]["exit_code"], 0)
+        self.assertEqual(final["stop_reason"], "goal_reached")
+
+    def test_multiple_child_paths_without_required_file_stop_before_retry(self):
+        report = self.invoke(self.selection_arguments("ambiguous"), check_file=False)
+        row, = report["fork_file_attempts"]
+        self.assertEqual(row["process_family"]["file_selection"], "ambiguous_child_files")
+        self.assertFalse(any(d["automatic_allowed"] for d in row["repair_plan"]))
+        self.assertEqual(report["stop_reason"], "no_automatic_repairs")
 
     def denied_catalog(self, supplied):
         report = self.invoke(self.arguments(supplied=supplied))

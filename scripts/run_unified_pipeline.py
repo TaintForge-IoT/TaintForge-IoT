@@ -309,6 +309,11 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
     write_json(config / "guest_runtime.json", guest_runtime)
     if args.repair_file:
         write_catalog(config / CATALOG, args.repair_file)
+        if fork_case and "required_file" not in fork_case:
+            from taintforge_env.fork_selection import catalog_hashes
+            from taintforge_env.repair_files import load_catalog
+            # Only the bound operator catalog can set these internal candidates.
+            fork_case["file_candidates"] = catalog_hashes(load_catalog(config / CATALOG))
     if policy is not None:
         write_json(config / "network_policy.json", policy.to_dict())
     (rootfs / "etc/resolv.conf").write_text(f"nameserver {dns_server}\noptions timeout:2 attempts:1\n" if dns_server else "# No DNS endpoint configured\n")
@@ -361,12 +366,16 @@ def _prepare_files(args, stage, out, selected, binary, capsule_config, policy, d
     return launch
 
 
-def _fork_file_history(session_dir: Path, session_id: str, count: int, path: str) -> list[dict]:
+def _fork_file_history(session_dir: Path, session_id: str, count: int, path: str | None) -> list[dict]:
+    def relevant(row):
+        return row.get("resource") == path if path is not None else row.get("action") == "provide_file"
+
     history = []
     for index in range(count):
         directory = session_dir / f"iterations/{index:04d}"
         claim = _saved_result(directory / "execution_attempt.json")
-        execution = _saved_result(directory / "run/config/prebuilt_execution.json")
+        records = directory / "artifacts" if path is None and (directory / "artifacts").is_dir() else directory / "run"
+        execution = _saved_result(records / "config/prebuilt_execution.json")
         family = execution.get("process_family")
         attempt = {"iteration_index": index, "attempt_id": claim.get("attempt_id"),
                    "attempt_contract_sha256": claim.get("attempt_contract_sha256"),
@@ -384,7 +393,7 @@ def _fork_file_history(session_dir: Path, session_id: str, count: int, path: str
             raw = plan_path.read_bytes()
             decisions = json.loads(raw)["decisions"]
             if isinstance(decisions, list) and all(isinstance(item, dict) for item in decisions):
-                attempt["repair_plan"] = [item for item in decisions if item.get("resource") == path]
+                attempt["repair_plan"] = [item for item in decisions if relevant(item)]
                 attempt["repair_plan_sha256"] = hashlib.sha256(raw).hexdigest()
         except (OSError, ValueError, TypeError, KeyError):
             pass  # An interrupted iteration may have no finalized plan.
@@ -397,7 +406,7 @@ def _fork_file_history(session_dir: Path, session_id: str, count: int, path: str
                 attempt["repair_application"] = {
                     "source_attempt_id": previous["attempt_id"], "plan_sha256": receipt["plan_sha256"],
                     "state": receipt.get("state"), "dry_run": receipt.get("dry_run"),
-                    "results": [item for item in results if item.get("resource") == path]}
+                    "results": [item for item in results if relevant(item)]}
             else:
                 attempt["repair_application"] = {"status": "unavailable", "reason": "missing or mismatched repair receipt"}
         history.append(attempt)
@@ -449,12 +458,13 @@ def run_session(out: Path, launch: dict, *, max_steps: int, initialize_only=Fals
         launch_source = "unavailable"
     report = {"schema_version": 1, **result_data, "execution_model": "one_qemu_process_per_attempt",
               "launch_source": launch_source, "memory_isolation": "not_implemented", "fuzzing_ready": False}
-    if runtime.get("fork_case"):
+    case = runtime.get("fork_case", {})
+    if case:
         report["execution_model"] = "one_private_guest_fork_per_attempt"
-    if runtime.get("fork_case", {}).get("required_file"):
+    if "required_file" in case or "file_candidates" in case:
         report["fork_file_attempts"] = _fork_file_history(
             session_dir, result_data["session_id"], result_data["total_iterations"],
-            runtime["fork_case"]["required_file"]["path"])
+            case.get("required_file", {}).get("path"))
     if rebuilt is not None:
         report["rebuilt_input"] = {key: value for key, value in rebuilt.items() if key != "replay"}
         if "arm_cold" in runtime or "i386_cold" in runtime:
@@ -565,7 +575,8 @@ def parser():
     run.add_argument("--replay-store", type=Path)
     run.add_argument("--dns-server", help="guest IPv4 resolver; defaults to first DNS endpoint in policy")
     run.add_argument("--fork-case", type=Path, metavar="JSON",
-                     help="observe one i386 guest fork, with stdin_base64 and expected_stdout_base64")
+                     help="observe one i386 fork with stdin_base64 and expected_stdout_base64. "
+                          "Without required_file, --repair-file entries form a child-only selection pool")
     run.add_argument("--target-spec", type=Path)
     run.add_argument("--timeout", type=int, default=60)
     run.add_argument("--max-iterations", type=int, default=5)

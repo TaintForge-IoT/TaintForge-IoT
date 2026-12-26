@@ -25,6 +25,10 @@ fork_test:
     test %eax, %eax
     js invalid
     jz child
+.ifdef PARENT_LOOKUP
+    /* The decoy file must still be missing after the child repair. */
+    call check_decoy
+.endif
 .ifdef PARENT_OUTPUT
     mov $decoy, %ecx
     call write_reply
@@ -49,6 +53,9 @@ read_input:
     int $0x80
     cmp $4, %eax
     jne invalid
+.ifdef SECOND_LOOKUP
+    call check_decoy
+.endif
     mov $-100, %ebx             /* AT_FDCWD */
     mov $config_path, %ecx
     xor %edx, %edx              /* O_RDONLY */
@@ -99,6 +106,19 @@ write_reply:
     jne invalid
     ret
 
+.ifdef PARENT_LOOKUP
+check_decoy:
+    mov $-100, %ebx
+    mov $parent_path, %ecx
+    xor %edx, %edx
+    xor %esi, %esi
+    mov $295, %eax
+    int $0x80
+    cmp $-2, %eax
+    jne invalid
+    ret
+.endif
+
 missing:
     mov $10, %ebx
     jmp done
@@ -112,6 +132,9 @@ done:
 .ifdef ARCHIVE_PROBE
 archive_reply: .ascii "fork-file-v1\n"
 .set archive_reply_size, .-archive_reply
+.endif
+.ifdef PARENT_LOOKUP
+parent_path: .asciz "/etc/parent.conf"
 .endif
 config_path: .asciz "/etc/device.conf"
 .ifdef PARENT_OUTPUT
